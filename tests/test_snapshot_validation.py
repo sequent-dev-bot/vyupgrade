@@ -128,7 +128,7 @@ def test_source_compilation_uses_captured_symlink_import(tmp_path, retarget):
     )
     entry.write_text(source)
     snapshot = compiler.resolve_import_closure({entry: source}, (search_path,))
-    assert snapshot.layouts[dependency.resolve()] == Path("alias/mod.vy")
+    assert snapshot.layouts[dependency.resolve()] == (Path("alias/mod.vy"),)
     alias.unlink()
     if retarget:
         alias.symlink_to(competing.parent, target_is_directory=True)
@@ -504,3 +504,19 @@ def test_import_closures_scan_each_file_once(tmp_path, monkeypatch, all_inputs):
     for entry in entries:
         compiler._entry_closure(snapshot, entry)
     assert scans == []
+
+
+def test_import_closure_resolves_from_the_given_working_dir_only(tmp_path):
+    project = tmp_path / "project"
+    (project / "foo").mkdir(parents=True)
+    (project / "contracts").mkdir()
+    (project / "foo" / "Bar.vy").write_text("#pragma version 0.4.3\nONE: constant(uint256) = 1\n")
+    entry = project / "contracts" / "C.vy"
+    entry.write_text("#pragma version 0.4.3\nimport foo.Bar as Bar\n")
+    sources = {entry: entry.read_text()}
+
+    elsewhere = compiler.resolve_import_closure(sources, cwd=tmp_path)
+    inside = compiler.resolve_import_closure(sources, cwd=project)
+
+    assert (elsewhere.dependencies, elsewhere.working_root) == ((), None)
+    assert (inside.dependencies, inside.working_root) == ((project / "foo" / "Bar.vy",), project)

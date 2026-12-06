@@ -719,6 +719,75 @@ def f(x: uint256) -> uint256:
     assert any(fix["rule"] == "VY101" for fix in file["fixes"])
 
 
+def _write_sources(root: Path, sources: dict[str, str]) -> None:
+    for name, source in sources.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(source, encoding="utf-8")
+
+
+def test_working_dir_import_validates_against_upgraded_module(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Vyper also searches its working directory, below every -p path.
+    _write_sources(
+        tmp_path,
+        {
+            "lib/other/X.vy": "# pragma version 0.4.3\nTWO: constant(uint256) = 2\n",
+            "foo/Bar.vy": "# pragma version 0.4.3\nONE: constant(uint256) = 1\n",
+            "contracts/C.vy": (
+                "# pragma version 0.4.3\nimport foo.Bar as Bar\n\n"
+                "@external\ndef one() -> uint256:\n    return Bar.ONE\n"
+            ),
+        },
+    )
+    monkeypatch.chdir(tmp_path)
+    report = tmp_path / "report.json"
+
+    code = main(
+        [".", "--write", "--target-version", "0.5.0a2", "--compiler-search-paths", "lib",
+         "--report-json", str(report)]
+    )
+
+    assert code == 0
+    files = {Path(file["path"]).name: file for file in json.loads(report.read_text())["files"]}
+    assert {name: file["validation"]["target_compile"] for name, file in files.items()} == {
+        "X.vy": "passed", "Bar.vy": "passed", "C.vy": "passed"
+    }
+    assert (tmp_path / "foo/Bar.vy").read_text().startswith("#pragma version 0.5.0a2\n")
+
+
+def test_module_imported_through_search_path_and_working_dir_validates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_sources(
+        tmp_path,
+        {
+            "lib/other/X.vy": "# pragma version 0.4.3\nTWO: constant(uint256) = 2\n",
+            "contracts/A.vy": (
+                "# pragma version 0.4.3\nimport other.X as X\n\n"
+                "@external\ndef two() -> uint256:\n    return X.TWO\n"
+            ),
+            "contracts/B.vy": (
+                "# pragma version 0.4.3\nimport lib.other.X as X\n\n"
+                "@external\ndef two() -> uint256:\n    return X.TWO\n"
+            ),
+        },
+    )
+    monkeypatch.chdir(tmp_path)
+    report = tmp_path / "report.json"
+
+    code = main(
+        [".", "--check", "--target-version", "0.5.0a2", "--compiler-search-paths", "lib",
+         "--report-json", str(report)]
+    )
+
+    assert code == 1
+    files = {Path(file["path"]).name: file for file in json.loads(report.read_text())["files"]}
+    assert {name: file["validation"]["target_compile"] for name, file in files.items()} == {
+        "X.vy": "passed", "A.vy": "passed", "B.vy": "passed"
+    }
+
+
 def test_alpha_isqrt_rewrite_avoids_existing_math_binding(tmp_path: Path) -> None:
     dependency = tmp_path / "dep_math.vy"
     dependency.write_text(

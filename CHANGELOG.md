@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Capture and stage modules that resolve only through the compiler's working
+  directory, which Vyper searches below every `-p` path. Target validation of
+  `import foo.Bar` beside `--compiler-search-paths lib` now compiles against the
+  migrated `foo/Bar.vy` instead of the original one. `resolve_import_closure`
+  takes a `cwd` for callers that compile in another directory.
+- Validate a module imported at two paths (`import other.X` through a search
+  path and `import lib.other.X` through the working directory) in its real
+  project hierarchy instead of stopping with a layout conflict.
+
 ## 0.11.0 - 2026-11-18
 
 - JSON report schema `7` moves declared sources and resolved packages into

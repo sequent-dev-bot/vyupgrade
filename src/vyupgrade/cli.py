@@ -177,7 +177,11 @@ def main(argv: list[str] | None = None) -> int:
         dependency_requests, closure = _dependency_requests(requests, config, snapshot)
         requests += dependency_requests
         closure_report.dependencies = tuple(str(path) for path in sorted(closure.dependencies))
-    batch = engine.prepare_migrations(requests, config, snapshot=snapshot)
+    try:
+        batch = engine.prepare_migrations(requests, config, snapshot=snapshot)
+    except compiler.OverlayLayoutConflictError as exc:
+        print(str(exc), file=sys.stderr)
+        return 4
     reports, plan, plan_error = _build_migration_plan(batch)
     if report_path is not None:
         try:

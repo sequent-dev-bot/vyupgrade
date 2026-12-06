@@ -13,7 +13,7 @@ import time
 import tomllib
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field as dataclass_field, replace
 from functools import cache
 from itertools import pairwise
@@ -179,6 +179,8 @@ class TargetOverlay:
     paths: Mapping[Path, Path]
     source_roots: tuple[Path, ...]
     search_paths: tuple[Path, ...]
+    # The staged copy of the closure's working root, searched below every other path.
+    working_root: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -189,11 +191,15 @@ class ImportClosure:
     source_roots: tuple[Path, ...]
     common_root: Path
     contents: Mapping[Path, bytes]
-    layouts: Mapping[Path, Path]
+    # Each member's import-root-relative paths; a module can be reached at several.
+    layouts: Mapping[Path, tuple[Path, ...]]
     import_roots: tuple[Path, ...]
     search_roots: tuple[Path, ...]
+    # The working directory, when an import resolved only through it (Vyper's implicit ``.``).
+    working_root: Path | None
     _layout_roots: Mapping[Path, Path]
     _imports: Mapping[Path, tuple[Path, ...]]
+    _location_imports: Mapping[_ResolvedValidationImport, tuple[_ResolvedValidationImport, ...]]
     # Lexical paths keep resolving to the same member if a symlink is retargeted.
     _import_candidates: Mapping[Path, Path]
 
@@ -213,8 +219,9 @@ class ImportClosure:
         source_root = self._layout_roots[consumer]
         imports = self._imports[consumer]
         containing, fallback = _project_import_roots(consumer, self.source_roots)
+        working = () if self.working_root is None else (self.working_root,)
         bases, parts = _validation_import_bases(
-            consumer, source_root, module, (*self.search_roots, *containing, *fallback), None
+            consumer, source_root, module, (*self.search_roots, *containing, *fallback, *working), None
         )
         for base, _root, _relative_base in bases:
             for candidate in _validation_module_candidates(base.joinpath(*parts)):
@@ -352,7 +359,7 @@ def _restore_compile_error_paths(
 
 @contextmanager
 def _source_compile_path(
-    path: Path, config: Config
+    path: Path, config: Config, source_version: str | None
 ) -> Iterator[tuple[Path, Config, Mapping[Path, Path]]]:
     if config.source_snapshot is None:
         yield path, config, {path.resolve(): path}
@@ -360,13 +367,25 @@ def _source_compile_path(
     snapshot = config.source_snapshot
     entry = snapshot.captured_path(path) or path.resolve()
     snapshot = _entry_closure(snapshot, entry)
-    with target_overlay(
-        {entry: snapshot.contents[entry].decode("utf-8")},
-        config.target_version,
-        snapshot.search_roots,
-        snapshot=snapshot,
-        include_dependencies=True,
-    ) as overlay:
+    source = snapshot.contents[entry].decode("utf-8")
+    with ExitStack() as stack:
+        try:
+            overlay = stack.enter_context(
+                target_overlay(
+                    {entry: source}, config.target_version, snapshot.search_roots,
+                    snapshot=snapshot, include_dependencies=True,
+                )
+            )
+        except OverlayLayoutConflictError:
+            # A module reached at two import paths needs the real hierarchy, which 0.4+ compilers search.
+            overlay = stack.enter_context(
+                target_overlay(
+                    {entry: source},
+                    compiler_version_for_spec(source_version or infer_pragma(source)) or config.target_version,
+                    snapshot.search_roots,
+                    snapshot=snapshot,
+                )
+            )
         assert overlay is not None
         compile_config = replace(
             config, compiler_search_paths=_overlay_search_paths(overlay, snapshot.search_roots)
@@ -395,7 +414,18 @@ def _entry_closure(snapshot: ImportClosure, entry: Path) -> ImportClosure:
     """
     entry_root = snapshot.layout_root(entry)
     same_root = {path for path in snapshot.roots if snapshot._layout_roots[path] == entry_root}
-    members = _reachable_imports(same_root | {entry}, snapshot._imports)
+    pending = [
+        location
+        for path in same_root | {entry}
+        for location in _seed_locations(snapshot, path)
+    ]
+    reached = set(pending)
+    while pending:
+        for dependency in snapshot._location_imports[pending.pop()]:
+            if dependency not in reached:
+                reached.add(dependency)
+                pending.append(dependency)
+    members = {location.path for location in reached}
     dependencies = tuple(sorted(members - {entry}))
     return replace(
         snapshot,
@@ -410,16 +440,35 @@ def _entry_closure(snapshot: ImportClosure, entry: Path) -> ImportClosure:
         contents=MappingProxyType(
             {path: content for path, content in snapshot.contents.items() if path in members}
         ),
-        layouts=MappingProxyType(
-            {path: layout for path, layout in snapshot.layouts.items() if path in members}
+        layouts=_location_layouts(reached),
+        working_root=(
+            snapshot.working_root
+            if any(location.root == snapshot.working_root for location in reached)
+            else None
         ),
     )
+
+
+def _seed_locations(snapshot: ImportClosure, path: Path) -> tuple[_ResolvedValidationImport, ...]:
+    """The path at its layout root, or, when another input reached it first, wherever it was reached."""
+    visits = tuple(location for location in snapshot._location_imports if location.path == path)
+    own = tuple(location for location in visits if location.root == snapshot._layout_roots[path])
+    return own or visits
+
+
+def _location_layouts(
+    locations: Iterable[_ResolvedValidationImport],
+) -> Mapping[Path, tuple[Path, ...]]:
+    layouts: dict[Path, tuple[Path, ...]] = {}
+    for location in locations:
+        layouts[location.path] = tuple(dict.fromkeys((*layouts.get(location.path, ()), location.relative_path)))
+    return MappingProxyType(layouts)
 
 
 def compile_source_file(path: Path, config: Config, source_version: str | None) -> CompileResult:
     if path.suffix != ".vy":
         return CompileResult("skipped")
-    with _source_compile_path(path, config) as (staged, compile_config, paths):
+    with _source_compile_path(path, config, source_version) as (staged, compile_config, paths):
         command, suppress_warnings = _prepare_command(
             config.source_vyper, source_version or infer_pragma(staged.read_text()), config.source_python
         )
@@ -679,11 +728,15 @@ def compile_target_archive(
 def resolve_import_closure(
     sources: Mapping[Path, str],
     search_paths: tuple[Path, ...] = (),
+    *,
+    cwd: Path | None = None,
 ) -> ImportClosure:
     """Resolve the full transitive closure, including external search-path files.
 
     Capture all discovered contract and import bytes for source compilation,
-    target validation, and closure exports.
+    target validation, and closure exports. Like Vyper, an import nothing else
+    resolves is looked up in the compiler's working directory, ``cwd`` (default:
+    this process's).
     """
     input_paths = {path.absolute(): path.resolve() for path in sources}
     resolved_sources = {input_paths[path.absolute()]: source for path, source in sources.items()}
@@ -691,17 +744,38 @@ def resolve_import_closure(
         raise ValueError("resolve_import_closure requires at least one source")
     search_roots = tuple(path.resolve() for path in search_paths)
     source_roots, import_roots, common_root = _overlay_roots(resolved_sources, search_roots)
+    working_dir = (cwd or Path.cwd()).resolve()
     import_candidates: dict[Path, Path | None] = dict(input_paths)
-    members = {
-        location.path: (location, source, imports)
-        for location, source, imports in _walk_validation_closure(
-            source_roots, search_roots, resolved_sources, import_candidates
+    contents: dict[Path, str] = {}
+    first_locations: dict[Path, _ResolvedValidationImport] = {}
+    location_imports: dict[_ResolvedValidationImport, tuple[_ResolvedValidationImport, ...]] = {}
+    for location, source, imports in _walk_validation_closure(
+        source_roots, search_roots, resolved_sources, import_candidates, working_dir
+    ):
+        contents.setdefault(location.path, source)
+        first_locations.setdefault(location.path, location)
+        location_imports[location] = imports
+    location_imports = {
+        location: tuple(dependency for dependency in imports if dependency.path in contents)
+        for location, imports in location_imports.items()
+    }
+    members = contents.keys()
+    imports_by_source: dict[Path, tuple[Path, ...]] = {path: () for path in members}
+    for location, imports in location_imports.items():
+        imports_by_source[location.path] = tuple(
+            dict.fromkeys((*imports_by_source[location.path], *(dependency.path for dependency in imports)))
         )
-    }
-    imports_by_source = {
-        path: tuple(dependency.path for dependency in imports if dependency.path in members)
-        for path, (_location, _source, imports) in members.items()
-    }
+    layout_roots = {path: location.root for path, location in first_locations.items()}
+    # An input keeps its own project root even when another input reached it first.
+    layout_roots.update(
+        (path, _containing_import_roots(path, source_roots)[0]) for path in resolved_sources if path in members
+    )
+    working_root = (
+        working_dir
+        if working_dir not in (*source_roots, *search_roots)
+        and any(location.root == working_dir for location in location_imports)
+        else None
+    )
     dependencies = set(members) - resolved_sources.keys()
     consumers: dict[Path, list[Path]] = {path: [] for path in sorted(dependencies)}
     for root in sorted(resolved_sources):
@@ -713,18 +787,14 @@ def resolve_import_closure(
         consumers=MappingProxyType({path: tuple(roots) for path, roots in consumers.items()}),
         source_roots=source_roots,
         common_root=common_root,
-        contents=MappingProxyType({
-            path: source.encode("utf-8") for path, (_location, source, _imports) in members.items()
-        }),
-        layouts=MappingProxyType({
-            path: location.relative_path for path, (location, _source, _imports) in members.items()
-        }),
+        contents=MappingProxyType({path: source.encode("utf-8") for path, source in contents.items()}),
+        layouts=_location_layouts(location_imports),
         import_roots=import_roots,
         search_roots=search_roots,
-        _layout_roots=MappingProxyType({
-            path: location.root for path, (location, _source, _imports) in members.items()
-        }),
+        working_root=working_root,
+        _layout_roots=MappingProxyType(layout_roots),
         _imports=MappingProxyType(imports_by_source),
+        _location_imports=MappingProxyType(location_imports),
         _import_candidates=MappingProxyType({
             candidate: member for candidate, member in import_candidates.items()
             if member is not None and member in members
@@ -785,13 +855,21 @@ def materialize_target_overlay(
     paths: dict[Path, Path] = {}
     placed: dict[Path, Path] = {}
     staged_search_paths: set[Path] = set()
-    common = Path(os.path.commonpath([str(snapshot.common_root), *(str(p.parent) for p in contents)]))
+    working = () if include_dependencies or snapshot.working_root is None else (snapshot.working_root,)
+    common = Path(
+        os.path.commonpath([str(snapshot.common_root), *map(str, working), *(str(p.parent) for p in contents)])
+    )
     for path, content in contents.items():
         if include_dependencies:
-            relative = snapshot.layouts.get(path)
-            if relative is None:
+            layouts = snapshot.layouts.get(path)
+            if layouts is None:
                 source_root = _containing_import_roots(path, snapshot.import_roots)[0]
-                relative = path.relative_to(source_root)
+                layouts = (path.relative_to(source_root),)
+            if len(layouts) > 1:
+                raise OverlayLayoutConflictError(
+                    f"closure member {path} maps to both {layouts[0]} and {layouts[1]}"
+                )
+            relative = layouts[0]
         else:
             # Preserve the original filesystem hierarchy, including external roots.
             relative = path.relative_to(common)
@@ -807,6 +885,9 @@ def materialize_target_overlay(
                 staged_root = root / search_path.relative_to(common)
                 if staged_root.is_dir():
                     staged_search_paths.add(staged_root)
+    staged_working_roots = tuple(
+        staged for root_path in working if (staged := root / root_path.relative_to(common)).is_dir()
+    )
     configured = tuple(path.resolve() for path in search_paths)
     for source_root in snapshot.source_roots:
         if include_dependencies and source_root in configured:
@@ -816,7 +897,8 @@ def materialize_target_overlay(
         )
     return TargetOverlay(
         root=root, paths=MappingProxyType(paths), source_roots=snapshot.import_roots,
-        search_paths=tuple(sorted(staged_search_paths - {root})),
+        search_paths=tuple(sorted(staged_search_paths - {root, *staged_working_roots})),
+        working_root=next(iter(staged_working_roots), None),
     )
 
 
@@ -859,7 +941,9 @@ def _overlay_search_paths(
     overlay: TargetOverlay, search_paths: tuple[Path, ...]
 ) -> tuple[Path, ...]:
     covered = tuple(path.resolve() for path in overlay.source_roots)
+    working = () if overlay.working_root in (None, overlay.root) else (overlay.working_root,)
     return (
+        *working,
         overlay.root,
         *overlay.search_paths,
         *(
@@ -910,8 +994,10 @@ def _walk_validation_closure(
     search_roots: tuple[Path, ...],
     overrides: Mapping[Path, str],
     import_candidates: dict[Path, Path | None],
+    working_dir: Path,
 ) -> Iterator[tuple[_ResolvedValidationImport, str, tuple[_ResolvedValidationImport, ...]]]:
     """Capture sources and their import edges using each file's own roots first."""
+    working_roots = () if working_dir in (*source_roots, *search_roots) else (working_dir,)
     source_cache = dict(overrides)
     import_cache: dict[_ResolvedValidationImport, tuple[_ResolvedValidationImport, ...]] = {}
 
@@ -926,6 +1012,7 @@ def _walk_validation_closure(
                 location.relative_path,
                 import_candidates,
                 fallback_roots=fallback,
+                working_roots=working_roots,
             )
         return import_cache[location]
 
@@ -944,26 +1031,21 @@ def _walk_validation_closure(
     pending = deque(root_locations[path] for path in sorted(overrides.keys() - incoming))
     remaining = iter(sorted(overrides))
     uncaptured = set(overrides)
-    layouts: dict[Path, Path] = {}
+    visited: set[_ResolvedValidationImport] = set()
     while pending or uncaptured:
         if not pending:
             path = next(path for path in remaining if path in uncaptured)
             pending.append(root_locations[path])
         location = pending.popleft()
-        path, relative = location.path, location.relative_path
-        if path in layouts:
-            old_relative = layouts[path]
-            if old_relative != relative:
-                raise OverlayLayoutConflictError(
-                    f"closure member {path} maps to both {old_relative} and {relative}"
-                )
+        path = location.path
+        if location in visited:
             continue
         try:
             if path not in source_cache:
                 source_cache[path] = path.read_bytes().decode("utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        layouts[path] = relative
+        visited.add(location)
         uncaptured.discard(path)
         dependencies = imports_at(location)
         yield location, source_cache[path], dependencies
@@ -985,17 +1067,22 @@ def _validation_import_sources(
     import_candidates: dict[Path, Path | None],
     *,
     fallback_roots: tuple[Path, ...] = (),
+    working_roots: tuple[Path, ...] = (),
 ) -> tuple[_ResolvedValidationImport, ...]:
-    """Resolve each import against ``import_roots``, else against ``fallback_roots``."""
+    """Resolve each import against ``import_roots``, else ``fallback_roots``, else ``working_roots``.
+
+    Vyper searches its working directory below every ``-p`` path, and never for relative imports.
+    """
 
     def resolve(module: str, names: tuple[str, ...]) -> tuple[_ResolvedValidationImport, ...]:
         resolved = _resolve_validation_import(
             path, source_root, module, names, import_roots, relative_path, import_candidates
         )
-        if not resolved and fallback_roots:
-            resolved = _resolve_validation_import(
-                path, source_root, module, names, fallback_roots, relative_path, import_candidates
-            )
+        for roots in (fallback_roots, () if module.startswith(".") else working_roots):
+            if not resolved and roots:
+                resolved = _resolve_validation_import(
+                    path, source_root, module, names, roots, relative_path, import_candidates
+                )
         return resolved
 
     imports: list[_ResolvedValidationImport] = []
@@ -1228,7 +1315,7 @@ def compile_source_ast(path: Path, config: Config, source_version: str | None) -
     """Load rewrite facts without requiring a module to be a deployable entry point."""
     if path.suffix != ".vy":
         return CompileResult("skipped")
-    with _source_compile_path(path, config) as (staged, compile_config, paths):
+    with _source_compile_path(path, config, source_version) as (staged, compile_config, paths):
         command, suppress_warnings = _prepare_command(
             config.source_vyper, source_version or infer_pragma(staged.read_text()), config.source_python
         )
