@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import io
 import re
 import tokenize
 import unicodedata
@@ -369,6 +368,16 @@ def _first_top_level_function_offset(source: str) -> int:
 
 def _unreachable_code(rule_context: RuleContext) -> tuple[str, list[Fix], list[Diagnostic]]:
     source = rule_context.source
+    # Vyper's pre-parser can reconstruct standalone continuations at a different indent.
+    continuations = [
+        match.start(1)
+        for match in re.finditer(r"(?m)^[ \t\f]*(\\)[ \t]*\r?$", lone_cr_as_lf(source))
+    ]
+    if continuations:
+        mask = rule_context.code_mask
+        if any(mask[offset] for offset in continuations):
+            return source, [], []
+
     scanner = _UnreachableScanner(source)
     scanner.scan_functions()
     edits: list[TextEdit] = []
@@ -393,9 +402,7 @@ def _unreachable_code(rule_context: RuleContext) -> tuple[str, list[Fix], list[D
 
 @dataclass(frozen=True)
 class _Statement:
-    start_line: int
     logical: LogicalStatement
-    depth: int
 
     @property
     def keyword(self) -> str:
@@ -418,42 +425,27 @@ class _UnreachableScanner:
 
     def _read_statements(self) -> list[_Statement]:
         try:
-            lines = io.StringIO(lone_cr_as_lf(self.source))
-            rebuilt = tokenize.untokenize(tokenize.generate_tokens(lines.readline))
-        except (IndentationError, tokenize.TokenError, ValueError):
+            logical = list(logical_statements(self.source))
+        except (IndentationError, tokenize.TokenError):
             return []
 
-        # Vyper parses reconstructed tokens, which can move lines and change indentation.
-        original = list(logical_statements(self.source))
-        reconstructed = list(logical_statements(rebuilt))
-        if len(original) != len(reconstructed):
-            return []
-        statements: list[_Statement] = []
-        prior_end = 0
-        for logical, layout in zip(original, reconstructed, strict=True):
-            if [(t.type, t.string) for t in logical.tokens] != [(t.type, t.string) for t in layout.tokens]:
+        for statement in logical:
+            first = statement.tokens[0]
+            if first.line[:first.start[1]].strip(" "):
                 return []
-            start = logical.tokens[0].start[0] - 1
-            while (
-                start > prior_end
-                and self.source[self.offsets[start - 1]:self.offsets[start]].strip() == "\\"
-            ):
-                start -= 1
-            statements.append(_Statement(start, logical, layout.depth))
-            prior_end = logical.end_line
-        return statements
+        return [_Statement(statement) for statement in logical]
 
     def scan_functions(self) -> None:
         end = len(self.statements)
         for index, statement in enumerate(self.statements):
-            if statement.depth == 0 and statement.keyword == "def" and statement.opens_suite:
+            if statement.logical.depth == 0 and statement.keyword == "def" and statement.opens_suite:
                 body_end = self._suite_end(index, end)
                 self._scan_suite(index + 1, body_end)
 
     def _suite_end(self, header: int, end: int) -> int:
-        depth = self.statements[header].depth
+        depth = self.statements[header].logical.depth
         index = header + 1
-        while index < end and self.statements[index].depth > depth:
+        while index < end and self.statements[index].logical.depth > depth:
             index += 1
         return index
 
@@ -476,7 +468,8 @@ class _UnreachableScanner:
 
     def _mark_unreachable(self, index: int, end: int) -> None:
         for statement in self.statements[index:end]:
-            self.remove.update(range(statement.start_line, statement.logical.end_line))
+            start_line = statement.logical.tokens[0].start[0] - 1
+            self.remove.update(range(start_line, statement.logical.end_line))
             for comment in statement.logical.comments:
                 row, column = comment.start
                 indent = len(comment.line) - len(comment.line.lstrip(" \t"))
@@ -486,7 +479,7 @@ class _UnreachableScanner:
                 )
 
     def _scan_if_chain(self, index: int, end: int) -> tuple[int, bool]:
-        depth = self.statements[index].depth
+        depth = self.statements[index].logical.depth
         all_terminate = True
         while True:
             branch = self.statements[index]
@@ -498,7 +491,7 @@ class _UnreachableScanner:
                 return branch_end, False
             following = self.statements[branch_end]
             if (
-                following.depth != depth
+                following.logical.depth != depth
                 or following.keyword not in {"elif", "else"}
                 or not following.opens_suite
             ):

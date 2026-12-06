@@ -300,7 +300,7 @@ def f(kind: uint256) -> uint256:
     assert any(fix.rule == "VY092" for fix in result.fixes)
 
 
-def test_unreachable_code_removes_continued_statement_and_keeps_pragmas(config) -> None:
+def test_unreachable_code_removes_multiline_statement_and_keeps_pragmas(config) -> None:
     source = """# @version 0.3.10
 @external
 def f(enabled: bool):
@@ -308,8 +308,9 @@ def f(enabled: bool):
         return
     else:
         return
-    \\
-    pass  # pragma optimize none
+    unused: uint256 = (
+        1  # pragma optimize none
+    )
 
 # pragma evm-version shanghai
 @external
@@ -319,7 +320,10 @@ def g():
 
     result = apply_rules(source, config(target_version="0.4.3", select=frozenset({"VY092"})))
 
-    assert result.source == source.replace("    \\\n    pass  #", "    #")
+    assert result.source == source.replace(
+        "    unused: uint256 = (\n        1  # pragma optimize none\n    )\n",
+        "        # pragma optimize none\n",
+    )
 
 
 def test_unreachable_code_keeps_dedented_declaration_after_continuation(config) -> None:
@@ -339,7 +343,8 @@ x: public(uint256)
 @pytest.mark.parametrize("body", [
     "\f    pass\n    if enabled:\n        return\n\f    self.updated = True\n",
     " if enabled:\n  return\n \\\n\tself.updated = True\n",
-], ids=["form-feed", "tab-after-continuation"])
+    " if enabled:\n  return\n \\\n  self.updated = True\n",
+], ids=["form-feed", "tab-after-continuation", "indent-after-continuation"])
 def test_unreachable_code_respects_compiler_indentation(config, body: str) -> None:
     source = f"""# @version 0.3.10
 updated: bool

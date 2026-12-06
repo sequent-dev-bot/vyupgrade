@@ -19,7 +19,7 @@ from ..source import (
     apply_edits,
     find_matching,
     line_number,
-    logical_statements,
+    logical_statement_tokens,
     split_top_level_arg_spans,
     span_is_code,
 )
@@ -184,8 +184,8 @@ def _arithmetic_spans(source: str) -> Iterator[tuple[int, int, str | None]]:
     if "**" not in source:
         return
     offsets = line_offsets(source)
-    for logical_statement in logical_statements(source):
-        first, last = logical_statement.tokens[0], logical_statement.tokens[-1]
+    for tokens in logical_statement_tokens(source):
+        first, last = tokens[0], tokens[-1]
         start = offsets[first.start[0] - 1] + first.start[1]
         end = offsets[last.end[0] - 1] + last.end[1]
         statement = source[start:end]

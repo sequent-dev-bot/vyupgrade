@@ -51,30 +51,30 @@ def logical_statements(source: str) -> Iterator[LogicalStatement]:
     tokens: list[tokenize.TokenInfo] = []
     comments: list[tokenize.TokenInfo] = []
     depth = 0
-    try:
-        for token in tokenize.generate_tokens(io.StringIO(lone_cr_as_lf(source)).readline):
-            if token.type == tokenize.INDENT:
-                depth += 1
-            elif token.type == tokenize.DEDENT:
-                depth -= 1
-            elif token.type == tokenize.NEWLINE:
-                if tokens:
-                    yield LogicalStatement(tokens, comments, token.start[0], depth)
-                    tokens = []
-                    comments = []
-            elif token.type == tokenize.COMMENT:
-                if tokens:
-                    comments.append(token)
-            elif token.type not in {tokenize.NL, tokenize.ENDMARKER}:
-                tokens.append(token)
-    except (IndentationError, tokenize.TokenError):
-        # Rule-only callers may supply incomplete source.
-        return
+    for token in tokenize.generate_tokens(io.StringIO(lone_cr_as_lf(source)).readline):
+        if token.type == tokenize.INDENT:
+            depth += 1
+        elif token.type == tokenize.DEDENT:
+            depth -= 1
+        elif token.type == tokenize.NEWLINE:
+            if tokens:
+                yield LogicalStatement(tokens, comments, token.start[0], depth)
+                tokens = []
+                comments = []
+        elif token.type == tokenize.COMMENT:
+            if tokens:
+                comments.append(token)
+        elif token.type not in {tokenize.NL, tokenize.ENDMARKER}:
+            tokens.append(token)
 
 
 def logical_statement_tokens(source: str) -> Iterator[list[tokenize.TokenInfo]]:
-    for statement in logical_statements(source):
-        yield statement.tokens
+    try:
+        for statement in logical_statements(source):
+            yield statement.tokens
+    except (IndentationError, tokenize.TokenError):
+        # Rule-only callers may supply incomplete source.
+        return
 
 
 def code_mask(source: str) -> list[bool]:
