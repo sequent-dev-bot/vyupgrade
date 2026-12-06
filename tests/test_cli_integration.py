@@ -21,6 +21,7 @@ from vyupgrade.compiler import (
     compare_artifacts,
     compile_source_file,
     compile_target_source,
+    resolve_import_closure,
     unavailable_validation_artifacts,
 )
 from vyupgrade.models import Config, package_set_sha256
@@ -776,6 +777,13 @@ def _consumer(imports: str, expression: str) -> str:
             ("../ext",),
             id="search-path-wins-over-working-dir",
         ),
+        pytest.param(
+            {"lib/foo/Bar.vyi": f"{_PRAGMA}@external\ndef one() -> uint256:\n    ...\n",
+             "foo/Bar.vy": _constant_module("ONE", 1),
+             "contracts/C.vy": _consumer("import foo.Bar as Bar\n", "Bar.ONE")},
+            ("lib",),
+            id="working-dir-module-wins-over-search-path-interface",
+        ),
     ],
 )
 def test_working_dir_imports_validate_against_migrated_modules(
@@ -802,6 +810,66 @@ def test_working_dir_imports_validate_against_migrated_modules(
     assert all(
         (project / name).read_text().startswith("#pragma version 0.5.0a2\n") for name in migrated
     )
+
+
+def test_symlinked_working_dir_import_validates_against_migrated_module(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / "Bar.vy").write_text(_constant_module("ONE", 1), encoding="utf-8")
+    (tmp_path / "foo").mkdir()
+    (tmp_path / "foo" / "Bar.vy").symlink_to(tmp_path / "real" / "Bar.vy")
+    (tmp_path / "contracts").mkdir()
+    (tmp_path / "contracts" / "C.vy").write_text(_consumer("import foo.Bar as Bar\n", "Bar.ONE"), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    report = tmp_path / "report.json"
+
+    code = main(["real", "contracts", "--write", "--target-version", "0.5.0a2", "--report-json", str(report)])
+
+    assert code == 0
+    files = json.loads(report.read_text())["files"]
+    assert {Path(file["path"]).name: file["validation"]["target_compile"] for file in files} == {
+        "Bar.vy": "passed", "C.vy": "passed"
+    }
+    assert (tmp_path / "real" / "Bar.vy").read_text().startswith("#pragma version 0.5.0a2\n")
+
+
+def test_explicit_source_compiler_compiles_a_module_reached_at_two_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "project"
+    (project / "lib" / "other").mkdir(parents=True)
+    (project / "lib" / "other" / "X.vy").write_text(_constant_module("TWO", 2), encoding="utf-8")
+    (project / "contracts").mkdir()
+    entry = project / "contracts" / "A.vy"
+    entry.write_text(
+        "# pragma version >=0.3.10\nimport other.X as X\nimport lib.other.X as Y\n", encoding="utf-8"
+    )
+    monkeypatch.chdir(project)
+    search_paths = (project / "lib",)
+    executable = _write_test_compiler(
+        tmp_path,
+        """print("[]")
+print("{}")
+print("{}")
+print("0x00")
+print('{"ast_type": "Module", "body": []}')
+""",
+    )
+
+    result = compile_source_file(
+        entry,
+        Config(
+            paths=(entry,),
+            target_version="0.5.0a2",
+            source_vyper=str(executable),
+            compiler_search_paths=search_paths,
+            source_snapshot=resolve_import_closure({entry: entry.read_text()}, search_paths),
+        ),
+        ">=0.3.10",
+    )
+
+    assert result.status == "passed"
 
 
 def test_alpha_isqrt_rewrite_avoids_existing_math_binding(tmp_path: Path) -> None:

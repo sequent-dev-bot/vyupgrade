@@ -15,7 +15,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field as dataclass_field, replace
-from functools import cache
+from functools import cache, cached_property
 from itertools import pairwise
 from pathlib import Path
 from types import MappingProxyType
@@ -239,6 +239,17 @@ class ImportClosure:
             )
         return None if layouts is None else layouts[0]
 
+    @cached_property
+    def _locations(self) -> Mapping[Path, tuple[_ResolvedValidationImport, ...]]:
+        locations: dict[Path, tuple[_ResolvedValidationImport, ...]] = {}
+        for location in self._location_imports:
+            locations[location.path] = (*locations.get(location.path, ()), location)
+        return MappingProxyType(locations)
+
+    def import_paths(self, path: Path) -> tuple[Path, ...]:
+        """Where the member's importers found it, symlinks unresolved."""
+        return tuple(location.root / location.relative_path for location in self._locations.get(path, ()))
+
     def layout_root(self, path: Path) -> Path:
         member = self.captured_path(path)
         if member is None:
@@ -386,11 +397,15 @@ def _source_compile_path(
                 )
             )
         except OverlayLayoutConflictError:
-            # A module reached at two import paths needs the real hierarchy, which 0.4+ compilers search.
+            # A module reached at two import paths needs the real hierarchy, which only compilers
+            # given several -p paths can search (see _compiler_search_path_args).
+            command, _ = _prepare_command(
+                config.source_vyper, source_version or infer_pragma(source), config.source_python
+            )
             overlay = stack.enter_context(
                 target_overlay(
                     {entry: source},
-                    compiler_version_for_spec(source_version or infer_pragma(source)) or config.target_version,
+                    _command_vyper_version(command) or config.target_version,
                     snapshot.search_roots,
                     snapshot=snapshot,
                 )
@@ -450,6 +465,9 @@ def _entry_closure(snapshot: ImportClosure, entry: Path) -> ImportClosure:
             {path: content for path, content in snapshot.contents.items() if path in members}
         ),
         layouts=_location_layouts(reached),
+        _location_imports=MappingProxyType(
+            {location: snapshot._location_imports[location] for location in reached}
+        ),
         working_root=(
             snapshot.working_root
             if any(location.root == snapshot.working_root for location in reached)
@@ -460,7 +478,7 @@ def _entry_closure(snapshot: ImportClosure, entry: Path) -> ImportClosure:
 
 def _seed_locations(snapshot: ImportClosure, path: Path) -> tuple[_ResolvedValidationImport, ...]:
     """The path at its layout root, or, when another input reached it first, wherever it was reached."""
-    visits = tuple(location for location in snapshot._location_imports if location.path == path)
+    visits = snapshot._locations[path]
     own = tuple(location for location in visits if location.root == snapshot._layout_roots[path])
     return own or visits
 
@@ -874,13 +892,20 @@ def materialize_target_overlay(
             if relative is None:
                 source_root = _containing_import_roots(path, snapshot.import_roots)[0]
                 relative = path.relative_to(source_root)
+            staged = (relative,)
         else:
-            # Preserve the original filesystem hierarchy, including external roots.
+            # Preserve the original filesystem hierarchy, including external roots, and stage
+            # a member reached through a symlink at that import path too.
             relative = path.relative_to(common)
+            staged = tuple(dict.fromkeys((
+                relative,
+                *(alias.relative_to(common) for alias in snapshot.import_paths(path) if alias.is_relative_to(common)),
+            )))
+        for destination in staged:
+            if _claim_overlay_destination(placed, root / destination, path, content.decode("utf-8")):
+                (root / destination).parent.mkdir(parents=True, exist_ok=True)
+                (root / destination).write_bytes(content)
         target = root / relative
-        if _claim_overlay_destination(placed, target, path, content.decode("utf-8")):
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(content)
         paths[path] = target
         staged_search_paths.add(target.parent)
     if not include_dependencies:
@@ -1076,18 +1101,25 @@ def _validation_import_sources(
     """Resolve each import against ``import_roots``, else ``fallback_roots``, else ``working_roots``.
 
     Vyper searches its working directory below every ``-p`` path, and never for relative imports.
+    It tries ``.vy`` in every root before any interface, so a working-directory module wins over
+    an interface found earlier.
     """
 
     def resolve(module: str, names: tuple[str, ...]) -> tuple[_ResolvedValidationImport, ...]:
         resolved = _resolve_validation_import(
             path, source_root, module, names, import_roots, relative_path, import_candidates
         )
-        for roots in (fallback_roots, () if module.startswith(".") else working_roots):
-            if not resolved and roots:
-                resolved = _resolve_validation_import(
-                    path, source_root, module, names, roots, relative_path, import_candidates
-                )
-        return resolved
+        if not resolved and fallback_roots:
+            resolved = _resolve_validation_import(
+                path, source_root, module, names, fallback_roots, relative_path, import_candidates
+            )
+        if module.startswith(".") or not working_roots or any(i.path.suffix == ".vy" for i in resolved):
+            return resolved
+        working = _resolve_validation_import(
+            path, source_root, module, names, working_roots, relative_path, import_candidates
+        )
+        modules = tuple(i for i in working if i.path.suffix == ".vy")
+        return modules or resolved or working
 
     imports: list[_ResolvedValidationImport] = []
     mask = code_mask(source)
