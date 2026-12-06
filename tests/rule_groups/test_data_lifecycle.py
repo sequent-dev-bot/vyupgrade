@@ -358,6 +358,19 @@ def f(enabled: bool):
     assert result.source == source
 
 
+def test_unreachable_code_keeps_source_with_unterminated_string(config) -> None:
+    source = """# @version 0.3.10
+@external
+def f():
+    return
+    value: String[32] = 'unfinished
+"""
+
+    result = apply_rules(source, config(target_version="0.4.3", select=frozenset({"VY092"})))
+
+    assert result.source == source
+
+
 def test_unreachable_code_inside_loop_is_removed(config) -> None:
     source = """# @version 0.3.10
 @external

@@ -431,7 +431,9 @@ class _UnreachableScanner:
 
         for statement in logical:
             first = statement.tokens[0]
-            if first.line[:first.start[1]].strip(" "):
+            if first.line[:first.start[1]].strip(" ") or any(
+                token.type == tokenize.ERRORTOKEN for token in statement.tokens
+            ):
                 return []
         return [_Statement(statement) for statement in logical]
 
