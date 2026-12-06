@@ -42,3 +42,7 @@ def test_fallback_skips_constants_without_integer_type():
         "P: public(constant(int128)) = -5\n"
     )
     assert integer_constant_values(source) == {"U": 4, "Q": 6, "P": -5}
+
+
+def test_fallback_reads_parenthesized_constant_name() -> None:
+    assert integer_constant_values("(flag): constant(uint256) = 3\n") == {"flag": 3}

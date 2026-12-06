@@ -33,6 +33,8 @@
   run. A contract counts when its own source compile passed and the compiler
   loaded the module, which only managed compilers report: with no such
   contract among the inputs, or with `--source-vyper`, it still fails.
+- Parenthesize legacy `flag` declarations when crossing Vyper 0.4.0 (`VY093`),
+  preserving storage names and compiler-generated getters.
 
 ## 0.11.0 - 2026-11-18
 
