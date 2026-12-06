@@ -230,6 +230,15 @@ class ImportClosure:
                     return member
         return None
 
+    def flat_layout(self, path: Path) -> Path | None:
+        """The member's one import path, for an overlay that merges every root into one."""
+        layouts = self.layouts.get(path)
+        if layouts is not None and len(layouts) > 1:
+            raise OverlayLayoutConflictError(
+                f"closure member {path} maps to both {layouts[0]} and {layouts[1]}"
+            )
+        return None if layouts is None else layouts[0]
+
     def layout_root(self, path: Path) -> Path:
         member = self.captured_path(path)
         if member is None:
@@ -861,15 +870,10 @@ def materialize_target_overlay(
     )
     for path, content in contents.items():
         if include_dependencies:
-            layouts = snapshot.layouts.get(path)
-            if layouts is None:
+            relative = snapshot.flat_layout(path)
+            if relative is None:
                 source_root = _containing_import_roots(path, snapshot.import_roots)[0]
-                layouts = (path.relative_to(source_root),)
-            if len(layouts) > 1:
-                raise OverlayLayoutConflictError(
-                    f"closure member {path} maps to both {layouts[0]} and {layouts[1]}"
-                )
-            relative = layouts[0]
+                relative = path.relative_to(source_root)
         else:
             # Preserve the original filesystem hierarchy, including external roots.
             relative = path.relative_to(common)
