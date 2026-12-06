@@ -1048,7 +1048,7 @@ def _walk_validation_closure(
     def imports_at(location: _ResolvedValidationImport) -> tuple[_ResolvedValidationImport, ...]:
         if location not in import_cache:
             containing, fallback = _project_import_roots(location.path, source_roots)
-            import_cache[location] = _validation_import_sources(
+            dependencies = _validation_import_sources(
                 location.path,
                 source_cache[location.path],
                 location.root,
@@ -1057,6 +1057,13 @@ def _walk_validation_closure(
                 import_candidates,
                 fallback_roots=fallback,
                 working_roots=(working_dir,),
+            )
+            # What a working-directory module finds from its own root, Vyper finds through the working directory.
+            import_cache[location] = tuple(
+                replace(dependency, through_working_dir=True)
+                if location.through_working_dir and dependency.root == location.root
+                else dependency
+                for dependency in dependencies
             )
         return import_cache[location]
 

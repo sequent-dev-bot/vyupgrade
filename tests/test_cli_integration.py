@@ -892,6 +892,28 @@ def test_symlinked_working_dir_import_validates_against_migrated_module(
             ["Top.vy", "../other", "--compiler-search-paths", "../aext"],
             id="working-dir-is-a-source-root",
         ),
+        pytest.param(
+            {
+                "w/zfoo/X.vy": "from . import Y\nTWO: constant(uint256) = 2\n",
+                "w/zfoo/Y.vy": _constant_module("K", 3, pragma=""),
+                "aext/X.vy": _constant_module("ONE", 1, pragma=""),
+                "other/C.vy": _consumer("import X as X\nimport zfoo.X as FX\n", "X.ONE + FX.TWO"),
+            },
+            "w",
+            ["../other", "--compiler-search-paths", "../aext"],
+            id="relative-sibling",
+        ),
+        pytest.param(
+            {
+                "w/zfoo/Parent.vy": "import Child as Child\nP: constant(uint256) = Child.C1\n",
+                "w/zfoo/Child.vy": _constant_module("C2", 2, pragma=""),
+                "w/Child.vy": _constant_module("C1", 1, pragma=""),
+                "other/C.vy": _consumer("import zfoo.Parent as Parent\n", "Parent.P"),
+            },
+            "w",
+            ["../other"],
+            id="absolute-import-beside-the-module",
+        ),
     ],
 )
 def test_working_dir_module_folder_stays_below_search_paths_inside_project_roots(

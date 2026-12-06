@@ -9,7 +9,8 @@
   takes a `cwd` for callers that compile in another directory.
 - Validate a module imported at two paths (`import other.X` through a search
   path and `import lib.other.X` through the working directory) in its real
-  project hierarchy instead of stopping with a layout conflict.
+  project hierarchy instead of stopping with a layout conflict, except where
+  validation flattens the closure (`--include-dependencies`, Vyper before 0.4).
 
 ## 0.11.0 - 2026-11-18
 
