@@ -179,7 +179,7 @@ class TargetOverlay:
     paths: Mapping[Path, Path]
     source_roots: tuple[Path, ...]
     search_paths: tuple[Path, ...]
-    # The staged copy of the closure's working root, searched below every other path.
+    # A hierarchy-preserving overlay's staged working directory, searched below every other path.
     working_root: Path | None = None
 
 
@@ -197,6 +197,7 @@ class ImportClosure:
     search_roots: tuple[Path, ...]
     # The working directory, when an import resolved only through it (Vyper's implicit ``.``).
     working_root: Path | None
+    working_dir: Path
     _layout_roots: Mapping[Path, Path]
     _imports: Mapping[Path, tuple[Path, ...]]
     _location_imports: Mapping[_ResolvedValidationImport, tuple[_ResolvedValidationImport, ...]]
@@ -827,6 +828,7 @@ def resolve_import_closure(
         import_roots=import_roots,
         search_roots=search_roots,
         working_root=working_root,
+        working_dir=working_dir,
         _layout_roots=MappingProxyType(layout_roots),
         _imports=MappingProxyType(imports_by_source),
         _location_imports=MappingProxyType(location_imports),
@@ -916,7 +918,7 @@ def materialize_target_overlay(
             target.write_bytes(content)
         paths[path] = target
         # As -p paths, the folders of modules found through the working directory would outrank the explicit ones.
-        if path in snapshot.roots or path not in found_in_working_dir:
+        if include_dependencies and (path in snapshot.roots or path not in found_in_working_dir):
             staged_search_paths.add(target.parent)
     # Vyper resolves a symlinked import and searches its relative imports from the real file, so
     # the overlay links each such import path to the staged file instead of copying it.
@@ -924,15 +926,6 @@ def materialize_target_overlay(
         if alias not in placed and not alias.exists():
             alias.parent.mkdir(parents=True, exist_ok=True)
             alias.symlink_to(target)
-    if not include_dependencies:
-        for search_path in snapshot.import_roots:
-            if search_path.is_relative_to(common):
-                staged_root = root / search_path.relative_to(common)
-                if staged_root.is_dir():
-                    staged_search_paths.add(staged_root)
-    staged_working_roots = tuple(
-        staged for root_path in working if (staged := root / root_path.relative_to(common)).is_dir()
-    )
     configured = tuple(path.resolve() for path in search_paths)
     for source_root in snapshot.source_roots:
         if include_dependencies and source_root in configured:
@@ -940,10 +933,29 @@ def materialize_target_overlay(
         _copy_project_configs(
             source_root, root, excluded_roots=configured if include_dependencies else ()
         )
+    if include_dependencies:
+        return TargetOverlay(
+            root=root, paths=MappingProxyType(paths), source_roots=snapshot.import_roots,
+            search_paths=tuple(sorted(staged_search_paths - {root})),
+        )
+    # Vyper's own order: the configured search paths as given, then the project roots, each staged
+    # where the overlay holds it; the working directory is ``.``, below them all.
+    staged_working_dir = (
+        root / snapshot.working_dir.relative_to(common) if snapshot.working_dir.is_relative_to(common) else None
+    )
+    if staged_working_dir is not None:
+        staged_working_dir.mkdir(parents=True, exist_ok=True)
     return TargetOverlay(
         root=root, paths=MappingProxyType(paths), source_roots=snapshot.import_roots,
-        search_paths=tuple(sorted(staged_search_paths - {root, *staged_working_roots})),
-        working_root=next(iter(staged_working_roots), None),
+        search_paths=tuple(
+            dict.fromkeys(
+                staged
+                for path in (*snapshot.search_roots, *snapshot.source_roots)
+                if path != snapshot.working_dir
+                and (staged := root / path.relative_to(common) if path.is_relative_to(common) else path).is_dir()
+            )
+        ),
+        working_root=staged_working_dir,
     )
 
 

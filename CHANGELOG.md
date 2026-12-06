@@ -11,6 +11,11 @@
   path and `import lib.other.X` through the working directory) in its real
   project hierarchy instead of stopping with a layout conflict, except where
   validation flattens the closure (`--include-dependencies`, Vyper before 0.4).
+- Target validation that keeps the project hierarchy passes the compiler's
+  search paths in Vyper's own order: the working directory lowest, then the
+  configured search paths as given, then the project roots. It no longer adds
+  each module's folder or sorts the paths, so a staged folder can't outrank an
+  explicit search path the live compile prefers.
 
 ## 0.11.0 - 2026-11-18
 
