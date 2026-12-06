@@ -520,3 +520,4 @@ def test_import_closure_resolves_from_the_given_working_dir_only(tmp_path):
 
     assert (elsewhere.dependencies, elsewhere.working_root) == ((), None)
     assert (inside.dependencies, inside.working_root) == ((project / "foo" / "Bar.vy",), project)
+    assert inside.resolve_import(entry, "foo.Bar") == project / "foo" / "Bar.vy"

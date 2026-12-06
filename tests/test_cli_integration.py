@@ -719,73 +719,89 @@ def f(x: uint256) -> uint256:
     assert any(fix["rule"] == "VY101" for fix in file["fixes"])
 
 
-def _write_sources(root: Path, sources: dict[str, str]) -> None:
-    for name, source in sources.items():
-        (root / name).parent.mkdir(parents=True, exist_ok=True)
-        (root / name).write_text(source, encoding="utf-8")
+_PRAGMA = "# pragma version 0.4.3\n"
 
 
-def test_working_dir_import_validates_against_upgraded_module(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def _constant_module(name: str, value: int, *, pragma: str = _PRAGMA) -> str:
+    return f"{pragma}{name}: constant(uint256) = {value}\n"
+
+
+def _consumer(imports: str, expression: str) -> str:
+    return f"{_PRAGMA}{imports}\n@external\ndef value() -> uint256:\n    return {expression}\n"
+
+
+# Vyper also searches its working directory, below every -p path. Each case runs in
+# ``project`` and migrates everything there; ``ext`` sits outside it.
+@pytest.mark.parametrize(
+    ("sources", "search_paths"),
+    [
+        pytest.param(
+            {"foo/Bar.vy": _constant_module("ONE", 1),
+             "contracts/C.vy": _consumer("import foo.Bar as Bar\n", "Bar.ONE")},
+            (),
+            id="no-search-path",
+        ),
+        pytest.param(
+            {"lib/other/X.vy": _constant_module("TWO", 2),
+             "foo/Bar.vy": _constant_module("ONE", 1),
+             "contracts/C.vy": _consumer("import foo.Bar as Bar\n", "Bar.ONE")},
+            ("lib",),
+            id="beside-library-root",
+        ),
+        pytest.param(
+            {"src/foo/Bar.vy": _constant_module("ONE", 1),
+             "src/contracts/C.vy": _consumer("import src.foo.Bar as Bar\n", "Bar.ONE")},
+            (),
+            id="inputs-below-working-dir",
+        ),
+        pytest.param(
+            {"foo/Bar.vy": _constant_module("ONE", 1),
+             "foo/Baz.vy": _consumer("from . import Bar\n", "Bar.ONE"),
+             "contracts/C.vy": _consumer("import foo.Bar as Bar\n", "Bar.ONE")},
+            (),
+            id="relative-and-working-dir",
+        ),
+        pytest.param(
+            {"lib/other/X.vy": _constant_module("TWO", 2),
+             "contracts/A.vy": _consumer("import other.X as X\n", "X.TWO"),
+             "contracts/B.vy": _consumer("import lib.other.X as X\n", "X.TWO")},
+            ("lib",),
+            id="search-path-and-working-dir",
+        ),
+        pytest.param(
+            {"foo/Bar.vy": _constant_module("TWO", 2),
+             "baz/Qux.vy": _constant_module("THREE", 3),
+             "../ext/foo/Bar.vy": _constant_module("ONE", 1, pragma=""),
+             "contracts/C.vy": _consumer("import foo.Bar as Bar\nimport baz.Qux as Qux\n", "Bar.ONE + Qux.THREE")},
+            ("../ext",),
+            id="search-path-wins-over-working-dir",
+        ),
+    ],
+)
+def test_working_dir_imports_validate_against_migrated_modules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sources: dict[str, str], search_paths: tuple[str, ...]
 ) -> None:
-    # Vyper also searches its working directory, below every -p path.
-    _write_sources(
-        tmp_path,
-        {
-            "lib/other/X.vy": "# pragma version 0.4.3\nTWO: constant(uint256) = 2\n",
-            "foo/Bar.vy": "# pragma version 0.4.3\nONE: constant(uint256) = 1\n",
-            "contracts/C.vy": (
-                "# pragma version 0.4.3\nimport foo.Bar as Bar\n\n"
-                "@external\ndef one() -> uint256:\n    return Bar.ONE\n"
-            ),
-        },
-    )
-    monkeypatch.chdir(tmp_path)
+    project = tmp_path / "project"
+    for name, source in sources.items():
+        (project / name).parent.mkdir(parents=True, exist_ok=True)
+        (project / name).write_text(source, encoding="utf-8")
+    monkeypatch.chdir(project)
     report = tmp_path / "report.json"
+    search_arguments = ["--compiler-search-paths", *search_paths] if search_paths else []
 
     code = main(
-        [".", "--write", "--target-version", "0.5.0a2", "--compiler-search-paths", "lib",
-         "--report-json", str(report)]
+        [".", "--write", "--target-version", "0.5.0a2", *search_arguments, "--report-json", str(report)]
     )
 
     assert code == 0
-    files = {Path(file["path"]).name: file for file in json.loads(report.read_text())["files"]}
-    assert {name: file["validation"]["target_compile"] for name, file in files.items()} == {
-        "X.vy": "passed", "Bar.vy": "passed", "C.vy": "passed"
+    migrated = {name for name in sources if not name.startswith("..")}
+    files = json.loads(report.read_text())["files"]
+    assert {str(Path(file["path"]).relative_to(project)): file["validation"]["target_compile"] for file in files} == {
+        name: "passed" for name in migrated
     }
-    assert (tmp_path / "foo/Bar.vy").read_text().startswith("#pragma version 0.5.0a2\n")
-
-
-def test_module_imported_through_search_path_and_working_dir_validates(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _write_sources(
-        tmp_path,
-        {
-            "lib/other/X.vy": "# pragma version 0.4.3\nTWO: constant(uint256) = 2\n",
-            "contracts/A.vy": (
-                "# pragma version 0.4.3\nimport other.X as X\n\n"
-                "@external\ndef two() -> uint256:\n    return X.TWO\n"
-            ),
-            "contracts/B.vy": (
-                "# pragma version 0.4.3\nimport lib.other.X as X\n\n"
-                "@external\ndef two() -> uint256:\n    return X.TWO\n"
-            ),
-        },
+    assert all(
+        (project / name).read_text().startswith("#pragma version 0.5.0a2\n") for name in migrated
     )
-    monkeypatch.chdir(tmp_path)
-    report = tmp_path / "report.json"
-
-    code = main(
-        [".", "--check", "--target-version", "0.5.0a2", "--compiler-search-paths", "lib",
-         "--report-json", str(report)]
-    )
-
-    assert code == 1
-    files = {Path(file["path"]).name: file for file in json.loads(report.read_text())["files"]}
-    assert {name: file["validation"]["target_compile"] for name, file in files.items()} == {
-        "X.vy": "passed", "A.vy": "passed", "B.vy": "passed"
-    }
 
 
 def test_alpha_isqrt_rewrite_avoids_existing_math_binding(tmp_path: Path) -> None:
