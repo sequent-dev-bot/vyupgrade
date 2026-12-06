@@ -322,6 +322,20 @@ def g():
     assert result.source == source.replace("    \\\n    pass  #", "    #")
 
 
+def test_unreachable_code_keeps_dedented_declaration_after_continuation(config) -> None:
+    source = """# @version 0.3.10
+@external
+def f():
+    return
+    \\
+x: public(uint256)
+"""
+
+    result = apply_rules(source, config(target_version="0.4.3", select=frozenset({"VY092"})))
+
+    assert result.source == source
+
+
 def test_unreachable_code_inside_loop_is_removed(config) -> None:
     source = """# @version 0.3.10
 @external

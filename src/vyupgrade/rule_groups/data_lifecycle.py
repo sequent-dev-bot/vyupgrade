@@ -396,6 +396,12 @@ class _Statement:
     logical: LogicalStatement
 
     @property
+    def indent(self) -> int:
+        # Vyper uses the code line's indentation after a backslash-only line.
+        first = self.logical.tokens[0]
+        return len(first.line[:first.start[1]].expandtabs(8))
+
+    @property
     def keyword(self) -> str:
         return self.logical.tokens[0].string
 
@@ -424,14 +430,14 @@ class _UnreachableScanner:
     def scan_functions(self) -> None:
         end = len(self.statements)
         for index, statement in enumerate(self.statements):
-            if statement.logical.depth == 0 and statement.keyword == "def" and statement.opens_suite:
+            if statement.indent == 0 and statement.keyword == "def" and statement.opens_suite:
                 body_end = self._suite_end(index, end)
                 self._scan_suite(index + 1, body_end)
 
     def _suite_end(self, header: int, end: int) -> int:
-        depth = self.statements[header].logical.depth
+        indent = self.statements[header].indent
         index = header + 1
-        while index < end and self.statements[index].logical.depth > depth:
+        while index < end and self.statements[index].indent > indent:
             index += 1
         return index
 
@@ -464,7 +470,7 @@ class _UnreachableScanner:
                 )
 
     def _scan_if_chain(self, index: int, end: int) -> tuple[int, bool]:
-        depth = self.statements[index].logical.depth
+        indent = self.statements[index].indent
         all_terminate = True
         while True:
             branch = self.statements[index]
@@ -476,7 +482,7 @@ class _UnreachableScanner:
                 return branch_end, False
             following = self.statements[branch_end]
             if (
-                following.logical.depth != depth
+                following.indent != indent
                 or following.keyword not in {"elif", "else"}
                 or not following.opens_suite
             ):

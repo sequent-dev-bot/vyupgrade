@@ -43,29 +43,23 @@ def lone_cr_as_lf(source: str) -> str:
 class LogicalStatement:
     tokens: list[tokenize.TokenInfo]
     comments: list[tokenize.TokenInfo]
-    depth: int
     end_line: int
 
 
 def logical_statements(source: str) -> Iterator[LogicalStatement]:
     tokens: list[tokenize.TokenInfo] = []
     comments: list[tokenize.TokenInfo] = []
-    depth = 0
     try:
         for token in tokenize.generate_tokens(io.StringIO(lone_cr_as_lf(source)).readline):
-            if token.type == tokenize.INDENT:
-                depth += 1
-            elif token.type == tokenize.DEDENT:
-                depth -= 1
-            elif token.type == tokenize.NEWLINE:
+            if token.type == tokenize.NEWLINE:
                 if tokens:
-                    yield LogicalStatement(tokens, comments, depth, token.start[0])
+                    yield LogicalStatement(tokens, comments, token.start[0])
                     tokens = []
                     comments = []
             elif token.type == tokenize.COMMENT:
                 if tokens:
                     comments.append(token)
-            elif token.type not in {tokenize.NL, tokenize.ENDMARKER}:
+            elif token.type not in {tokenize.NL, tokenize.INDENT, tokenize.DEDENT, tokenize.ENDMARKER}:
                 tokens.append(token)
     except (IndentationError, tokenize.TokenError):
         # Rule-only callers may supply incomplete source.
