@@ -336,6 +336,23 @@ x: public(uint256)
     assert result.source == source
 
 
+@pytest.mark.parametrize("body", [
+    "\f    pass\n    if enabled:\n        return\n\f    self.updated = True\n",
+    " if enabled:\n  return\n \\\n\tself.updated = True\n",
+], ids=["form-feed", "tab-after-continuation"])
+def test_unreachable_code_respects_compiler_indentation(config, body: str) -> None:
+    source = f"""# @version 0.3.10
+updated: bool
+
+@external
+def f(enabled: bool):
+{body}"""
+
+    result = apply_rules(source, config(target_version="0.4.3", select=frozenset({"VY092"})))
+
+    assert result.source == source
+
+
 def test_unreachable_code_inside_loop_is_removed(config) -> None:
     source = """# @version 0.3.10
 @external

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import re
 import tokenize
 import unicodedata
@@ -394,12 +395,7 @@ def _unreachable_code(rule_context: RuleContext) -> tuple[str, list[Fix], list[D
 class _Statement:
     start_line: int
     logical: LogicalStatement
-
-    @property
-    def indent(self) -> int:
-        # Vyper uses the code line's indentation after a backslash-only line.
-        first = self.logical.tokens[0]
-        return len(first.line[:first.start[1]].expandtabs(8))
+    depth: int
 
     @property
     def keyword(self) -> str:
@@ -416,28 +412,48 @@ class _UnreachableScanner:
         self.offsets = line_offsets(source)
         if self.offsets[-1] != len(source):
             self.offsets.append(len(source))
-        self.statements: list[_Statement] = []
-        prior_end = 0
-        for logical in logical_statements(source):
-            start = logical.tokens[0].start[0] - 1
-            while start > prior_end and source[self.offsets[start - 1]:self.offsets[start]].strip() == "\\":
-                start -= 1
-            self.statements.append(_Statement(start, logical))
-            prior_end = logical.end_line
+        self.statements = self._read_statements()
         self.remove: set[int] = set()
         self.comments: dict[int, str] = {}
+
+    def _read_statements(self) -> list[_Statement]:
+        try:
+            lines = io.StringIO(lone_cr_as_lf(self.source))
+            rebuilt = tokenize.untokenize(tokenize.generate_tokens(lines.readline))
+        except (IndentationError, tokenize.TokenError, ValueError):
+            return []
+
+        # Vyper parses reconstructed tokens, which can move lines and change indentation.
+        original = list(logical_statements(self.source))
+        reconstructed = list(logical_statements(rebuilt))
+        if len(original) != len(reconstructed):
+            return []
+        statements: list[_Statement] = []
+        prior_end = 0
+        for logical, layout in zip(original, reconstructed, strict=True):
+            if [(t.type, t.string) for t in logical.tokens] != [(t.type, t.string) for t in layout.tokens]:
+                return []
+            start = logical.tokens[0].start[0] - 1
+            while (
+                start > prior_end
+                and self.source[self.offsets[start - 1]:self.offsets[start]].strip() == "\\"
+            ):
+                start -= 1
+            statements.append(_Statement(start, logical, layout.depth))
+            prior_end = logical.end_line
+        return statements
 
     def scan_functions(self) -> None:
         end = len(self.statements)
         for index, statement in enumerate(self.statements):
-            if statement.indent == 0 and statement.keyword == "def" and statement.opens_suite:
+            if statement.depth == 0 and statement.keyword == "def" and statement.opens_suite:
                 body_end = self._suite_end(index, end)
                 self._scan_suite(index + 1, body_end)
 
     def _suite_end(self, header: int, end: int) -> int:
-        indent = self.statements[header].indent
+        depth = self.statements[header].depth
         index = header + 1
-        while index < end and self.statements[index].indent > indent:
+        while index < end and self.statements[index].depth > depth:
             index += 1
         return index
 
@@ -470,7 +486,7 @@ class _UnreachableScanner:
                 )
 
     def _scan_if_chain(self, index: int, end: int) -> tuple[int, bool]:
-        indent = self.statements[index].indent
+        depth = self.statements[index].depth
         all_terminate = True
         while True:
             branch = self.statements[index]
@@ -482,7 +498,7 @@ class _UnreachableScanner:
                 return branch_end, False
             following = self.statements[branch_end]
             if (
-                following.indent != indent
+                following.depth != depth
                 or following.keyword not in {"elif", "else"}
                 or not following.opens_suite
             ):
