@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 import tomllib
-from collections import Counter, deque
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field as dataclass_field, replace
@@ -223,11 +223,16 @@ class ImportClosure:
         bases, parts = _validation_import_bases(
             consumer, source_root, module, (*self.search_roots, *containing, *fallback, *working), None
         )
-        for base, _root, _relative_base in bases:
-            for candidate in _validation_module_candidates(base.joinpath(*parts)):
-                member = self._import_candidates.get(candidate)
-                if member is not None and member in imports:
-                    return member
+        candidates = (
+            candidate
+            for base, _root, _relative_base in bases
+            for candidate in _validation_module_candidates(base.joinpath(*parts))
+        )
+        # Vyper tries .vy in every root before any interface.
+        for candidate in sorted(candidates, key=lambda candidate: candidate.suffix != ".vy"):
+            member = self._import_candidates.get(candidate)
+            if member is not None and member in imports:
+                return member
         return None
 
     def flat_layout(self, path: Path) -> Path | None:
@@ -451,15 +456,16 @@ def _entry_closure(snapshot: ImportClosure, entry: Path) -> ImportClosure:
                 pending.append(dependency)
     members = {location.path for location in reached}
     dependencies = tuple(sorted(members - {entry}))
+    # A project root an import found a member under, not one that merely holds a member found elsewhere.
+    roots = {location.root for location in reached}
     return replace(
         snapshot,
         roots=(entry,),
         dependencies=dependencies,
         consumers=MappingProxyType({path: (entry,) for path in dependencies}),
-        source_roots=tuple(
-            root
-            for root in snapshot.source_roots
-            if any(path.is_relative_to(root) for path in members)
+        source_roots=tuple(root for root in snapshot.source_roots if root in roots),
+        import_roots=tuple(
+            root for root in snapshot.import_roots if root in roots or root in snapshot.search_roots
         ),
         contents=MappingProxyType(
             {path: content for path, content in snapshot.contents.items() if path in members}
@@ -783,7 +789,7 @@ def resolve_import_closure(
         first_locations.setdefault(location.path, location)
         location_imports[location] = imports
     location_imports = {
-        location: tuple(dependency for dependency in imports if dependency.path in contents)
+        location: tuple(dependency for dependency in imports if dependency in location_imports)
         for location, imports in location_imports.items()
     }
     members = contents.keys()
@@ -1075,7 +1081,7 @@ def _walk_validation_closure(
             pending.append(root_locations[path])
         location = pending.popleft()
         path = location.path
-        if location in visited or _through_symlink_loop(location):
+        if location in visited:
             continue
         try:
             if path not in source_cache:
@@ -1087,14 +1093,6 @@ def _walk_validation_closure(
         dependencies = imports_at(location)
         yield location, source_cache[path], dependencies
         pending.extend(dependencies)
-
-
-def _through_symlink_loop(location: _ResolvedValidationImport) -> bool:
-    """Whether the import path goes round a directory link to its own ancestor twice: only an
-    import cycle reaches it, and each lap would be a new location."""
-    parts = location.relative_path.parts
-    folders = Counter(location.root.joinpath(*parts[:end]).resolve() for end in range(len(parts)))
-    return max(folders.values()) > 2
 
 
 def _containing_import_roots(path: Path, import_roots: tuple[Path, ...]) -> tuple[Path, ...]:
@@ -1254,7 +1252,9 @@ def _validation_import_bases(
     import_roots: tuple[Path, ...],
     relative_path: Path | None,
 ) -> tuple[tuple[tuple[Path, Path, Path], ...], tuple[str, ...]]:
-    relative_parent = relative_path.parent if relative_path is not None else Path()
+    relative_parent = (
+        _without_link_cycles(source_root, relative_path.parent) if relative_path is not None else Path()
+    )
     if not module.startswith("."):
         bases = (
             (path.parent, source_root, relative_parent),
@@ -1276,6 +1276,22 @@ def _validation_import_bases(
     return ((base, source_root, relative_base),), tuple(
         part for part in module[level:].split(".") if part
     )
+
+
+def _without_link_cycles(root: Path, relative: Path) -> Path:
+    """Drop each lap the path takes round a directory link back to its own ancestor, so
+    imports relative to it can't grow it forever."""
+    parts: list[str] = []
+    folders = [root.resolve()]
+    for part in relative.parts:
+        folder = root.joinpath(*parts, part).resolve()
+        if folder in folders:
+            lap = folders.index(folder)
+            del parts[lap:], folders[lap + 1 :]
+        else:
+            parts.append(part)
+            folders.append(folder)
+    return Path(*parts)
 
 
 def _is_relative_to(path: Path, root: Path) -> bool:

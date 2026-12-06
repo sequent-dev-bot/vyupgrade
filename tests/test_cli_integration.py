@@ -812,10 +812,11 @@ def test_working_dir_imports_validate_against_migrated_modules(
     )
 
 
-def test_working_dir_dependency_folder_stays_below_search_paths(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("inputs", [("contracts",), ("contracts", "foo/X.vy")], ids=["dependency", "selected"])
+def test_working_dir_module_folder_stays_below_search_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inputs: tuple[str, ...]
 ) -> None:
-    # Only contracts/ is migrated, so foo/X.vy is a dependency found through the working directory.
+    # contracts/C.vy finds foo/X.vy only through the working directory, selected or not.
     project = tmp_path / "project"
     for name, source in {
         "ext/X.vy": _constant_module("ONE", 1, pragma=""),
@@ -828,13 +829,13 @@ def test_working_dir_dependency_folder_stays_below_search_paths(
     report = tmp_path / "report.json"
 
     code = main(
-        ["contracts", "--write", "--target-version", "0.5.0a2", "--compiler-search-paths", "../ext",
+        [*inputs, "--write", "--target-version", "0.5.0a2", "--compiler-search-paths", "../ext",
          "--report-json", str(report)]
     )
 
     assert code == 0
-    [file] = json.loads(report.read_text())["files"]
-    assert file["validation"]["target_compile"] == "passed"
+    files = json.loads(report.read_text())["files"]
+    assert [file["validation"]["target_compile"] for file in files] == ["passed"] * len(inputs)
 
 
 def test_symlinked_working_dir_import_validates_against_migrated_module(
@@ -863,6 +864,28 @@ def test_symlinked_working_dir_import_validates_against_migrated_module(
         "real/Bar.vy": "passed", "real/Baz.vy": "passed", "foo/Baz.vy": "passed", "contracts/C.vy": "passed"
     }
     assert (tmp_path / "real" / "Bar.vy").read_text().startswith("#pragma version 0.5.0a2\n")
+
+
+def test_import_paths_through_a_directory_link_to_the_working_dir_validate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # loop -> . makes loop/loop/A.vy another path to A.vy.
+    for name, source in {
+        "A.vy": _constant_module("ONE", 1, pragma=""),
+        "contracts/C1.vy": _consumer("import loop.loop.A as A\n", "A.ONE"),
+        "contracts/C2.vy": _consumer("import A as A\n", "A.ONE"),
+    }.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(source, encoding="utf-8")
+    (tmp_path / "loop").symlink_to(tmp_path, target_is_directory=True)
+    monkeypatch.chdir(tmp_path)
+    report = tmp_path / "report.json"
+
+    code = main(["contracts", "--write", "--target-version", "0.5.0a2", "--report-json", str(report)])
+
+    assert code == 0
+    files = json.loads(report.read_text())["files"]
+    assert [file["validation"]["target_compile"] for file in files] == ["passed", "passed"]
 
 
 def test_explicit_source_compiler_compiles_a_module_reached_at_two_paths(

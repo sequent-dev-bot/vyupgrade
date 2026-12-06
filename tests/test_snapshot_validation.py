@@ -523,6 +523,21 @@ def test_import_closure_resolves_from_the_given_working_dir_only(tmp_path):
     assert inside.resolve_import(entry, "foo.Bar") == project / "foo" / "Bar.vy"
 
 
+def test_resolve_import_prefers_a_working_dir_module_over_a_search_path_interface(tmp_path):
+    for name, source in {
+        "lib/foo/Bar.vyi": "#pragma version 0.4.3\n",
+        "foo/Bar.vy": "#pragma version 0.4.3\n",
+        "contracts/C.vy": "#pragma version 0.4.3\nimport foo.Bar as Bar\nimport lib.foo.Bar as LB\n",
+    }.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(source)
+    entry = tmp_path / "contracts" / "C.vy"
+
+    snapshot = compiler.resolve_import_closure({entry: entry.read_text()}, (tmp_path / "lib",), cwd=tmp_path)
+
+    assert snapshot.resolve_import(entry, "foo.Bar") == tmp_path / "foo" / "Bar.vy"
+
+
 def test_import_closure_prefers_a_working_dir_module_when_the_working_dir_is_a_source_root(tmp_path):
     project = tmp_path / "project"
     for name, source in {
