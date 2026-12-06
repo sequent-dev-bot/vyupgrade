@@ -235,7 +235,7 @@ def _reserved_flag_storage(rule_context: RuleContext) -> tuple[str, list[Fix], l
     source = rule_context.source
     mask = rule_context.code_mask
     declaration = re.search(
-        r"^flag\s*:\s*public\s*\(\s*(?P<type>[^)\n]+)\s*\)(?P<comment>[ \t]*(?:#.*)?)$",
+        r"^flag\s*:\s*public\s*\(\s*(?P<type>[^)\n]+)\s*\)(?=[ \t]*(?:#|$))",
         source,
         re.MULTILINE,
     )
@@ -249,7 +249,7 @@ def _reserved_flag_storage(rule_context: RuleContext) -> tuple[str, list[Fix], l
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
     value_type = declaration.group("type").strip()
-    replacement = f"_flag: {value_type}{declaration.group('comment')}"
+    replacement = f"_flag: {value_type}"
     edits.append(TextEdit(declaration.start(), declaration.end(), replacement))
     fixes.append(
         Fix(
@@ -275,6 +275,8 @@ def _reserved_flag_storage(rule_context: RuleContext) -> tuple[str, list[Fix], l
         )
     insert_at = _first_top_level_function_offset(source)
     getter = f"@external\n@view\ndef flag() -> {value_type}:\n    return self._flag\n\n"
+    if insert_at == len(source) and not source.endswith(("\n", "\r")):
+        getter = "\n" + getter
     edits.append(TextEdit(insert_at, insert_at, getter))
     fixes.append(Fix("VY093", line_number(source, insert_at), "added flag getter", "", getter.rstrip()))
     return apply_edits(source, edits), fixes, []
