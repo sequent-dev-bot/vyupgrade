@@ -562,6 +562,119 @@ value: {struct_name}
     )
 
 
+_PRAGMA = "# pragma version 0.4.3\n"
+
+
+def _constant_module(name: str, value: int, *, pragma: str = _PRAGMA) -> str:
+    return f"{pragma}{name}: constant(uint256) = {value}\n"
+
+
+def _consumer(imports: str, expression: str) -> str:
+    return f"{_PRAGMA}{imports}\n@external\ndef value() -> uint256:\n    return {expression}\n"
+
+
+# Vyper also searches its working directory, below every -p path. Each case runs in ``project``.
+@pytest.mark.parametrize(
+    ("sources", "arguments"),
+    [
+        pytest.param(
+            {"foo/Bar.vy": _constant_module("ONE", 1),
+             "contracts/C.vy": _consumer("import foo.Bar as Bar\n", "Bar.ONE")},
+            ["."],
+            id="no-search-path",
+        ),
+        pytest.param(
+            {"lib/other/X.vy": _constant_module("TWO", 2),
+             "foo/Bar.vy": _constant_module("ONE", 1),
+             "contracts/C.vy": _consumer("import foo.Bar as Bar\n", "Bar.ONE")},
+            [".", "--compiler-search-paths", "lib"],
+            id="beside-library-root",
+        ),
+        pytest.param(
+            {"lib/other/X.vy": _constant_module("TWO", 2),
+             "foo/Bar.vy": _constant_module("ONE", 1),
+             "contracts/C.vy": _consumer("import foo.Bar as Bar\n", "Bar.ONE")},
+            [".", "--compiler-search-paths", "lib", "--include-dependencies", "--closure-output", "../closure"],
+            id="beside-library-root-with-dependencies",
+        ),
+        pytest.param(
+            {"src/foo/Bar.vy": _constant_module("ONE", 1),
+             "src/contracts/C.vy": _consumer("import src.foo.Bar as Bar\n", "Bar.ONE")},
+            ["."],
+            id="inputs-below-working-dir",
+        ),
+        pytest.param(
+            {"lib/dep/Util.vy": _constant_module("K", 3),
+             "foo/Bar.vy": f"{_PRAGMA}import dep.Util as Util\nONE: constant(uint256) = Util.K\n",
+             "contracts/C.vy": _consumer("import foo.Bar as Bar\n", "Bar.ONE")},
+            [".", "--compiler-search-paths", "lib"],
+            id="search-path-import-from-a-working-dir-module",
+        ),
+        pytest.param(
+            {"foo/X.vy": _constant_module("TWO", 2, pragma=""),
+             "../ext/X.vy": _constant_module("ONE", 1, pragma=""),
+             "contracts/C.vy": _consumer("import X as X\nimport foo.X as FX\n", "X.ONE + FX.TWO")},
+            ["contracts", "--compiler-search-paths", "../ext"],
+            id="working-dir-module-folder-below-search-path",
+        ),
+    ],
+)
+def test_working_dir_imports_validate_against_migrated_modules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sources: dict[str, str], arguments: list[str]
+) -> None:
+    statuses = _migrate_in_project(tmp_path, monkeypatch, sources, arguments, exit_code=0)
+
+    assert set(statuses.values()) == {"passed"}
+
+
+def test_working_dir_module_relative_import_binds_beside_it_not_a_search_path_namesake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sources = {
+        "lib/foo/Y.vy": _constant_module("Y", 2),
+        "foo/Y.vy": _constant_module("Y", 3),
+        "foo/X.vy": f"{_PRAGMA}from . import Y as Y\nONE: constant(uint256) = Y.Y\n",
+        "contracts/C.vy": _consumer("import foo.X as X\n", "X.ONE"),
+    }
+    arguments = ["contracts", "--compiler-search-paths", "lib", "--include-dependencies", "--closure-output", "../closure"]
+
+    _migrate_in_project(tmp_path, monkeypatch, sources, arguments, exit_code=0)
+
+    assert (tmp_path / "closure/foo/Y.vy").read_text().endswith("Y: constant(uint256) = 3\n")
+
+
+def test_module_imported_from_its_own_folder_and_the_working_dir_keeps_its_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sources = {
+        "foo/Bar.vy": _constant_module("ONE", 1),
+        "foo/UseBar.vy": _consumer("import Bar as Bar\n", "Bar.ONE"),
+        "contracts/C.vy": _consumer("import foo.Bar as Bar\n", "Bar.ONE"),
+    }
+
+    statuses = _migrate_in_project(tmp_path, monkeypatch, sources, ["."], exit_code=2)
+
+    assert statuses["foo/Bar.vy"] == statuses["foo/UseBar.vy"] == "passed"
+
+
+def _migrate_in_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sources: dict[str, str], arguments: list[str], *, exit_code: int
+) -> dict[str, str]:
+    project = tmp_path / "project"
+    for name, source in sources.items():
+        (project / name).parent.mkdir(parents=True, exist_ok=True)
+        (project / name).write_text(source, encoding="utf-8")
+    monkeypatch.chdir(project)
+    report = tmp_path / "report.json"
+
+    assert main([*arguments, "--write", "--target-version", "0.5.0a2", "--report-json", str(report)]) == exit_code
+
+    return {
+        Path(file["path"]).resolve().relative_to(project.resolve()).as_posix(): file["validation"]["target_compile"]
+        for file in json.loads(report.read_text())["files"]
+    }
+
+
 def test_real_ierc20_and_erc20_struct_names_remain_distinct(tmp_path: Path) -> None:
     contract = tmp_path / "token_struct.vy"
     source = """#pragma version 0.4.3

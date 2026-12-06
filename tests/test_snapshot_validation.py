@@ -504,3 +504,78 @@ def test_import_closures_scan_each_file_once(tmp_path, monkeypatch, all_inputs):
     for entry in entries:
         compiler._entry_closure(snapshot, entry)
     assert scans == []
+
+
+def _write_tree(root: Path, files: dict[str, str]) -> None:
+    for name, source in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(source, encoding="utf-8")
+
+
+def _closure(root: Path, inputs: tuple[str, ...], search_paths: tuple[str, ...] = ()) -> compiler.ImportClosure:
+    return compiler.resolve_import_closure(
+        {root / name: (root / name).read_text() for name in inputs},
+        tuple(root / path for path in search_paths),
+        cwd=root,
+    )
+
+
+def test_import_closure_captures_a_module_found_only_in_the_working_dir(tmp_path):
+    _write_tree(tmp_path, {"lib/other/X.vy": "", "foo/Bar.vy": "", "contracts/C.vy": "import foo.Bar as Bar\n"})
+
+    snapshot = _closure(tmp_path, ("contracts/C.vy", "foo/Bar.vy", "lib/other/X.vy"), ("lib",))
+
+    assert snapshot.working_root == tmp_path.resolve()
+    assert snapshot.layouts[(tmp_path / "foo/Bar.vy").resolve()] == Path("foo/Bar.vy")
+    assert snapshot.resolve_import(tmp_path / "contracts/C.vy", "foo.Bar") == (tmp_path / "foo/Bar.vy").resolve()
+    elsewhere = compiler.resolve_import_closure(
+        {tmp_path / "contracts/C.vy": "import foo.Bar as Bar\n"}, cwd=tmp_path / "lib"
+    )
+    assert (elsewhere.working_root, elsewhere.dependencies) == (None, ())
+
+
+def test_working_dir_module_searches_explicit_paths_before_its_own_folder(tmp_path):
+    _write_tree(
+        tmp_path,
+        {"foo/Bar.vy": "import Helper\n", "foo/Helper.vy": "", "lib/Helper.vy": "", "contracts/C.vy": "import foo.Bar\n"},
+    )
+
+    snapshot = _closure(tmp_path, ("contracts/C.vy",), ("lib",))
+
+    assert snapshot.dependencies == ((tmp_path / "foo/Bar.vy").resolve(), (tmp_path / "lib/Helper.vy").resolve())
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        pytest.param(
+            {"foo/Bar.vy": "", "foo/Baz.vy": "from . import Bar\n", "contracts/C.vy": "import foo.Bar\n"},
+            id="two-layouts",
+        ),
+        pytest.param(
+            {"foo/X.vy": "from . import Y\n", "foo/Y.vy": "", "lib/foo/Y.vy": "",
+             "contracts/C.vy": "import foo.Y\nimport foo.X\n"},
+            id="flattened-collision",
+        ),
+    ],
+)
+def test_working_dir_capture_that_would_change_the_closure_is_dropped(tmp_path, files):
+    _write_tree(tmp_path, files)
+    inputs = ("contracts/C.vy", *(name for name in files if name == "foo/Baz.vy"))
+
+    snapshot = _closure(tmp_path, inputs, ("lib",))
+
+    assert snapshot.working_root is None
+    assert snapshot.layouts == compiler.resolve_import_closure(
+        {tmp_path / name: (tmp_path / name).read_text() for name in inputs}, (tmp_path / "lib",), cwd=tmp_path / "lib"
+    ).layouts
+
+
+def test_symlinked_working_dir_import_is_not_captured(tmp_path):
+    _write_tree(tmp_path, {"real/Bar.vy": "", "contracts/C.vy": "import foo.Bar\n"})
+    (tmp_path / "foo").mkdir()
+    (tmp_path / "foo/Bar.vy").symlink_to(tmp_path / "real/Bar.vy")
+
+    snapshot = _closure(tmp_path, ("contracts/C.vy",))
+
+    assert (snapshot.working_root, snapshot.dependencies) == (None, ())

@@ -236,8 +236,19 @@ class _InitializationAnalysis:
         else:
             # Absolute imports use the entrypoint's search paths, not this module's
             # parent. Capture may include several candidates; require all to be stateless.
-            bases = (*self.snapshot.import_roots, *(path.parent for path in self.snapshot.files))
+            working_members = self.snapshot.working_dir_members()
+            bases = (
+                *self.snapshot.import_roots,
+                *(path.parent for path in self.snapshot.files if path not in working_members),
+            )
         parts = module.lstrip(".").split(".")
+        candidates = self._captured_modules(bases, parts)
+        if not candidates and not level and self.snapshot.working_root is not None:
+            # Vyper searches its working directory below every other path.
+            return self._captured_modules((self.snapshot.working_root,), parts)
+        return candidates
+
+    def _captured_modules(self, bases: tuple[Path, ...], parts: list[str]) -> set[Path]:
         # Vyper tries concrete modules before .vyi or .json interfaces across all roots.
         return {
             path
