@@ -546,22 +546,28 @@ def test_working_dir_module_searches_explicit_paths_before_its_own_folder(tmp_pa
 
 
 @pytest.mark.parametrize(
-    "files",
+    ("files", "inputs"),
     [
         pytest.param(
             {"foo/Bar.vy": "", "foo/Baz.vy": "from . import Bar\n", "contracts/C.vy": "import foo.Bar\n"},
+            ("contracts/C.vy", "foo/Baz.vy"),
             id="two-layouts",
         ),
         pytest.param(
             {"foo/X.vy": "from . import Y\n", "foo/Y.vy": "", "lib/foo/Y.vy": "",
              "contracts/C.vy": "import foo.Y\nimport foo.X\n"},
+            ("contracts/C.vy",),
             id="flattened-collision",
+        ),
+        pytest.param(
+            {"foo/Bar.vy": "", "foo/UseBar.vy": "", "contracts/C.vy": "import foo.Bar\n"},
+            ("contracts/C.vy", "foo/Bar.vy", "foo/UseBar.vy"),
+            id="input-leaving-its-project-neighbours",
         ),
     ],
 )
-def test_working_dir_capture_that_would_change_the_closure_is_dropped(tmp_path, files):
+def test_working_dir_capture_that_would_change_the_closure_is_dropped(tmp_path, files, inputs):
     _write_tree(tmp_path, files)
-    inputs = ("contracts/C.vy", *(name for name in files if name == "foo/Baz.vy"))
 
     snapshot = _closure(tmp_path, inputs, ("lib",))
 
@@ -579,3 +585,28 @@ def test_symlinked_working_dir_import_is_not_captured(tmp_path):
     snapshot = _closure(tmp_path, ("contracts/C.vy",))
 
     assert (snapshot.working_root, snapshot.dependencies) == (None, ())
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [("math.vy", "import math\n"), ("ethereum/ercs/IERC20.vyi", "from ethereum.ercs import IERC20\n")],
+)
+def test_working_dir_capture_skips_vyper_builtin_modules(tmp_path, path, source):
+    _write_tree(tmp_path, {path: "", "contracts/C.vy": source})
+
+    snapshot = _closure(tmp_path, ("contracts/C.vy",))
+
+    assert (snapshot.working_root, snapshot.dependencies) == (None, ())
+
+
+def test_import_closure_from_a_removed_working_dir_keeps_its_inputs(tmp_path, monkeypatch):
+    contract = (tmp_path / "C.vy").resolve()
+    contract.write_text("")
+    removed = tmp_path / "removed"
+    removed.mkdir()
+    monkeypatch.chdir(removed)
+    removed.rmdir()
+
+    snapshot = compiler.resolve_import_closure({contract: ""})
+
+    assert (snapshot.roots, snapshot.working_root) == ((contract,), None)

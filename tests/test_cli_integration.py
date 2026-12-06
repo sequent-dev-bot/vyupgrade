@@ -643,18 +643,20 @@ def test_working_dir_module_relative_import_binds_beside_it_not_a_search_path_na
     assert (tmp_path / "closure/foo/Y.vy").read_text().endswith("Y: constant(uint256) = 3\n")
 
 
+# The full-width import is NFKC-normalized by Vyper but invisible to the import scanner.
+@pytest.mark.parametrize("bar_import", ["import Bar as Bar\n", "import \uff22ar as Bar\n"], ids=["ascii", "unscanned"])
 def test_module_imported_from_its_own_folder_and_the_working_dir_keeps_its_validation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bar_import: str
 ) -> None:
     sources = {
-        "foo/Bar.vy": _constant_module("ONE", 1),
-        "foo/UseBar.vy": _consumer("import Bar as Bar\n", "Bar.ONE"),
+        "foo/Bar.vy": _constant_module("ONE", 1, pragma="# pragma version >=0.4.3\n"),
+        "foo/UseBar.vy": _consumer(bar_import, "Bar.ONE"),
         "contracts/C.vy": _consumer("import foo.Bar as Bar\n", "Bar.ONE"),
     }
 
-    statuses = _migrate_in_project(tmp_path, monkeypatch, sources, ["."], exit_code=2)
+    statuses = _migrate_in_project(tmp_path, monkeypatch, sources, ["."], exit_code=0)
 
-    assert statuses["foo/Bar.vy"] == statuses["foo/UseBar.vy"] == "passed"
+    assert set(statuses.values()) == {"passed"}
 
 
 def _migrate_in_project(

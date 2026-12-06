@@ -728,8 +728,11 @@ def resolve_import_closure(
             source_roots, search_roots, resolved_sources, import_candidates
         )
     }
-    working_root: Path | None = (Path.cwd() if cwd is None else cwd).resolve()
-    if working_root in import_roots:
+    try:
+        working_root: Path | None = (Path.cwd() if cwd is None else cwd).resolve()
+    except FileNotFoundError:  # the process's working directory was removed
+        working_root = None
+    if working_root is None or working_root in import_roots:
         working_root = None
     else:
         # Vyper also searches its working directory, below every -p path. Capture what an import
@@ -751,7 +754,7 @@ def resolve_import_closure(
         except _WorkingDirCaptureRejectedError:
             working_root = None
         else:
-            if _extends_closure(members, with_working, working_root):
+            if _extends_closure(members, with_working, working_root, frozenset(resolved_sources)):
                 members, import_candidates = with_working, working_candidates
             else:
                 working_root = None
@@ -790,6 +793,10 @@ def resolve_import_closure(
     )
 
 
+# Vyper loads these from its own package before searching any path.
+_VYPER_BUILTIN_MODULE_PREFIXES = ("ethereum.ercs", "math")
+
+
 class _WorkingDirCaptureRejectedError(Exception):
     """Capturing through the working directory would reach a module the closure can't stage as found."""
 
@@ -797,7 +804,9 @@ class _WorkingDirCaptureRejectedError(Exception):
 _ClosureMembers = Mapping[Path, tuple["_ResolvedValidationImport", str, tuple["_ResolvedValidationImport", ...]]]
 
 
-def _extends_closure(without: _ClosureMembers, with_working: _ClosureMembers, working_root: Path) -> bool:
+def _extends_closure(
+    without: _ClosureMembers, with_working: _ClosureMembers, working_root: Path, inputs: frozenset[Path]
+) -> bool:
     """Whether capturing through the working directory only adds to the closure."""
 
     def edges(members: _ClosureMembers) -> dict[Path, set[Path]]:
@@ -816,6 +825,11 @@ def _extends_closure(without: _ClosureMembers, with_working: _ClosureMembers, wo
         if path not in without or without[path][0] != location
     }
     if any(with_working[path][0].root != working_root for path in moved if path in without):
+        return False
+    # Entries keep their project's other inputs without an import edge, so an input that moves
+    # would drop out of its neighbours' compiles.
+    old_roots = Counter(without[path][0].root for path in inputs if path in without)
+    if any(old_roots[without[path][0].root] > 1 for path in moved if path in without and path in inputs):
         return False
     # Each new or moved member must keep a flattened layout of its own.
     layouts = Counter(location.relative_path for location, _source, _imports in with_working.values())
@@ -1125,7 +1139,7 @@ def _validation_import_sources(
             resolved = _resolve_validation_import(
                 path, source_root, module, names, fallback_roots, relative_path, import_candidates
             )
-        if not resolved and working_roots and not module.startswith("."):
+        if not resolved and working_roots and not module.startswith((".", *_VYPER_BUILTIN_MODULE_PREFIXES)):
             resolved = _resolve_validation_import(
                 path, source_root, module, names, working_roots, relative_path, import_candidates, own_roots=False
             )
