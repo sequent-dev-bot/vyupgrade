@@ -5,6 +5,7 @@ import tokenize
 import unicodedata
 from bisect import bisect_left
 from collections.abc import Iterator
+from dataclasses import dataclass
 
 from ..analysis import SourceFacts, parse_source_facts
 from ..models import Diagnostic, Fix
@@ -23,7 +24,9 @@ from ..source import (
     code_mask,
     find_matching,
     line_number,
+    line_offsets,
     logical_statement_tokens,
+    logical_statements,
     lone_cr_as_lf,
     replace_identifier,
     split_top_level_arg_spans,
@@ -364,24 +367,14 @@ def _first_top_level_function_offset(source: str) -> int:
 
 def _unreachable_code(rule_context: RuleContext) -> tuple[str, list[Fix], list[Diagnostic]]:
     source = rule_context.source
-    lines = source.splitlines(keepends=True)
-    offsets = _line_offsets(lines)
-    remove: set[int] = set()
-    for function_line, end_line in sorted(rule_context.facts.function_ends.items()):
-        def_index = function_line - 1
-        if def_index < 0 or def_index >= len(lines):
-            continue
-        function_indent = _line_indent(lines[def_index])
-        body_start = _function_body_start_line(lines, def_index, end_line)
-        body_indent = _first_child_indent(lines, body_start, end_line, function_indent)
-        if body_indent is None:
-            continue
-        _scan_terminal_block(lines, body_start, end_line, body_indent, remove)
-    if not remove:
-        return source, [], []
+    scanner = _UnreachableScanner(source)
+    scanner.scan_functions()
+    offsets = line_offsets(source)
+    if offsets[-1] != len(source):
+        offsets.append(len(source))
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
-    for start, end in _contiguous_line_ranges(remove):
+    for start, end in _contiguous_line_ranges(scanner.remove):
         edit_start = offsets[start]
         edit_end = offsets[end]
         before = source[edit_start:edit_end].rstrip("\n")
@@ -398,177 +391,88 @@ def _unreachable_code(rule_context: RuleContext) -> tuple[str, list[Fix], list[D
     return apply_edits(source, edits), fixes, []
 
 
-def _line_offsets(lines: list[str]) -> list[int]:
-    offsets: list[int] = []
-    cursor = 0
-    for line in lines:
-        offsets.append(cursor)
-        cursor += len(line)
-    offsets.append(cursor)
-    return offsets
+@dataclass(frozen=True)
+class _Statement:
+    start_line: int
+    end_line: int
+    indent: int
+    keyword: str
+    opens_suite: bool
 
 
-def _line_indent(line: str) -> int:
-    return len(line) - len(line.lstrip(" \t"))
-
-
-def _function_body_start_line(lines: list[str], def_index: int, end: int) -> int:
-    balance = 0
-    for index in range(def_index, min(end, len(lines))):
-        statement = lines[index].split("#", 1)[0]
-        for char in statement:
-            if char in "([{":
-                balance += 1
-            elif char in ")]}" and balance > 0:
-                balance -= 1
-        if balance == 0 and statement.rstrip().endswith(":"):
-            return index + 1
-    return def_index + 1
-
-
-def _significant_line(line: str) -> bool:
-    stripped = line.strip()
-    return bool(stripped) and not stripped.startswith("#")
-
-
-def _first_child_indent(
-    lines: list[str], start: int, end: int, parent_indent: int
-) -> int | None:
-    for index in range(start, min(end, len(lines))):
-        if not _significant_line(lines[index]):
-            continue
-        indent = _line_indent(lines[index])
-        if indent > parent_indent:
-            return indent
-        if indent <= parent_indent:
-            return None
-    return None
-
-
-def _scan_terminal_block(
-    lines: list[str], start: int, end: int, indent: int, remove: set[int]
-) -> bool:
-    index = start
-    while index < min(end, len(lines)):
-        line = lines[index]
-        if not _significant_line(line):
-            index += 1
-            continue
-        current_indent = _line_indent(line)
-        if current_indent < indent:
-            break
-        if current_indent > indent:
-            index += 1
-            continue
-        stripped = line.strip()
-        quote = _triple_quote_start(stripped)
-        if quote is not None:
-            index = _triple_quoted_string_end(lines, index, end, quote) + 1
-            continue
-        if _is_if_header(stripped):
-            chain_end, terminates = _if_chain_terminates(lines, index, end, indent, remove)
-            if terminates:
-                _mark_unreachable_after(lines, chain_end, end, indent, remove)
-                return True
-            index = chain_end
-            continue
-        if _is_terminator(stripped):
-            _mark_unreachable_after(
-                lines, _continued_statement_end(lines, index, end), end, indent, remove
+class _UnreachableScanner:
+    def __init__(self, source: str) -> None:
+        self.statements = [
+            _Statement(
+                first.start[0] - 1,
+                last.end[0],
+                len(first.line[:first.start[1]].expandtabs(8)),
+                first.string,
+                last.string == ":",
             )
-            return True
-        child_indent = _first_child_indent(lines, index + 1, end, indent)
-        if child_indent is not None:
-            block_end = _next_statement_index(lines, index + 1, end, indent)
-            _scan_terminal_block(lines, index + 1, block_end, child_indent, remove)
-        index = _next_statement_index(lines, index + 1, end, indent)
-    return False
+            for first, last in logical_statements(source)
+        ]
+        self.remove: set[int] = set()
 
+    def scan_functions(self) -> None:
+        end = len(self.statements)
+        for index, statement in enumerate(self.statements):
+            if statement.indent == 0 and statement.keyword == "def" and statement.opens_suite:
+                body_end = self._suite_end(index, end)
+                self._scan_suite(index + 1, body_end)
 
-def _if_chain_terminates(
-    lines: list[str], start: int, end: int, indent: int, remove: set[int]
-) -> tuple[int, bool]:
-    index = start
-    has_else = False
-    branch_results: list[bool] = []
-    while index < min(end, len(lines)):
-        stripped = lines[index].strip()
-        if index == start:
-            if not _is_if_header(stripped):
-                break
-        elif _is_elif_header(stripped):
-            pass
-        elif _is_else_header(stripped):
-            has_else = True
-        else:
-            break
-        branch_start = index + 1
-        branch_end = _next_if_branch_or_block_end(lines, branch_start, end, indent)
-        body_indent = _first_child_indent(lines, branch_start, branch_end, indent)
-        branch_results.append(
-            body_indent is not None
-            and _scan_terminal_block(lines, branch_start, branch_end, body_indent, remove)
+    def _suite_end(self, header: int, end: int) -> int:
+        indent = self.statements[header].indent
+        index = header + 1
+        while index < end and self.statements[index].indent > indent:
+            index += 1
+        return index
+
+    def _scan_suite(self, index: int, end: int) -> bool:
+        while index < end:
+            statement = self.statements[index]
+            if statement.keyword == "if" and statement.opens_suite:
+                index, terminates = self._scan_if_chain(index, end)
+                if terminates:
+                    if index < end:
+                        self._mark_unreachable(self.statements[index].start_line, end)
+                    return True
+                continue
+            if statement.keyword in {"return", "raise", "break", "continue"}:
+                if index + 1 < end:
+                    self._mark_unreachable(statement.end_line, end)
+                return True
+            suite_end = self._suite_end(index, end)
+            self._scan_suite(index + 1, suite_end)
+            index = suite_end
+        return False
+
+    def _mark_unreachable(self, start_line: int, end: int) -> None:
+        end_line = (
+            self.statements[end].start_line if end < len(self.statements)
+            else self.statements[-1].end_line
         )
-        index = branch_end
-        if index >= min(end, len(lines)):
-            break
-        next_line = lines[index]
-        if not _significant_line(next_line) or _line_indent(next_line) != indent:
-            break
-        next_stripped = next_line.strip()
-        if not (_is_elif_header(next_stripped) or _is_else_header(next_stripped)):
-            break
-    return index, has_else and all(branch_results)
+        self.remove.update(range(start_line, end_line))
 
-
-def _next_if_branch_or_block_end(lines: list[str], start: int, end: int, indent: int) -> int:
-    index = start
-    while index < min(end, len(lines)):
-        if not _significant_line(lines[index]):
-            index += 1
-            continue
-        current_indent = _line_indent(lines[index])
-        if current_indent == indent and (
-            _is_elif_header(lines[index].strip()) or _is_else_header(lines[index].strip())
-        ):
-            return index
-        if current_indent <= indent:
-            return index
-        index += 1
-    return min(end, len(lines))
-
-
-def _next_statement_index(lines: list[str], start: int, end: int, indent: int) -> int:
-    index = start
-    while index < min(end, len(lines)):
-        if not _significant_line(lines[index]):
-            index += 1
-            continue
-        current_indent = _line_indent(lines[index])
-        if current_indent <= indent:
-            return index
-        index += 1
-    return min(end, len(lines))
-
-
-def _mark_unreachable_after(
-    lines: list[str], start: int, end: int, indent: int, remove: set[int]
-) -> None:
-    first_unreachable: int | None = None
-    for index in range(start, min(end, len(lines))):
-        if not _significant_line(lines[index]):
-            continue
-        current_indent = _line_indent(lines[index])
-        if current_indent < indent:
-            return
-        first_unreachable = index
-        break
-    if first_unreachable is None:
-        return
-    for index in range(start, min(end, len(lines))):
-        if _significant_line(lines[index]) and _line_indent(lines[index]) < indent:
-            break
-        remove.add(index)
+    def _scan_if_chain(self, index: int, end: int) -> tuple[int, bool]:
+        indent = self.statements[index].indent
+        all_terminate = True
+        while True:
+            branch = self.statements[index]
+            branch_end = self._suite_end(index, end)
+            all_terminate = self._scan_suite(index + 1, branch_end) and all_terminate
+            if branch.keyword == "else":
+                return branch_end, all_terminate
+            if branch_end == end:
+                return branch_end, False
+            following = self.statements[branch_end]
+            if (
+                following.indent != indent
+                or following.keyword not in {"elif", "else"}
+                or not following.opens_suite
+            ):
+                return branch_end, False
+            index = branch_end
 
 
 def _contiguous_line_ranges(lines: set[int]) -> list[tuple[int, int]]:
@@ -579,74 +483,6 @@ def _contiguous_line_ranges(lines: set[int]) -> list[tuple[int, int]]:
         else:
             ranges[-1] = (ranges[-1][0], line + 1)
     return ranges
-
-
-def _is_terminator(stripped: str) -> bool:
-    statement = stripped.split("#", 1)[0].rstrip()
-    if not _balanced_delimiters(statement):
-        return False
-    return statement in {"return", "raise", "break", "continue"} or statement.startswith(
-        (
-            "return ",
-            "return(",
-            "raise ",
-            "break ",
-            "continue ",
-        )
-    )
-
-
-def _triple_quote_start(stripped: str) -> str | None:
-    for quote in ('"""', "'''"):
-        if stripped.startswith(quote):
-            return quote
-    return None
-
-
-def _triple_quoted_string_end(lines: list[str], start: int, end: int, quote: str) -> int:
-    limit = min(end, len(lines))
-    if lines[start].strip().count(quote) >= 2:
-        return start
-    index = start + 1
-    while index < limit:
-        if quote in lines[index]:
-            return index
-        index += 1
-    return limit - 1
-
-
-def _continued_statement_end(lines: list[str], index: int, end: int) -> int:
-    limit = min(end, len(lines))
-    while index < limit and _line_continues(lines[index]):
-        index += 1
-    return min(index + 1, limit)
-
-
-def _line_continues(line: str) -> bool:
-    return line.split("#", 1)[0].rstrip().endswith("\\")
-
-
-def _balanced_delimiters(text: str) -> bool:
-    pairs = {"(": ")", "[": "]", "{": "}"}
-    stack: list[str] = []
-    for char in text:
-        if char in pairs:
-            stack.append(pairs[char])
-        elif char in pairs.values() and (not stack or stack.pop() != char):
-            return False
-    return not stack
-
-
-def _is_if_header(stripped: str) -> bool:
-    return stripped.startswith(("if ", "if("))
-
-
-def _is_elif_header(stripped: str) -> bool:
-    return stripped.startswith(("elif ", "elif("))
-
-
-def _is_else_header(stripped: str) -> bool:
-    return stripped.startswith("else:")
 
 
 def _struct_kwargs(rule_context: RuleContext) -> tuple[str, list[Fix], list[Diagnostic]]:

@@ -260,6 +260,26 @@ def f() -> uint256:
     assert not any(fix.rule == "VY092" for fix in result.fixes)
 
 
+def test_unreachable_code_ignores_return_text_in_multiline_assignment(config) -> None:
+    source = '''# @version 0.3.10
+message: String[64]
+updated: public(bool)
+
+@external
+def f(enabled: bool):
+    if enabled:
+        self.message = """hello
+        return #"""
+    else:
+        return
+    self.updated = True
+'''
+
+    result = apply_rules(source, config(target_version="0.4.3", select=frozenset({"VY092"})))
+
+    assert result.source == source
+
+
 def test_unreachable_code_after_exhaustive_if_chain_is_removed(config) -> None:
     source = """# @version 0.3.10
 @external
