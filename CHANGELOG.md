@@ -15,7 +15,8 @@
   search paths in Vyper's own order: the working directory lowest, then the
   configured search paths as given, then the project roots. It no longer adds
   each module's folder or sorts the paths, so a staged folder can't outrank an
-  explicit search path the live compile prefers.
+  explicit search path the live compile prefers. A search path given twice
+  counts at its last position, where Vyper searches it.
 
 ## 0.11.0 - 2026-11-18
 

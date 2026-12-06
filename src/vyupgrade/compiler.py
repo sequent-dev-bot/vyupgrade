@@ -894,7 +894,13 @@ def materialize_target_overlay(
     staged_search_paths: set[Path] = set()
     working = () if include_dependencies or snapshot.working_root is None else (snapshot.working_root,)
     common = Path(
-        os.path.commonpath([str(snapshot.common_root), *map(str, working), *(str(p.parent) for p in contents)])
+        os.path.commonpath(
+            [
+                str(snapshot.common_root),
+                *map(str, working),
+                *(str(alias.parent) for path in contents for alias in (path, *snapshot.import_paths(path))),
+            ]
+        )
     )
     aliases: dict[Path, Path] = {}
     found_in_working_dir = {location.path for location in snapshot._location_imports if location.through_working_dir}
@@ -948,12 +954,12 @@ def materialize_target_overlay(
     return TargetOverlay(
         root=root, paths=MappingProxyType(paths), source_roots=snapshot.import_roots,
         search_paths=tuple(
-            dict.fromkeys(
-                staged
-                for path in (*snapshot.search_roots, *snapshot.source_roots)
-                if path != snapshot.working_dir
-                and (staged := root / path.relative_to(common) if path.is_relative_to(common) else path).is_dir()
+            staged
+            for path in (
+                *snapshot.search_roots,
+                *(source_root for source_root in snapshot.source_roots if source_root != snapshot.working_dir),
             )
+            if path.is_relative_to(common) and (staged := root / path.relative_to(common)).is_dir()
         ),
         working_root=staged_working_dir,
     )
@@ -2249,7 +2255,9 @@ def _compiler_search_path_args(
     if version is not None and version < Version("0.4.0"):
         # Legacy argparse accepts one import root; repeated -p silently keeps the last.
         paths = paths[:1]
-    return [argument for search_path in dict.fromkeys(paths) for argument in ("-p", str(search_path))]
+    # Vyper searches the last -p first, so a repeated path counts only at its last position.
+    unique = reversed(dict.fromkeys(reversed(paths)))
+    return [argument for search_path in unique for argument in ("-p", str(search_path))]
 
 
 def _unsupported_output_format(stderr: str, formats: tuple[str, ...]) -> str | None:

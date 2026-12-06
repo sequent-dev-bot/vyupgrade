@@ -926,6 +926,16 @@ def test_symlinked_working_dir_import_validates_against_migrated_module(
             ["Top.vy", "../other", "--compiler-search-paths", "../aext"],
             id="working-dir-project-module-under-a-search-path-name",
         ),
+        pytest.param(
+            {
+                "w/X.vy": _constant_module("TWO", 2, pragma=""),
+                "aext/X.vy": _constant_module("ONE", 1, pragma=""),
+                "other/C.vy": _consumer("import X as X\n", "X.TWO"),
+            },
+            "w",
+            ["../other", "--compiler-search-paths", "../aext", "."],
+            id="explicit-working-dir-search-path-after-another",
+        ),
     ],
 )
 def test_working_dir_module_folder_stays_below_search_paths_inside_project_roots(
@@ -942,6 +952,30 @@ def test_working_dir_module_folder_stays_below_search_paths_inside_project_roots
     assert code == 0
     files_report = json.loads(report.read_text())["files"]
     assert [file["validation"]["target_compile"] for file in files_report] == ["passed"] * len(files_report)
+
+
+def test_search_path_link_into_the_project_validates_against_migrated_module(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name, source in {
+        "proj/pyproject.toml": "[project]\nname='proj'\nversion='0.1.0'\n",
+        "proj/real/Bar.vy": _constant_module("ONE", 1),
+        "proj/contracts/C.vy": _consumer("import alias.Bar as Bar\n", "Bar.ONE"),
+    }.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(source, encoding="utf-8")
+    (tmp_path / "ext" / "alias").mkdir(parents=True)
+    (tmp_path / "ext" / "alias" / "Bar.vy").symlink_to(tmp_path / "proj" / "real" / "Bar.vy")
+    monkeypatch.chdir(tmp_path)
+    report = tmp_path / "report.json"
+
+    code = main(
+        ["proj", "--compiler-search-paths", "ext", "--write", "--target-version", "0.5.0a2",
+         "--report-json", str(report)]
+    )
+
+    assert code == 0
+    assert [file["validation"]["target_compile"] for file in json.loads(report.read_text())["files"]] == ["passed"] * 2
 
 
 def test_import_paths_through_a_directory_link_to_the_working_dir_validate(
