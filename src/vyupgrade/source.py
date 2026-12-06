@@ -39,28 +39,42 @@ def lone_cr_as_lf(source: str) -> str:
     return _LONE_CR.sub("\n", source) if "\r" in source else source
 
 
-def logical_statement_tokens(source: str) -> Iterator[list[tokenize.TokenInfo]]:
-    """Yield the code tokens of each complete logical statement."""
-    statement = []
+@dataclass(frozen=True)
+class LogicalStatement:
+    tokens: list[tokenize.TokenInfo]
+    comments: list[tokenize.TokenInfo]
+    depth: int
+    end_line: int
+
+
+def logical_statements(source: str) -> Iterator[LogicalStatement]:
+    tokens: list[tokenize.TokenInfo] = []
+    comments: list[tokenize.TokenInfo] = []
+    depth = 0
     try:
         for token in tokenize.generate_tokens(io.StringIO(lone_cr_as_lf(source)).readline):
-            if token.type == tokenize.NEWLINE:
-                if statement:
-                    yield statement
-                    statement = []
-            elif token.type not in {
-                tokenize.NL, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT, tokenize.ENDMARKER,
-            }:
-                statement.append(token)
+            if token.type == tokenize.INDENT:
+                depth += 1
+            elif token.type == tokenize.DEDENT:
+                depth -= 1
+            elif token.type == tokenize.NEWLINE:
+                if tokens:
+                    yield LogicalStatement(tokens, comments, depth, token.start[0])
+                    tokens = []
+                    comments = []
+            elif token.type == tokenize.COMMENT:
+                if tokens:
+                    comments.append(token)
+            elif token.type not in {tokenize.NL, tokenize.ENDMARKER}:
+                tokens.append(token)
     except (IndentationError, tokenize.TokenError):
         # Rule-only callers may supply incomplete source.
         return
 
 
-def logical_statements(source: str) -> Iterator[tuple[tokenize.TokenInfo, tokenize.TokenInfo]]:
-    """Yield the first and last code token of each complete logical statement."""
-    for statement in logical_statement_tokens(source):
-        yield statement[0], statement[-1]
+def logical_statement_tokens(source: str) -> Iterator[list[tokenize.TokenInfo]]:
+    for statement in logical_statements(source):
+        yield statement.tokens
 
 
 def code_mask(source: str) -> list[bool]:

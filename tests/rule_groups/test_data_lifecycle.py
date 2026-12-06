@@ -300,6 +300,28 @@ def f(kind: uint256) -> uint256:
     assert any(fix.rule == "VY092" for fix in result.fixes)
 
 
+def test_unreachable_code_removes_continued_statement_and_keeps_pragmas(config) -> None:
+    source = """# @version 0.3.10
+@external
+def f(enabled: bool):
+    if enabled:
+        return
+    else:
+        return
+    \\
+    pass  # pragma optimize none
+
+# pragma evm-version shanghai
+@external
+def g():
+    pass
+"""
+
+    result = apply_rules(source, config(target_version="0.4.3", select=frozenset({"VY092"})))
+
+    assert result.source == source.replace("    \\\n    pass  #", "    #")
+
+
 def test_unreachable_code_inside_loop_is_removed(config) -> None:
     source = """# @version 0.3.10
 @external

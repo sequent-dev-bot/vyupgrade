@@ -19,6 +19,7 @@ from ..rule_helpers import (
 )
 from ..rule_registry import Rule, RuleContext, crossing
 from ..source import (
+    LogicalStatement,
     TextEdit,
     apply_edits,
     code_mask,
@@ -369,23 +370,21 @@ def _unreachable_code(rule_context: RuleContext) -> tuple[str, list[Fix], list[D
     source = rule_context.source
     scanner = _UnreachableScanner(source)
     scanner.scan_functions()
-    offsets = line_offsets(source)
-    if offsets[-1] != len(source):
-        offsets.append(len(source))
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
     for start, end in _contiguous_line_ranges(scanner.remove):
-        edit_start = offsets[start]
-        edit_end = offsets[end]
+        edit_start = scanner.offsets[start]
+        edit_end = scanner.offsets[end]
         before = source[edit_start:edit_end].rstrip("\n")
-        edits.append(TextEdit(edit_start, edit_end, ""))
+        after = "".join(scanner.comments[line] for line in range(start, end) if line in scanner.comments)
+        edits.append(TextEdit(edit_start, edit_end, after))
         fixes.append(
             Fix(
                 "VY092",
                 start + 1,
                 "removed unreachable code",
                 before,
-                "",
+                after.rstrip("\n"),
             )
         )
     return apply_edits(source, edits), fixes, []
@@ -394,37 +393,45 @@ def _unreachable_code(rule_context: RuleContext) -> tuple[str, list[Fix], list[D
 @dataclass(frozen=True)
 class _Statement:
     start_line: int
-    end_line: int
-    indent: int
-    keyword: str
-    opens_suite: bool
+    logical: LogicalStatement
+
+    @property
+    def keyword(self) -> str:
+        return self.logical.tokens[0].string
+
+    @property
+    def opens_suite(self) -> bool:
+        return self.logical.tokens[-1].string == ":"
 
 
 class _UnreachableScanner:
     def __init__(self, source: str) -> None:
-        self.statements = [
-            _Statement(
-                first.start[0] - 1,
-                last.end[0],
-                len(first.line[:first.start[1]].expandtabs(8)),
-                first.string,
-                last.string == ":",
-            )
-            for first, last in logical_statements(source)
-        ]
+        self.source = source
+        self.offsets = line_offsets(source)
+        if self.offsets[-1] != len(source):
+            self.offsets.append(len(source))
+        self.statements: list[_Statement] = []
+        prior_end = 0
+        for logical in logical_statements(source):
+            start = logical.tokens[0].start[0] - 1
+            while start > prior_end and source[self.offsets[start - 1]:self.offsets[start]].strip() == "\\":
+                start -= 1
+            self.statements.append(_Statement(start, logical))
+            prior_end = logical.end_line
         self.remove: set[int] = set()
+        self.comments: dict[int, str] = {}
 
     def scan_functions(self) -> None:
         end = len(self.statements)
         for index, statement in enumerate(self.statements):
-            if statement.indent == 0 and statement.keyword == "def" and statement.opens_suite:
+            if statement.logical.depth == 0 and statement.keyword == "def" and statement.opens_suite:
                 body_end = self._suite_end(index, end)
                 self._scan_suite(index + 1, body_end)
 
     def _suite_end(self, header: int, end: int) -> int:
-        indent = self.statements[header].indent
+        depth = self.statements[header].logical.depth
         index = header + 1
-        while index < end and self.statements[index].indent > indent:
+        while index < end and self.statements[index].logical.depth > depth:
             index += 1
         return index
 
@@ -434,28 +441,30 @@ class _UnreachableScanner:
             if statement.keyword == "if" and statement.opens_suite:
                 index, terminates = self._scan_if_chain(index, end)
                 if terminates:
-                    if index < end:
-                        self._mark_unreachable(self.statements[index].start_line, end)
+                    self._mark_unreachable(index, end)
                     return True
                 continue
             if statement.keyword in {"return", "raise", "break", "continue"}:
-                if index + 1 < end:
-                    self._mark_unreachable(statement.end_line, end)
+                self._mark_unreachable(index + 1, end)
                 return True
             suite_end = self._suite_end(index, end)
             self._scan_suite(index + 1, suite_end)
             index = suite_end
         return False
 
-    def _mark_unreachable(self, start_line: int, end: int) -> None:
-        end_line = (
-            self.statements[end].start_line if end < len(self.statements)
-            else self.statements[-1].end_line
-        )
-        self.remove.update(range(start_line, end_line))
+    def _mark_unreachable(self, index: int, end: int) -> None:
+        for statement in self.statements[index:end]:
+            self.remove.update(range(statement.start_line, statement.logical.end_line))
+            for comment in statement.logical.comments:
+                row, column = comment.start
+                indent = len(comment.line) - len(comment.line.lstrip(" \t"))
+                self.comments[row - 1] = (
+                    self.source[self.offsets[row - 1]:self.offsets[row - 1] + indent]
+                    + self.source[self.offsets[row - 1] + column:self.offsets[row]]
+                )
 
     def _scan_if_chain(self, index: int, end: int) -> tuple[int, bool]:
-        indent = self.statements[index].indent
+        depth = self.statements[index].logical.depth
         all_terminate = True
         while True:
             branch = self.statements[index]
@@ -467,7 +476,7 @@ class _UnreachableScanner:
                 return branch_end, False
             following = self.statements[branch_end]
             if (
-                following.indent != indent
+                following.logical.depth != depth
                 or following.keyword not in {"elif", "else"}
                 or not following.opens_suite
             ):

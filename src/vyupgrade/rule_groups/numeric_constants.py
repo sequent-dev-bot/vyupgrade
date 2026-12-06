@@ -184,7 +184,8 @@ def _arithmetic_spans(source: str) -> Iterator[tuple[int, int, str | None]]:
     if "**" not in source:
         return
     offsets = line_offsets(source)
-    for first, last in logical_statements(source):
+    for logical_statement in logical_statements(source):
+        first, last = logical_statement.tokens[0], logical_statement.tokens[-1]
         start = offsets[first.start[0] - 1] + first.start[1]
         end = offsets[last.end[0] - 1] + last.end[1]
         statement = source[start:end]
