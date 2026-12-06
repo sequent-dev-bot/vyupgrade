@@ -48,10 +48,13 @@ class LogicalStatement:
 
 
 def logical_statements(source: str) -> Iterator[LogicalStatement]:
+    """Yield complete statements and raise on lexical errors."""
     tokens: list[tokenize.TokenInfo] = []
     comments: list[tokenize.TokenInfo] = []
     depth = 0
     for token in tokenize.generate_tokens(io.StringIO(lone_cr_as_lf(source)).readline):
+        if token.type == tokenize.ERRORTOKEN:
+            raise tokenize.TokenError("invalid token", token.start)
         if token.type == tokenize.INDENT:
             depth += 1
         elif token.type == tokenize.DEDENT:

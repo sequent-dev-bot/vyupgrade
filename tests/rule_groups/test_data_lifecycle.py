@@ -342,9 +342,11 @@ x: public(uint256)
 
 @pytest.mark.parametrize("body", [
     "\f    pass\n    if enabled:\n        return\n\f    self.updated = True\n",
+    "\f    return\n\f    self.updated = True\n",
+    "\treturn\n\tself.updated = True\n",
     " if enabled:\n  return\n \\\n\tself.updated = True\n",
     " if enabled:\n  return\n \\\n  self.updated = True\n",
-], ids=["form-feed", "tab-after-continuation", "indent-after-continuation"])
+], ids=["form-feed-dedent", "form-feed", "tab", "tab-after-continuation", "indent-after-continuation"])
 def test_unreachable_code_respects_compiler_indentation(config, body: str) -> None:
     source = f"""# @version 0.3.10
 updated: bool
@@ -358,13 +360,17 @@ def f(enabled: bool):
     assert result.source == source
 
 
-def test_unreachable_code_keeps_source_with_unterminated_string(config) -> None:
-    source = """# @version 0.3.10
+@pytest.mark.parametrize("tail", [
+    "    value: String[32] = 'unfinished\n",
+    "    value: String[32] = 'unfinished\\\nstill unfinished\n",
+], ids=["one-line", "continued-to-eof"])
+def test_unreachable_code_keeps_source_with_unterminated_string(config, tail: str) -> None:
+    source = f"""# @version 0.3.10
 @external
 def f():
     return
-    value: String[32] = 'unfinished
-"""
+    pass
+{tail}"""
 
     result = apply_rules(source, config(target_version="0.4.3", select=frozenset({"VY092"})))
 
