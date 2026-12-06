@@ -273,6 +273,8 @@ class _ResolvedValidationImport:
     path: Path
     root: Path
     relative_path: Path
+    # Found only by Vyper's implicit search of its working directory, below every -p path.
+    through_working_dir: bool = False
 
 
 def unavailable_validation_artifacts(result: CompileResult) -> list[str]:
@@ -893,6 +895,7 @@ def materialize_target_overlay(
         os.path.commonpath([str(snapshot.common_root), *map(str, working), *(str(p.parent) for p in contents)])
     )
     aliases: dict[Path, Path] = {}
+    found_in_working_dir = {location.path for location in snapshot._location_imports if location.through_working_dir}
     for path, content in contents.items():
         if include_dependencies:
             relative = snapshot.flat_layout(path)
@@ -912,10 +915,8 @@ def materialize_target_overlay(
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
         paths[path] = target
-        # The working directory's folders are no import roots; as -p paths they would outrank the explicit ones.
-        if not any(path.is_relative_to(working_root) for working_root in working) or any(
-            path.is_relative_to(import_root) for import_root in snapshot.import_roots
-        ):
+        # As -p paths, the folders of modules found through the working directory would outrank the explicit ones.
+        if path in snapshot.roots or path not in found_in_working_dir:
             staged_search_paths.add(target.parent)
     # Vyper resolves a symlinked import and searches its relative imports from the real file, so
     # the overlay links each such import path to the staged file instead of copying it.
@@ -1129,8 +1130,11 @@ def _validation_import_sources(
             )
         if module.startswith(".") or not working_roots or any(i.path.suffix == ".vy" for i in resolved):
             return resolved
-        working = _resolve_validation_import(
-            path, source_root, module, names, working_roots, relative_path, import_candidates
+        working = tuple(
+            replace(location, through_working_dir=True)
+            for location in _resolve_validation_import(
+                path, source_root, module, names, working_roots, relative_path, import_candidates
+            )
         )
         modules = tuple(i for i in working if i.path.suffix == ".vy")
         return modules or resolved or working
@@ -1252,9 +1256,11 @@ def _validation_import_bases(
     import_roots: tuple[Path, ...],
     relative_path: Path | None,
 ) -> tuple[tuple[tuple[Path, Path, Path], ...], tuple[str, ...]]:
-    relative_parent = (
-        _without_link_cycles(source_root, relative_path.parent) if relative_path is not None else Path()
-    )
+    relative_parent = Path() if relative_path is None else relative_path.parent
+    if not (source_root / relative_parent).is_dir() and path.is_relative_to(source_root):
+        # Reached through a file link and then a relative import: Vyper searches from the real folder.
+        relative_parent = path.parent.relative_to(source_root)
+    relative_parent = _without_link_cycles(source_root, relative_parent)
     if not module.startswith("."):
         bases = (
             (path.parent, source_root, relative_parent),

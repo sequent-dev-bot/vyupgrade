@@ -523,6 +523,24 @@ def test_import_closure_resolves_from_the_given_working_dir_only(tmp_path):
     assert inside.resolve_import(entry, "foo.Bar") == project / "foo" / "Bar.vy"
 
 
+def test_import_closure_stops_at_a_link_cycle_reached_through_a_linked_module(tmp_path):
+    for name, source in {
+        "real/A.vy": "#pragma version 0.4.3\nfrom .sub import B\n",
+        "real/B.vy": "#pragma version 0.4.3\nfrom .sub import A\n",
+        "contracts/C.vy": "#pragma version 0.4.3\nimport foo.A as A\n",
+    }.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(source)
+    (tmp_path / "real" / "sub").symlink_to(tmp_path / "real", target_is_directory=True)
+    (tmp_path / "foo").mkdir()
+    (tmp_path / "foo" / "A.vy").symlink_to(tmp_path / "real" / "A.vy")
+    entry = tmp_path / "contracts" / "C.vy"
+
+    snapshot = compiler.resolve_import_closure({entry: entry.read_text()}, cwd=tmp_path)
+
+    assert snapshot.dependencies == (tmp_path / "real" / "A.vy", tmp_path / "real" / "B.vy")
+
+
 def test_resolve_import_prefers_a_working_dir_module_over_a_search_path_interface(tmp_path):
     for name, source in {
         "lib/foo/Bar.vyi": "#pragma version 0.4.3\n",

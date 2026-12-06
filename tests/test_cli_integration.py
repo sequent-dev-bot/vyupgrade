@@ -866,6 +866,50 @@ def test_symlinked_working_dir_import_validates_against_migrated_module(
     assert (tmp_path / "real" / "Bar.vy").read_text().startswith("#pragma version 0.5.0a2\n")
 
 
+@pytest.mark.parametrize(
+    ("files", "cwd", "arguments"),
+    [
+        pytest.param(
+            {
+                "proj/pyproject.toml": "[project]\nname='proj'\nversion='0.1.0'\n",
+                "ext/X.vy": _constant_module("ONE", 1, pragma=""),
+                "proj/foo/X.vy": _constant_module("TWO", 2, pragma=""),
+                "proj/contracts/C.vy": _consumer("import X as X\nimport proj.foo.X as FX\n", "X.ONE + FX.TWO"),
+            },
+            ".",
+            ["proj/contracts", "--compiler-search-paths", "ext"],
+            id="under-a-project-root",
+        ),
+        pytest.param(
+            {
+                "w/Top.vy": _constant_module("T", 1),
+                "w/zfoo/X.vy": _constant_module("TWO", 2, pragma=""),
+                "aext/X.vy": _constant_module("ONE", 1, pragma=""),
+                "aext/zfoo/X.vyi": "def f() -> uint256: ...\n",
+                "other/C.vy": _consumer("import X as X\nimport zfoo.X as FX\n", "X.ONE + FX.TWO"),
+            },
+            "w",
+            ["Top.vy", "../other", "--compiler-search-paths", "../aext"],
+            id="working-dir-is-a-source-root",
+        ),
+    ],
+)
+def test_working_dir_module_folder_stays_below_search_paths_inside_project_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: dict[str, str], cwd: str, arguments: list[str]
+) -> None:
+    for name, source in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(source, encoding="utf-8")
+    monkeypatch.chdir(tmp_path / cwd)
+    report = tmp_path / "report.json"
+
+    code = main([*arguments, "--write", "--target-version", "0.5.0a2", "--report-json", str(report)])
+
+    assert code == 0
+    files_report = json.loads(report.read_text())["files"]
+    assert [file["validation"]["target_compile"] for file in files_report] == ["passed"] * len(files_report)
+
+
 def test_import_paths_through_a_directory_link_to_the_working_dir_validate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
