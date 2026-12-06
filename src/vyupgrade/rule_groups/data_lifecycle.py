@@ -34,6 +34,7 @@ from ..source import (
     split_top_level_args,
     span_is_code,
 )
+from ..versions import PRAGMA_RE
 
 
 def _constructor_deploy(rule_context: RuleContext) -> tuple[str, list[Fix], list[Diagnostic]]:
@@ -378,7 +379,7 @@ def _unreachable_code(rule_context: RuleContext) -> tuple[str, list[Fix], list[D
         if any(mask[offset] for offset in continuations):
             return source, [], []
 
-    scanner = _UnreachableScanner(source)
+    scanner = _UnreachableScanner(source, rewrite_version_pragma=rule_context.is_enabled("VY001"))
     scanner.scan_functions()
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
@@ -414,8 +415,9 @@ class _Statement:
 
 
 class _UnreachableScanner:
-    def __init__(self, source: str) -> None:
+    def __init__(self, source: str, *, rewrite_version_pragma: bool) -> None:
         self.source = source
+        self.rewrite_version_pragma = rewrite_version_pragma
         self.offsets = line_offsets(source)
         if self.offsets[-1] != len(source):
             self.offsets.append(len(source))
@@ -472,10 +474,14 @@ class _UnreachableScanner:
             self.remove.update(range(start_line, statement.logical.end_line))
             for comment in statement.logical.comments:
                 row, column = comment.start
-                indent = len(comment.line) - len(comment.line.lstrip(" \t"))
+                line_start = self.offsets[row - 1]
+                prefix = self.source[line_start:line_start + column]
+                # VY001 has already handled the file's standalone version directives.
+                if self.rewrite_version_pragma and prefix.strip(" \t") and PRAGMA_RE.fullmatch(comment.string):
+                    continue
+                indent = len(prefix) - len(prefix.lstrip(" \t"))
                 self.comments[row - 1] = (
-                    self.source[self.offsets[row - 1]:self.offsets[row - 1] + indent]
-                    + self.source[self.offsets[row - 1] + column:self.offsets[row]]
+                    prefix[:indent] + self.source[line_start + column:self.offsets[row]]
                 )
 
     def _scan_if_chain(self, index: int, end: int) -> tuple[int, bool]:

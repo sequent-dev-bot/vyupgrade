@@ -8,6 +8,7 @@ from vyupgrade.source import (
     find_matching_open,
     line_number,
     line_offsets,
+    logical_statement_tokens,
     replace_identifier,
     split_top_level_args,
     split_top_level_arg_spans,
@@ -19,6 +20,12 @@ def test_physical_line_offsets_and_numbers_share_all_newline_conventions():
     assert line_offsets(source) == [0, 2, 5, 7]
     assert [line_number(source, i) for i in range(len(source) + 1)] == [1, 1, 2, 2, 2, 3, 3, 4, 4]
     assert code_mask("# note\rname") == [False] * 6 + [True] * 5
+
+
+def test_logical_statement_tokens_keep_complete_prefix_of_invalid_source() -> None:
+    statements = logical_statement_tokens("first = 1\nsecond = 'unterminated")
+
+    assert [[token.string for token in statement] for statement in statements] == [["first", "=", "1"]]
 
 
 @pytest.mark.parametrize(

@@ -326,6 +326,47 @@ def g():
     )
 
 
+@pytest.mark.parametrize("strip_pragma,select,header,body", [
+    (False, frozenset(), "#pragma version 0.4.3\n", ""),
+    (True, frozenset(), "", ""),
+    (False, frozenset({"VY092"}), "", "    # @version 0.3.10\n"),
+], ids=["normalize", "strip", "vy092-only"])
+def test_unreachable_code_respects_version_pragma_rule(
+    config, strip_pragma: bool, select: frozenset[str], header: str, body: str,
+) -> None:
+    function = """@external
+def f(enabled: bool):
+    if enabled:
+        return
+    else:
+        return
+"""
+    source = function + "    pass  # @version 0.3.10\n"
+    options = config(
+        source_version="0.3.10", target_version="0.4.3", strip_pragma=strip_pragma, select=select,
+    )
+
+    result = apply_rules(source, options)
+
+    assert result.source == header + function + body
+    assert apply_rules(result.source, options).source == result.source
+
+
+def test_unreachable_code_keeps_normalized_standalone_version_pragma(config) -> None:
+    source = """@external
+def f():
+    return
+    unused: uint256 = (
+        # @version 0.3.10
+        1
+    )
+"""
+
+    result = apply_rules(source, config(target_version="0.4.3"))
+
+    assert result.source == "@external\ndef f():\n    return\n        #pragma version 0.4.3\n"
+
+
 def test_unreachable_code_keeps_dedented_declaration_after_continuation(config) -> None:
     source = """# @version 0.3.10
 @external
