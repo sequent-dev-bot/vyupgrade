@@ -812,24 +812,55 @@ def test_working_dir_imports_validate_against_migrated_modules(
     )
 
 
+def test_working_dir_dependency_folder_stays_below_search_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only contracts/ is migrated, so foo/X.vy is a dependency found through the working directory.
+    project = tmp_path / "project"
+    for name, source in {
+        "ext/X.vy": _constant_module("ONE", 1, pragma=""),
+        "project/foo/X.vy": _constant_module("TWO", 2, pragma=""),
+        "project/contracts/C.vy": _consumer("import X as X\nimport foo.X as FX\n", "X.ONE + FX.TWO"),
+    }.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(source, encoding="utf-8")
+    monkeypatch.chdir(project)
+    report = tmp_path / "report.json"
+
+    code = main(
+        ["contracts", "--write", "--target-version", "0.5.0a2", "--compiler-search-paths", "../ext",
+         "--report-json", str(report)]
+    )
+
+    assert code == 0
+    [file] = json.loads(report.read_text())["files"]
+    assert file["validation"]["target_compile"] == "passed"
+
+
 def test_symlinked_working_dir_import_validates_against_migrated_module(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (tmp_path / "real").mkdir()
-    (tmp_path / "real" / "Bar.vy").write_text(_constant_module("ONE", 1), encoding="utf-8")
-    (tmp_path / "foo").mkdir()
+    # Vyper resolves foo/Bar.vy to real/Bar.vy and searches its relative imports from real/.
+    for name, source in {
+        "real/Bar.vy": f"{_PRAGMA}from . import Baz\nONE: constant(uint256) = Baz.K\n",
+        "real/Baz.vy": _constant_module("K", 1),
+        "foo/Baz.vy": _constant_module("K2", 2),
+        "contracts/C.vy": _consumer("import foo.Bar as Bar\nimport foo.Baz as FB\n", "Bar.ONE + FB.K2"),
+    }.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(source, encoding="utf-8")
     (tmp_path / "foo" / "Bar.vy").symlink_to(tmp_path / "real" / "Bar.vy")
-    (tmp_path / "contracts").mkdir()
-    (tmp_path / "contracts" / "C.vy").write_text(_consumer("import foo.Bar as Bar\n", "Bar.ONE"), encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     report = tmp_path / "report.json"
 
-    code = main(["real", "contracts", "--write", "--target-version", "0.5.0a2", "--report-json", str(report)])
+    code = main(
+        ["real", "foo/Baz.vy", "contracts", "--write", "--target-version", "0.5.0a2", "--report-json", str(report)]
+    )
 
     assert code == 0
     files = json.loads(report.read_text())["files"]
-    assert {Path(file["path"]).name: file["validation"]["target_compile"] for file in files} == {
-        "Bar.vy": "passed", "C.vy": "passed"
+    assert {str(Path(file["path"]).relative_to(tmp_path)): file["validation"]["target_compile"] for file in files} == {
+        "real/Bar.vy": "passed", "real/Baz.vy": "passed", "foo/Baz.vy": "passed", "contracts/C.vy": "passed"
     }
     assert (tmp_path / "real" / "Bar.vy").read_text().startswith("#pragma version 0.5.0a2\n")
 

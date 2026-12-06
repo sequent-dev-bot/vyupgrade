@@ -521,3 +521,31 @@ def test_import_closure_resolves_from_the_given_working_dir_only(tmp_path):
     assert (elsewhere.dependencies, elsewhere.working_root) == ((), None)
     assert (inside.dependencies, inside.working_root) == ((project / "foo" / "Bar.vy",), project)
     assert inside.resolve_import(entry, "foo.Bar") == project / "foo" / "Bar.vy"
+
+
+def test_import_closure_prefers_a_working_dir_module_when_the_working_dir_is_a_source_root(tmp_path):
+    project = tmp_path / "project"
+    for name, source in {
+        "project/Top.vy": "#pragma version 0.4.3\n",
+        "project/lib/foo/Bar.vyi": "#pragma version 0.4.3\n",
+        "project/foo/Bar.vy": "#pragma version 0.4.3\n",
+        "other/C.vy": "#pragma version 0.4.3\nimport foo.Bar as Bar\n",
+    }.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(source)
+    inputs = (project / "Top.vy", tmp_path / "other" / "C.vy")
+
+    snapshot = compiler.resolve_import_closure({p: p.read_text() for p in inputs}, (project / "lib",), cwd=project)
+
+    assert snapshot.dependencies == (project / "foo" / "Bar.vy",)
+
+
+def test_import_closure_stops_at_a_directory_link_cycle(tmp_path):
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / "loop").symlink_to(tmp_path / "real", target_is_directory=True)
+    entry = tmp_path / "real" / "A.vy"
+    entry.write_text("#pragma version 0.4.3\nimport loop.A as A\n")
+
+    snapshot = compiler.resolve_import_closure({entry: entry.read_text()})
+
+    assert snapshot.layouts[entry] == (Path("A.vy"), Path("loop/A.vy"))

@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 import tomllib
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field as dataclass_field, replace
@@ -886,28 +886,37 @@ def materialize_target_overlay(
     common = Path(
         os.path.commonpath([str(snapshot.common_root), *map(str, working), *(str(p.parent) for p in contents)])
     )
+    aliases: dict[Path, Path] = {}
     for path, content in contents.items():
         if include_dependencies:
             relative = snapshot.flat_layout(path)
             if relative is None:
                 source_root = _containing_import_roots(path, snapshot.import_roots)[0]
                 relative = path.relative_to(source_root)
-            staged = (relative,)
         else:
-            # Preserve the original filesystem hierarchy, including external roots, and stage
-            # a member reached through a symlink at that import path too.
+            # Preserve the original filesystem hierarchy, including external roots.
             relative = path.relative_to(common)
-            staged = tuple(dict.fromkeys((
-                relative,
-                *(alias.relative_to(common) for alias in snapshot.import_paths(path) if alias.is_relative_to(common)),
-            )))
-        for destination in staged:
-            if _claim_overlay_destination(placed, root / destination, path, content.decode("utf-8")):
-                (root / destination).parent.mkdir(parents=True, exist_ok=True)
-                (root / destination).write_bytes(content)
+            aliases.update(
+                (root / alias.relative_to(common), root / relative)
+                for alias in snapshot.import_paths(path)
+                if alias.is_relative_to(common)
+            )
         target = root / relative
+        if _claim_overlay_destination(placed, target, path, content.decode("utf-8")):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
         paths[path] = target
-        staged_search_paths.add(target.parent)
+        # The working directory's folders are no import roots; as -p paths they would outrank the explicit ones.
+        if not any(path.is_relative_to(working_root) for working_root in working) or any(
+            path.is_relative_to(import_root) for import_root in snapshot.import_roots
+        ):
+            staged_search_paths.add(target.parent)
+    # Vyper resolves a symlinked import and searches its relative imports from the real file, so
+    # the overlay links each such import path to the staged file instead of copying it.
+    for alias, target in aliases.items():
+        if alias not in placed and not alias.exists():
+            alias.parent.mkdir(parents=True, exist_ok=True)
+            alias.symlink_to(target)
     if not include_dependencies:
         for search_path in snapshot.import_roots:
             if search_path.is_relative_to(common):
@@ -1026,7 +1035,6 @@ def _walk_validation_closure(
     working_dir: Path,
 ) -> Iterator[tuple[_ResolvedValidationImport, str, tuple[_ResolvedValidationImport, ...]]]:
     """Capture sources and their import edges using each file's own roots first."""
-    working_roots = () if working_dir in (*source_roots, *search_roots) else (working_dir,)
     source_cache = dict(overrides)
     import_cache: dict[_ResolvedValidationImport, tuple[_ResolvedValidationImport, ...]] = {}
 
@@ -1041,7 +1049,7 @@ def _walk_validation_closure(
                 location.relative_path,
                 import_candidates,
                 fallback_roots=fallback,
-                working_roots=working_roots,
+                working_roots=(working_dir,),
             )
         return import_cache[location]
 
@@ -1067,7 +1075,7 @@ def _walk_validation_closure(
             pending.append(root_locations[path])
         location = pending.popleft()
         path = location.path
-        if location in visited:
+        if location in visited or _through_symlink_loop(location):
             continue
         try:
             if path not in source_cache:
@@ -1079,6 +1087,14 @@ def _walk_validation_closure(
         dependencies = imports_at(location)
         yield location, source_cache[path], dependencies
         pending.extend(dependencies)
+
+
+def _through_symlink_loop(location: _ResolvedValidationImport) -> bool:
+    """Whether the import path goes round a directory link to its own ancestor twice: only an
+    import cycle reaches it, and each lap would be a new location."""
+    parts = location.relative_path.parts
+    folders = Counter(location.root.joinpath(*parts[:end]).resolve() for end in range(len(parts)))
+    return max(folders.values()) > 2
 
 
 def _containing_import_roots(path: Path, import_roots: tuple[Path, ...]) -> tuple[Path, ...]:
