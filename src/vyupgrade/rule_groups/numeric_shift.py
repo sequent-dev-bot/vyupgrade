@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import dataclass, replace
 import re
 
-from ..analysis import SourceFacts, infer_expr_type, is_integer_type, normalize_type
+from ..analysis import INT_TYPE_RE, SourceFacts, infer_expr_type, is_integer_type, normalize_type
+from ..ast_facts import CompilerSource, SourceSpan, calls, node_span, root_ast
 from ..rule_helpers import operator_operand
+from ..rule_registry import RuleContext
 from ..source import TextEdit, apply_edits, find_matching
+from .compiler_calls import unchanged_call_starts
 from .numeric_types import is_signed_integer_type, is_unsigned_integer_type
 
 # Builtins without side effects. The sign-dispatching rewrite evaluates the amount
@@ -40,6 +44,7 @@ def constant_shift_replacement(value: str, amount: int) -> str:
 def runtime_shift_replacement(
     value: str, amount: str, vars_for_line: dict[str, str], facts: SourceFacts,
     constant_values: dict[str, int] | None = None,
+    *, compiler_amount_type: str | None = None,
 ) -> str | None:
     """Return ``<<``/``>>`` source equal to ``shift(value, amount)``, or None.
 
@@ -53,6 +58,7 @@ def runtime_shift_replacement(
     if not (_pure(value) and _pure(amount)):
         return None
     amount_type = integer_expression_type(amount, vars_for_line, facts, constant_values)
+    amount_type = amount_type or compiler_amount_type
     amount = _inline_integer_constants(amount, constant_values or {})
     shifted, distance = operator_operand(value), operator_operand(amount)
     if is_signed_integer_type(amount_type):
@@ -69,6 +75,83 @@ def runtime_shift_replacement(
     if is_unsigned_integer_type(amount_type):
         return f"({shifted} << {distance})"
     return None
+
+
+@dataclass(frozen=True)
+class _AmountSite:
+    span: SourceSpan
+    integer_type: str
+
+
+@dataclass
+class ShiftAmountTypes:
+    _sites: dict[int, _AmountSite]
+
+    def at(self, call_start: int) -> str | None:
+        site = self._sites.get(call_start)
+        return site.integer_type if site is not None else None
+
+    def apply_edits(self, edits: list[TextEdit]) -> None:
+        sites = {}
+        for call_start, site in self._sites.items():
+            call_offset = amount_offset = 0
+            for edit in edits:
+                if (
+                    edit.start <= call_start < edit.end
+                    or (edit.start < site.span.end and site.span.start < edit.end)
+                ):
+                    break
+                delta = len(edit.replacement) - (edit.end - edit.start)
+                if edit.end <= call_start:
+                    call_offset += delta
+                if edit.end <= site.span.start:
+                    amount_offset += delta
+            else:
+                sites[call_start + call_offset] = replace(
+                    site, span=replace(site.span, start=site.span.start + amount_offset),
+                )
+        self._sites = sites
+
+
+def compiler_shift_amount_types(context: RuleContext) -> ShiftAmountTypes:
+    facts = context.compiler_facts
+    evidence = facts.external_calls or {}
+    types = evidence.get("shift_amounts")
+    if (
+        not isinstance(types, dict)
+        or not types
+        or facts.ast is None
+        or context.original_source is None
+        or not all(
+            isinstance(src, str) and isinstance(kind, str) and INT_TYPE_RE.fullmatch(kind)
+            for src, kind in types.items()
+        )
+    ):
+        return ShiftAmountTypes({})
+    original = CompilerSource(context.original_source)
+    module = root_ast(facts.ast)
+    module_span = node_span(module)
+    if module_span is None or not original.matches_digest(evidence.get("source_sha256sum")):
+        return ShiftAmountTypes({})
+    spans: dict[SourceSpan, _AmountSite] = {}
+    for call in calls(facts.ast, "shift"):
+        span = original.span(call.node, source_id=module_span.source_id)
+        if span is None or len(call.args) != 2 or call.node["src"] not in types:
+            continue
+        amount = original.span(call.args[1], source_id=module_span.source_id)
+        if (
+            amount is not None
+            and span.start < amount.start < amount.end < span.end
+        ):
+            spans[span] = _AmountSite(amount, types[call.node["src"]])
+    starts = unchanged_call_starts(context, original, module, module_span.source_id, list(spans))
+    sites = {}
+    for call, site in spans.items():
+        start = starts.get(call.start)
+        if start is not None:
+            amount_start = site.span.start + (start - call.start)
+            sites[start] = replace(site, span=replace(site.span, start=amount_start))
+    return ShiftAmountTypes(sites)
 
 
 def _inline_integer_constants(expr: str, constants: dict[str, int]) -> str:

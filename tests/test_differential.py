@@ -31,15 +31,23 @@ def _deploy(path: Path, source: str, version: str) -> tuple[EthereumTester, str,
     return vm, sender, receipt["contract_address"]
 
 
-def _migration_pair(tmp_path: Path, source: str):
+def _validated_migration(
+    tmp_path: Path, source: str, target_version: str = "0.4.3",
+) -> engine.MigrationFile:
     path = tmp_path / "entry.vy"
     path.write_text(source, encoding="utf-8")
-    config = Config(paths=(path,), target_version="0.4.3")
+    config = Config(paths=(path,), target_version=target_version)
     batch = engine.prepare_migrations([engine.bounded_migration_request(path, source, config)], config)
     decision = engine.validate_migrations(batch, config)
     assert decision.status == "passed", batch.reports
-    target = batch.files[0].rewrite.source
-    return _deploy(path, source, batch.files[0].source_compiler), _deploy(path, target, "0.4.3")
+    return batch.files[0]
+
+
+def _migration_pair(tmp_path: Path, source: str):
+    entry = _validated_migration(tmp_path, source)
+    return _deploy(entry.path, source, entry.source_compiler), _deploy(
+        entry.path, entry.rewrite.source, "0.4.3"
+    )
 
 
 def _call(deployment, signature: str, *args: int) -> int:
@@ -331,6 +339,81 @@ def negated_amount(x: uint256, n: int128) -> uint256:
         expected = "revert" if n == -(2**127) else _legacy_shift(2**256 - 1, -n)
         actual = [_outcome(d, "negated_amount(uint256,int128)", 2**256 - 1, n) for d in deployments]
         assert actual == [expected, expected], n
+
+
+def test_shift_rewrites_a_compiler_typed_expression_amount(tmp_path: Path) -> None:
+    source = """# @version 0.3.10
+
+@external
+@pure
+def f(x: uint256, k: int256) -> uint256:
+    return shift(x, unsafe_sub(k, 195))
+"""
+    entry = _validated_migration(tmp_path, source, "0.5.0b1")
+    assert "shift(" not in entry.rewrite.source
+    assert not any(diag.rule == "VYD012" for diag in entry.rewrite.diagnostics)
+    original = _deploy(entry.path, source, "0.3.10")
+    migrated = _deploy(entry.path, entry.rewrite.source, "0.5.0b1")
+    for amount in (-(2**255), -7, 0, 7, 256):
+        x, k = 0xF0, amount + 195
+        signature = "f(uint256,int256)"
+        assert _call(original, signature, x, k) == _call(migrated, signature, x, k)
+
+
+def test_shift_keeps_a_side_effecting_compiler_typed_amount(tmp_path: Path) -> None:
+    entry = _validated_migration(tmp_path, """# @version 0.3.10
+count: int256
+
+@internal
+def _amount() -> int256:
+    self.count += 1
+    return self.count
+
+@external
+def f(x: uint256, k: int256) -> uint256:
+    return shift(x, unsafe_sub(self._amount(), k))
+""", "0.5.0b1")
+    assert "return shift(x, unsafe_sub(self._amount(), k))" in entry.rewrite.source
+    assert any(diag.rule == "VYD012" for diag in entry.rewrite.diagnostics)
+
+
+@pytest.mark.parametrize(
+    "amount",
+    ["1 if flag else 2", "unsafe_sub(1 if k > 0 else 2, 195)"],
+)
+def test_shift_keeps_amounts_with_contextually_inferred_integer_width(
+    tmp_path: Path, amount: str,
+) -> None:
+    entry = _validated_migration(tmp_path, f"""# @version 0.3.10
+
+@external
+@pure
+def f(x: uint256, flag: bool, k: int256) -> uint256:
+    return shift(x, {amount})
+""", "0.5.0b1")
+    assert f"return shift(x, {amount})" in entry.rewrite.source
+    assert any(diag.rule == "VYD012" for diag in entry.rewrite.diagnostics)
+
+
+def test_shift_uses_compiler_types_after_other_rewrites(tmp_path: Path) -> None:
+    entry = _validated_migration(tmp_path, """# @version 0.3.10
+from vyper.interfaces import ERC20
+
+@external
+@pure
+def f(x: uint256, k: int256, token: ERC20) -> uint256:
+    y: uint256 = x / 2
+    return shift(shift(y, k), unsafe_sub(k, 195))
+
+@external
+@pure
+def g(x: uint256, data: Bytes[32]) -> uint256:
+    return shift(x, unsafe_sub(len(data), 1))
+""", "0.5.0b1")
+    assert "from ethereum.ercs import IERC20" in entry.rewrite.source
+    assert "token: IERC20" in entry.rewrite.source
+    assert "x // 2" in entry.rewrite.source
+    assert "shift(" not in entry.rewrite.source
 
 
 def test_shift_amount_conversions_and_signs_preserve_executed_results(tmp_path):

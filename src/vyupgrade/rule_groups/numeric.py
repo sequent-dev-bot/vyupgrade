@@ -28,7 +28,11 @@ from ..source import (
     split_top_level_args,
     span_is_code,
 )
-from .numeric_shift import constant_shift_replacement, runtime_shift_replacement
+from .numeric_shift import (
+    compiler_shift_amount_types,
+    constant_shift_replacement,
+    runtime_shift_replacement,
+)
 from .numeric_types import (
     is_signed_integer_type as _is_signed_integer_type,
 )
@@ -446,6 +450,7 @@ def _replace_shift_builtin(
     if "shift" not in current:
         return current, [], []
     all_fixes: list[Fix] = []
+    compiler_types = compiler_shift_amount_types(rule_context)
     while True:
         current_context = rule_context.with_source(current)
         mask = current_context.code_mask
@@ -482,7 +487,7 @@ def _replace_shift_builtin(
                 constant_shift_replacement(value, amount)
                 if amount is not None else runtime_shift_replacement(
                     value, shift_by, facts.vars_at_line(line_number(current, match.start())), facts,
-                    constant_values,
+                    constant_values, compiler_amount_type=compiler_types.at(match.start()),
                 )
             )
             if replacement is None:
@@ -514,6 +519,7 @@ def _replace_shift_builtin(
         selected_edits, selected_fixes = _innermost_non_overlapping(edits, fixes)
         all_fixes.extend(selected_fixes)
         current = apply_edits(current, selected_edits)
+        compiler_types.apply_edits(selected_edits)
 
 
 def _name_is_user_defined(facts: SourceFacts, name: str) -> bool:
