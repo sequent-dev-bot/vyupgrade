@@ -238,6 +238,24 @@ def f(x: uint256, k: int256) -> uint256:
         assert _call(original, signature, x, k) == _call(migrated, signature, x, k)
 
 
+def test_shift_rewrites_before_isqrt_adds_a_math_import(tmp_path: Path) -> None:
+    entry = _validated_migration(tmp_path, """# @version 0.3.10
+
+@external
+@pure
+def f(x: uint256, k: int256) -> uint256:
+    return shift(x, unsafe_sub(k, 195))
+
+@external
+@pure
+def g(x: uint256) -> uint256:
+    return isqrt(x)
+""", "0.5.0b1")
+    assert "import math" in entry.rewrite.source
+    assert "math.isqrt(x)" in entry.rewrite.source
+    assert "shift(" not in entry.rewrite.source
+
+
 def test_shift_keeps_a_side_effecting_compiler_typed_amount(tmp_path: Path) -> None:
     entry = _validated_migration(tmp_path, """# @version 0.3.10
 count: int256
