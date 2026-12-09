@@ -250,10 +250,19 @@ def f(x: uint256, k: int256) -> uint256:
 @pure
 def g(x: uint256) -> uint256:
     return isqrt(x)
+
+@external
+@pure
+def h(x: uint256, k: int256) -> uint256:
+    y: uint256 = isqrt(x)
+    z: uint256 = bitwise_and(y, 255)
+    return shift(bitwise_or(z, 1), unsafe_sub(k, 195))
 """, "0.5.0b1")
     assert "import math" in entry.rewrite.source
     assert "math.isqrt(x)" in entry.rewrite.source
     assert "shift(" not in entry.rewrite.source
+    assert "bitwise_and(" not in entry.rewrite.source
+    assert "bitwise_or(" not in entry.rewrite.source
 
 
 def test_shift_keeps_a_side_effecting_compiler_typed_amount(tmp_path: Path) -> None:

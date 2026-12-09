@@ -192,6 +192,10 @@ def _bitwise(
     fixes: list[Fix] = []
     diagnostics: list[Diagnostic] = []
     current = source
+    if rule_context.any_enabled({"VY111", "VYD012"}):
+        current, new_fixes, new_diagnostics = _replace_shift_builtin(rule_context)
+        fixes.extend(new_fixes)
+        diagnostics.extend(new_diagnostics)
     if rule_context.is_enabled("VY110"):
         for name, operator, unary in [
             ("bitwise_and", "&", False),
@@ -204,11 +208,6 @@ def _bitwise(
                 if not new_fixes:
                     break
                 fixes.extend(new_fixes)
-    if rule_context.any_enabled({"VY111", "VYD012"}):
-        current_context = rule_context.with_source(current)
-        current, new_fixes, new_diagnostics = _replace_shift_builtin(current_context)
-        fixes.extend(new_fixes)
-        diagnostics.extend(new_diagnostics)
     return current, fixes, diagnostics
 
 
