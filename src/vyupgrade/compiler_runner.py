@@ -383,9 +383,11 @@ def _source_call_evidence(compiler_data, version: str) -> dict | None:
     if not external and not original_shifts:
         return None
     typed_calls = compiler_data.vyper_module_folded.get_descendants(vy_ast.Call)
+    typing = _ShiftTyping(version) if original_shifts else None
     evidence = dict(
         source_sha256sum=source_sha256sum,
-        shift_amounts=_shift_amount_types(original_shifts, typed_calls, version),
+        shift_amounts=_shift_amount_types(original_shifts, typed_calls, typing) if typing else {},
+        runtime_bitwise_calls=typing.runtime_bitwise_calls(typed_calls) if typing else [],
     )
     if external:
         evidence.update(_external_calls_0310(external, typed_calls))
@@ -458,13 +460,10 @@ class _ShiftTypes:
 
 
 def _shift_amount_types(
-    original: set[tuple[int, str]], typed_calls: list[vy_ast.Call], version: str,
+    original: set[tuple[int, str]], typed_calls: list[vy_ast.Call], typing: _ShiftTyping,
 ) -> dict[str, dict[str, str]]:
     from vyper import ast as vy_ast
 
-    if not original:
-        return {}
-    typing = _ShiftTyping(version)
     types = {}
     for node in typed_calls:
         if (
@@ -495,14 +494,21 @@ class _ShiftTyping:
             from vyper.semantics.types.primitives import IntegerT
 
             self.integer_bases = (IntegerT,)
-        self.fixed_calls = (
-            functions.Abs, functions.BitwiseAnd, functions.BitwiseNot, functions.BitwiseOr,
-            functions.BitwiseXor, functions.Convert, functions.Len,
+        self.bitwise_calls = (
+            functions.BitwiseAnd, functions.BitwiseNot, functions.BitwiseOr, functions.BitwiseXor,
         )
+        self.fixed_calls = (*self.bitwise_calls, functions.Abs, functions.Convert, functions.Len)
         self.common_calls = (
             functions.Max, functions.Min, functions.UnsafeAdd, functions.UnsafeDiv,
             functions.UnsafeMul, functions.UnsafeSub,
         )
+
+    def runtime_bitwise_calls(self, typed_calls: list[vy_ast.Call]) -> list[str]:
+        return [
+            node.src for node in typed_calls
+            if isinstance(node.func._metadata.get("type"), self.bitwise_calls)
+            and str(node._metadata.get("type")) == "uint256"
+        ]
 
     def is_fixed(self, node: vy_ast.VyperNode) -> bool:
         from vyper import ast as vy_ast
@@ -526,6 +532,8 @@ class _ShiftTyping:
             )
         if self.legacy:
             # 0.3.7 derives these types from bindings without caching candidates.
+            while isinstance(node, vy_ast.Subscript):
+                node = node.value
             return isinstance(node, (vy_ast.Name, vy_ast.Attribute))
         return isinstance(node, (vy_ast.Name, vy_ast.Attribute, vy_ast.Subscript)) and (
             node._metadata.get("possible_types_from_node_False") == [integer_type]
