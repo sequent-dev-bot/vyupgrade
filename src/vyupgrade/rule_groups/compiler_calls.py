@@ -4,18 +4,20 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import defaultdict
+from collections.abc import Iterable
 import re
 from dataclasses import dataclass, field
 from tokenize import NAME, OP, TokenInfo
 from typing import Any
 
 from ..analysis import SourceFacts, parse_source_facts
-from ..ast_facts import CompilerSource, SourceSpan, iter_nodes, node_span
+from ..ast_facts import CompilerSource, SourceSpan, iter_nodes, node_span, root_ast
 from ..models import Fix
 from ..rule_registry import RuleContext
 from ..source import (
     TextEdit,
     apply_edits,
+    code_mask,
     code_identifiers,
     line_offsets,
     logical_statement_tokens,
@@ -74,6 +76,7 @@ class _Alignment:
     changed_bindings: set[str]
     statements: set[tuple[str, str]]
     integer_division: bool
+    proven_divisions: frozenset[int]
 
     @classmethod
     def from_context(
@@ -88,7 +91,12 @@ class _Alignment:
         original, current = _Tokens(source.original), _Tokens(context.source)
         if not _same_import_bindings(original, current, context.prior_fixes):
             return None
-        before = parse_source_facts(original.source)
+        has_division_edits = any(fix.rule == "VY050" for fix in context.prior_fixes)
+        divisions = compiler_division_offsets(context) if has_division_edits else None
+        proven_divisions = divisions.integer if divisions is not None else frozenset()
+        before = parse_source_facts(apply_edits(original.source, [
+            TextEdit(offset, offset + 1, "//") for offset in proven_divisions
+        ]))
         aliases = dict(_identifier_renames(context, module["body"], before))
         original_names = {
             span.start
@@ -102,9 +110,6 @@ class _Alignment:
             for fix in context.prior_fixes
             if fix.rule in {"VY070", "VY112"}
         }
-        integer_division = allow_integer_division and any(
-            fix.rule == "VY050" for fix in context.prior_fixes
-        )
         return cls(
             original,
             current,
@@ -114,7 +119,8 @@ class _Alignment:
             original_names,
             _changed_bindings(before, context.facts, aliases),
             statements,
-            integer_division,
+            allow_integer_division and has_division_edits,
+            proven_divisions,
         )
 
     def _matches(self, old: TokenInfo, new: TokenInfo, renames: set[tuple[str, str]]) -> bool:
@@ -126,9 +132,10 @@ class _Alignment:
                 and (old.string, new.string) in renames
             )
         return (
-            self.integer_division
-            and old.type == new.type == OP
-            and (old.string, new.string) == ("/", "//")
+            old.type == new.type == OP
+            and old.string in {"/", "/="}
+            and new.string == "/" + old.string
+            and (self.integer_division or self.original.offset(old.start) in self.proven_divisions)
         )
 
     def function_offsets(self, name: str) -> _FunctionOffsets | None:
@@ -151,13 +158,15 @@ class _Alignment:
                     start = self.original.offset(a.start)
                     offsets.starts[start] = self.current.offset(b.start)
                     offsets.ends[self.original.offset(a.end)] = self.current.offset(b.end)
-                    if a.type == b.type == OP and (a.string, b.string) == ("/", "//"):
+                    if a.type == b.type == OP and a.string in {"/", "/="} and b.string == "/" + a.string:
                         offsets.divisions.append(start)
                 continue
             # Replaced statements have no call-site provenance.
-            before = self.original.source[
-                self.original.offset(left[0].start) : self.original.offset(left[-1].end)
-            ]
+            before = self._original_slice_with_divisions(
+                self.original.offset(left[0].start),
+                self.original.offset(left[-1].end),
+                self.proven_divisions,
+            )
             after = self.current.source[
                 self.current.offset(right[0].start) : self.current.offset(right[-1].end)
             ]
@@ -165,13 +174,18 @@ class _Alignment:
                 return None
         return offsets
 
+    def _original_slice_with_divisions(
+        self, start: int, end: int, divisions: Iterable[int]
+    ) -> str:
+        return apply_edits(self.original.source[start:end], [
+            TextEdit(offset - start, offset - start + 1, "//")
+            for offset in divisions
+            if start <= offset < end
+        ])
+
     def preserves_call(self, span: SourceSpan, start: int, end: int, divisions: list[int]) -> bool:
         original_call = self.original.source[span.start : span.end]
-        rewritten_call = apply_edits(original_call, [
-            TextEdit(offset - span.start, offset - span.start + 1, "//")
-            for offset in divisions
-            if span.start <= offset < span.end
-        ])
+        rewritten_call = self._original_slice_with_divisions(span.start, span.end, divisions)
         if rewritten_call != self.current.source[start:end]:
             return False
         before = self.before.vars_at_line(bisect_right(self.original.lines, span.start))
@@ -282,6 +296,65 @@ def aligned_call_arguments(
                 start, SourceSpan(arg_start, arg_end - arg_start, argument.source_id)
             )
     return sites
+
+
+@dataclass(frozen=True)
+class DivisionOffsets:
+    integer: frozenset[int]
+    erased: frozenset[int]
+
+
+def compiler_division_offsets(context: RuleContext) -> DivisionOffsets | None:
+    source = context.original_source
+    facts = context.compiler_facts
+    evidence = facts.external_calls or {}
+    integer = evidence.get("integer_divisions")
+    erased = evidence.get("erased_divisions")
+    if (
+        source is None or facts.ast is None
+        or not isinstance(integer, list) or not isinstance(erased, list)
+        or any(type(node_id) is not int for node_id in (*integer, *erased))
+    ):
+        return None
+    compiler_source = CompilerSource(source)
+    if not compiler_source.matches_digest(evidence.get("source_sha256sum")):
+        return None
+    module = root_ast(facts.ast)
+    module_span = node_span(module)
+    if module_span is None:
+        return None
+
+    proven, missing = set(integer), set(erased)
+    mask = code_mask(source)
+    offsets: dict[int, int] = {}
+    for node in iter_nodes(module):
+        node_id = node.get("node_id")
+        if node_id not in proven and node_id not in missing:
+            continue
+        # Vyper 0.3.10's raw span can omit the sign of a negative literal.
+        # The slash is still between the raw operand spans.
+        augmented = node["ast_type"] == "AugAssign"
+        left = node_span(node["target"] if augmented else node["left"])
+        right = node_span(node["value"] if augmented else node["right"])
+        if (
+            left is None or right is None
+            or left.source_id != module_span.source_id or right.source_id != module_span.source_id
+        ):
+            continue
+        start = compiler_source.original_offset(left.end)
+        end = compiler_source.original_offset(right.start)
+        if start is None or end is None:
+            continue
+        operators = [
+            offset for offset in range(start, end)
+            if source[offset] == "/" and mask[offset]
+        ]
+        if len(operators) == 1:
+            offsets[node_id] = operators[0]
+    return DivisionOffsets(
+        frozenset(offsets[k] for k in proven if k in offsets),
+        frozenset(offsets[k] for k in missing if k in offsets),
+    )
 
 
 def proven_call_keywords(context: RuleContext) -> tuple[str, list[Fix], set[str]] | None:

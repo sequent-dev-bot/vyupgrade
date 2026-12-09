@@ -14,12 +14,14 @@ import subprocess
 import sys
 import tempfile
 import traceback
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from vyper import ast as vy_ast
+    from vyper.compiler.phases import CompilerData
 
 
 _VERSION_PATTERN = re.compile(r"\b\d+\.\d+\.\d+(?:[A-Za-z0-9.+-]*)?\b")
@@ -480,7 +482,8 @@ def _source_call_evidence(compiler_data, version: str) -> dict | None:
         and node.func.id == "shift"
         and not isinstance(node.args[1], vy_ast.Int)
     }
-    if not external and not original_shifts:
+    divisions = _division_ids(compiler_data) if version == "0.3.10" else None
+    if not external and not original_shifts and divisions is None:
         return None
     typed_calls = compiler_data.vyper_module_folded.get_descendants(vy_ast.Call)
     typing = _ShiftTyping(version) if original_shifts else None
@@ -488,6 +491,8 @@ def _source_call_evidence(compiler_data, version: str) -> dict | None:
         source_sha256sum=source_sha256sum,
         shift_amounts=_shift_amount_types(original_shifts, typed_calls, typing) if typing else {},
     )
+    if divisions is not None:
+        evidence.update(integer_divisions=divisions.integer, erased_divisions=divisions.erased)
     if external:
         evidence.update(_external_calls_0310(external, typed_calls))
     return evidence
@@ -659,6 +664,70 @@ class _ShiftTyping:
         return isinstance(node, (vy_ast.Name, vy_ast.Attribute, vy_ast.Subscript)) and (
             node._metadata.get("possible_types_from_node_False") == [integer_type]
         )
+
+
+@dataclass(frozen=True)
+class _DivisionIds:
+    integer: list[int]
+    erased: list[int]
+
+
+class _DivisionFold:
+    def __init__(self, module: vy_ast.Module, candidates: dict[int, str]) -> None:
+        self.module = module
+        self.candidates = candidates
+        self.is_integer: dict[int, bool] = {}
+        self.get_children = module.get_children
+        self.get_descendants = module.get_descendants
+
+    def replace_in_tree(self, old: vy_ast.VyperNode, new: vy_ast.VyperNode) -> None:
+        from vyper import ast as vy_ast
+
+        self.module.replace_in_tree(old, new)
+        if (
+            self.candidates.get(old.node_id) == old.src
+            and isinstance(old, vy_ast.BinOp)
+            and isinstance(old.op, vy_ast.Div)
+            and isinstance(new, (vy_ast.Int, vy_ast.Decimal))
+        ):
+            self.is_integer[old.node_id] = isinstance(new, vy_ast.Int)
+
+
+def _division_ids(compiler_data: CompilerData) -> _DivisionIds | None:
+    from vyper import ast as vy_ast
+    from vyper.semantics.types.primitives import IntegerT
+
+    original = {
+        node.node_id: node.src
+        for node in compiler_data.vyper_module.get_descendants((vy_ast.BinOp, vy_ast.AugAssign))
+        if isinstance(node.op, vy_ast.Div)
+    }
+    if not original:
+        return None
+
+    nodes = {
+        node.node_id: node
+        for node in compiler_data.vyper_module_folded.get_descendants()
+        if original.get(node.node_id) == node.src
+    }
+    integer: set[int] = set()
+    for node_id, node in nodes.items():
+        if isinstance(node, vy_ast.Int):
+            integer.add(node_id)
+        elif isinstance(node, (vy_ast.BinOp, vy_ast.AugAssign)) and isinstance(node.op, vy_ast.Div):
+            value = node.target if isinstance(node, vy_ast.AugAssign) else node
+            if isinstance(value._metadata.get("type"), IntegerT):
+                integer.add(node_id)
+    missing = original.keys() - nodes.keys()
+    if missing:
+        # A constant declaration can be removed after its quotient already folded to an integer.
+        fold = _DivisionFold(
+            deepcopy(compiler_data.vyper_module), {node_id: original[node_id] for node_id in missing}
+        )
+        vy_ast.folding.fold(fold)
+        integer.update(node_id for node_id, is_integer in fold.is_integer.items() if is_integer)
+        missing -= fold.is_integer.keys()
+    return _DivisionIds(sorted(integer), sorted(missing))
 
 
 def _run_explicit_compiler(command: list[str], timeout: float) -> dict[str, object]:

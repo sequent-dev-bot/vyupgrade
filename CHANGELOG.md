@@ -37,6 +37,8 @@
   preserving storage names and compiler-generated getters.
 - Add Python hooks for customizing compiler environment provisioning and
   wrapping compiler adapter launches.
+- Rewrite integer division with call operands such as `abs(a) / abs(b)`
+  using Vyper 0.3.10 compiler evidence (`VY050`).
 
 ## 0.11.0 - 2026-11-18
 
