@@ -239,6 +239,24 @@ def f(x: uint256, k: int256) -> uint256:
         assert _call(original, signature, x, k) == _call(migrated, signature, x, k)
 
 
+def test_shift_projects_compiler_types_after_integer_division(tmp_path: Path) -> None:
+    source = """# @version 0.3.7
+
+@external
+@pure
+def f(x: uint256, n: int256, k: int256) -> uint256:
+    return shift(shift(x / 2 / 3, n), unsafe_sub(k / 2, 195))
+"""
+    entry = _validated_migration(tmp_path, source, "0.5.0b1")
+    assert "shift(" not in entry.rewrite.source
+    original = _deploy(entry.path, source, "0.3.7")
+    migrated = _deploy(entry.path, entry.rewrite.source, "0.5.0b1")
+    for k in (-8, 382, 390, 402):
+        signature = "f(uint256,int256,int256)"
+        x = 2**256 - 1
+        assert _call(original, signature, x, -1, k) == _call(migrated, signature, x, -1, k)
+
+
 def test_shift_keeps_a_side_effecting_compiler_typed_amount(tmp_path: Path) -> None:
     entry = _validated_migration(tmp_path, """# @version 0.3.10
 count: int256

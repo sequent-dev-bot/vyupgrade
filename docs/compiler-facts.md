@@ -90,7 +90,7 @@ shift, and numeric conversion rules use the same lookup. A rule can consult
 | Managed Vyper 0.3.7–0.3.9 | Folded, type-checked shift calls matched to the original syntax tree | Runtime shift amount types |
 | Managed Vyper 0.4.3 | Annotated syntax trees for the compiled roots and imported modules, matched to the captured files by overlay path and source digest | Exceeded interface return bounds and call sites in the captured closure |
 | Vyper 0.5.0a3 and 0.5.0b1 | Public annotated syntax tree, including imported Vyper declarations | Ordered field names for a positional custom error when targeting 0.5.0b2 or later |
-| Other source versions, explicit 0.3.10 executables, or missing optional evidence | Current-source bindings and existing migration rules | Local rewrites and diagnostics for unresolved cases |
+| Other source versions, explicit 0.3.7–0.3.10 executables, or missing optional evidence | Current-source bindings and existing migration rules | Local rewrites and diagnostics for unresolved cases |
 
 The managed worker obtains optional metadata from the same compiler object
 used for the required source compile. It records the required result first.
@@ -135,7 +135,8 @@ VY111 reuses the function alignment when the current source alone does not
 resolve a runtime shift amount. The compiler evidence identifies the call
 by its span and requires a fixed integer type for the result of the amount
 expression. Before VY111 starts, the call must match the current text and
-bindings. A nested shift rewrite can carry the outer call’s type forward
+bindings after accounting for VY050's integer division edits. A nested shift
+rewrite can carry the outer call’s type forward
 when the amount is unchanged. The rewrite checks both operands for side
 effects before emitting shift operators.
 

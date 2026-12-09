@@ -11,7 +11,7 @@ from ..ast_facts import CompilerSource, SourceSpan, calls, node_span, root_ast
 from ..rule_helpers import operator_operand
 from ..rule_registry import RuleContext
 from ..source import TextEdit, apply_edits, find_matching
-from .compiler_calls import unchanged_call_starts
+from .compiler_calls import aligned_call_arguments
 from .numeric_types import is_signed_integer_type, is_unsigned_integer_type
 
 # Builtins without side effects. The sign-dispatching rewrite evaluates the amount
@@ -144,14 +144,14 @@ def compiler_shift_amount_types(context: RuleContext) -> ShiftAmountTypes:
             and span.start < amount.start < amount.end < span.end
         ):
             spans[span] = _AmountSite(amount, types[call.node["src"]])
-    starts = unchanged_call_starts(context, original, module, module_span.source_id, list(spans))
-    sites = {}
-    for call, site in spans.items():
-        start = starts.get(call.start)
-        if start is not None:
-            amount_start = site.span.start + (start - call.start)
-            sites[start] = replace(site, span=replace(site.span, start=amount_start))
-    return ShiftAmountTypes(sites)
+    aligned = aligned_call_arguments(
+        context, original, module, module_span.source_id,
+        {call: site.span for call, site in spans.items()},
+    )
+    return ShiftAmountTypes({
+        site.call_start: replace(spans[call], span=site.argument)
+        for call, site in aligned.items()
+    })
 
 
 def _inline_integer_constants(expr: str, constants: dict[str, int]) -> str:
