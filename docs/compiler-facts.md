@@ -138,6 +138,13 @@ bindings. A nested shift rewrite can carry the outer call’s type forward
 when the amount is unchanged. The rewrite checks both operands for side
 effects before emitting shift operators.
 
+Vyper 0.2.15 can infer an unsigned loop counter from a constant range
+whose migrated annotation is signed. For a shift by a checked product
+of that counter and a literal, VY111 uses the analyzed range bound to
+prove that the product is nonnegative and fits the original conversion.
+It then emits one left shift before the loop annotation changes the
+arithmetic's type.
+
 `VYD025` flags an interface edit that could turn a read-only external call
 into a state-changing call, reject a previously permitted call, or make an
 entry point accept ETH. Changing a local declaration purely for conformance

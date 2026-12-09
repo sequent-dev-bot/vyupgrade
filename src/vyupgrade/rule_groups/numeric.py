@@ -29,6 +29,8 @@ from ..source import (
     span_is_code,
 )
 from .numeric_shift import (
+    BoundedShiftProduct,
+    compiler_bounded_shift_products,
     compiler_shift_amount_types,
     constant_shift_replacement,
     runtime_shift_replacement,
@@ -444,13 +446,18 @@ def _replace_builtin_call(
 
 
 def _replace_shift_builtin(
-    rule_context: RuleContext,
+    rule_context: RuleContext, *, bounded_only: bool = False,
 ) -> tuple[str, list[Fix], list[Diagnostic]]:
     current = rule_context.source
     if "shift" not in current:
         return current, [], []
     all_fixes: list[Fix] = []
-    compiler_types = compiler_shift_amount_types(rule_context)
+    compiler_types = (
+        compiler_bounded_shift_products(rule_context)
+        if bounded_only else compiler_shift_amount_types(rule_context)
+    )
+    if bounded_only and not compiler_types:
+        return current, [], []
     while True:
         current_context = rule_context.with_source(current)
         mask = current_context.code_mask
@@ -460,6 +467,9 @@ def _replace_shift_builtin(
         diagnostics: list[Diagnostic] = []
         edits: list[TextEdit] = []
         for match in re.finditer(r"\bshift\s*\(", current):
+            proof = compiler_types.at(match.start())
+            if bounded_only and not isinstance(proof, BoundedShiftProduct):
+                continue
             if not span_is_code(mask, match.start(), match.end()):
                 continue
             close = find_matching(current, current.find("(", match.start()))
@@ -469,27 +479,20 @@ def _replace_shift_builtin(
             if args is None or len(args) != 2:
                 continue
             value = args[0].strip()
-            shift_by = args[1].strip()
-            negative = re.fullmatch(r"-\s*(\d[\d_]*)", shift_by)
-            negative_constant = re.fullmatch(r"-\s*([A-Za-z_][A-Za-z0-9_]*)", shift_by)
-            positive = re.fullmatch(r"\+?\s*(\d[\d_]*)", shift_by)
-            positive_constant = re.fullmatch(r"\+?\s*([A-Za-z_][A-Za-z0-9_]*)", shift_by)
-            amount = None
-            if negative is not None:
-                amount = -int(negative.group(1).replace("_", ""))
-            elif negative_constant is not None and negative_constant.group(1) in constant_values:
-                amount = -constant_values[negative_constant.group(1)]
-            elif positive is not None:
-                amount = int(positive.group(1).replace("_", ""))
-            elif positive_constant is not None and positive_constant.group(1) in constant_values:
-                amount = constant_values[positive_constant.group(1)]
-            replacement = (
-                constant_shift_replacement(value, amount)
-                if amount is not None else runtime_shift_replacement(
-                    value, shift_by, facts.vars_at_line(line_number(current, match.start())), facts,
-                    constant_values, compiler_amount_type=compiler_types.at(match.start()),
+            if isinstance(proof, BoundedShiftProduct):
+                if "#" in current[match.start() : close + 1]:
+                    continue
+                replacement = proof.replacement(value)
+            else:
+                shift_by = args[1].strip()
+                amount = _constant_shift_amount(shift_by, constant_values)
+                replacement = (
+                    constant_shift_replacement(value, amount)
+                    if amount is not None else runtime_shift_replacement(
+                        value, shift_by, facts.vars_at_line(line_number(current, match.start())),
+                        facts, constant_values, compiler_amount_type=proof,
+                    )
                 )
-            )
             if replacement is None:
                 if rule_context.is_enabled("VYD012"):
                     diagnostics.append(
@@ -520,6 +523,21 @@ def _replace_shift_builtin(
         all_fixes.extend(selected_fixes)
         current = apply_edits(current, selected_edits)
         compiler_types.apply_edits(selected_edits)
+
+
+def _constant_shift_amount(shift_by: str, constants: dict[str, int]) -> int | None:
+    literal = re.fullmatch(r"([+-]?)\s*(\d[\d_]*)", shift_by)
+    if literal is not None:
+        sign, digits = literal.groups()
+        return int(sign + digits.replace("_", ""))
+    name = re.fullmatch(r"([+-]?)\s*([A-Za-z_][A-Za-z0-9_]*)", shift_by)
+    if name is not None and name[2] in constants:
+        return -constants[name[2]] if name[1] == "-" else constants[name[2]]
+    return None
+
+
+def _bounded_legacy_shifts(context: RuleContext) -> tuple[str, list[Fix], list[Diagnostic]]:
+    return _replace_shift_builtin(context, bounded_only=True)
 
 
 def _name_is_user_defined(facts: SourceFacts, name: str) -> bool:
@@ -679,6 +697,14 @@ def _expression_has_narrow_unsigned_integer(expr: str, vars_for_line: dict[str, 
             return True
     return False
 
+
+EARLY_RULES = (
+    Rule(
+        "bounded_legacy_shifts",
+        runner=_bounded_legacy_shifts,
+        changes=(crossing("VY111", (0, 4, 2)),),
+    ),
+)
 
 INTEGER_DIVISION_RULES = (
     Rule(

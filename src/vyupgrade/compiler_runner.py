@@ -26,6 +26,7 @@ _MANAGED_WORKER_ARGUMENT = "--managed-compiler-worker"
 SOURCE_VALIDATION_ARGUMENT = "--source-validation"
 INTERFACE_AST_FORMAT = "interface_ast_v1"
 SOURCE_EVIDENCE_FORMATS = {
+    "0.2.15": "external_calls_v1",
     "0.3.10": "external_calls_v1",
     "0.4.3": INTERFACE_AST_FORMAT,
     "0.5.0a3": "annotated_ast",
@@ -324,6 +325,8 @@ def _managed_compiler_result(command: list[str], captured=None) -> dict[str, obj
 
 def _collect_source_evidence(data, evidence_format):
     if evidence_format == "external_calls_v1":
+        if importlib.metadata.version("vyper") == "0.2.15":
+            return _bounded_shift_products_0215(data)
         from vyper.evm.opcodes import anchor_evm_version
 
         with anchor_evm_version(data.settings.evm_version):
@@ -344,6 +347,82 @@ def _collect_source_evidence(data, evidence_format):
                 with anchor_settings(data.settings):
                     return build_annotated_ast_dict(data)
     return None
+
+
+def _bounded_shift_products_0215(data) -> dict | None:
+    from vyper import ast as vy_ast
+    from vyper.builtin_functions.functions import Convert, Shift
+    from vyper.semantics.types.value.numeric import Int128Definition, Uint256Definition
+
+    original = {}
+    for call in data.vyper_module.get_descendants(vy_ast.Call):
+        if not isinstance(call.func, vy_ast.Name) or call.func.id != "shift" or len(call.args) != 2:
+            continue
+        amount = call.args[1]
+        if not isinstance(amount, vy_ast.Call) or len(amount.args) != 2:
+            continue
+        product = amount.args[0]
+        if (
+            isinstance(product, vy_ast.BinOp)
+            and isinstance(product.op, vy_ast.Mult)
+            and isinstance(product.left, vy_ast.Name)
+            and isinstance(product.right, vy_ast.Int)
+        ):
+            original[call.node_id, call.src] = product
+    if not original or not data.source_code.endswith("\n"):
+        return None
+
+    products = {}
+    for call in data.vyper_module_folded.get_descendants(vy_ast.Call):
+        raw = original.get((call.node_id, call.src))
+        if raw is None or not isinstance(call.func._metadata.get("type"), Shift):
+            continue
+        amount = call.args[1]
+        if (
+            not isinstance(amount, vy_ast.Call)
+            or not isinstance(amount.func._metadata.get("type"), Convert)
+            or not isinstance(amount._metadata.get("type"), Int128Definition)
+        ):
+            continue
+        product = amount.args[0]
+        if (
+            not isinstance(product, vy_ast.BinOp)
+            or not isinstance(product.op, vy_ast.Mult)
+            or not isinstance(product.left, vy_ast.Name)
+            or product.left.id != raw.left.id
+            or not isinstance(product.right, vy_ast.Int)
+            or product.right.value != raw.right.value
+            or not all(
+                isinstance(operand._metadata.get("type"), Uint256Definition)
+                for operand in (product.left, product.right)
+            )
+        ):
+            continue
+
+        loop = call.get_ancestor(vy_ast.For)
+        while loop is not None and loop.target.id != product.left.id:
+            loop = loop.get_ancestor(vy_ast.For)
+        if loop is None or not isinstance(loop.target._metadata.get("type"), Uint256Definition):
+            continue
+        bounds = loop.iter
+        if (
+            not isinstance(bounds, vy_ast.Call)
+            or not isinstance(bounds.func, vy_ast.Name)
+            or bounds.func.id != "range"
+            or len(bounds.args) != 1
+            or not isinstance(bounds.args[0], vy_ast.Int)
+        ):
+            continue
+        stop, factor = bounds.args[0].value, product.right.value
+        if stop > 0 and 0 <= factor < 2**256 and (stop - 1) * factor < 2**127:
+            products[call.src] = product.left.id
+
+    if not products:
+        return None
+    return dict(
+        source_sha256sum=hashlib.sha256(data.source_code[:-1].encode("utf-8")).hexdigest(),
+        bounded_shift_products=products,
+    )
 
 
 def _external_calls_0310(compiler_data):

@@ -392,6 +392,49 @@ def read(other: address) -> uint256:
     assert _call(migrated, "read(address)", int(migrated[2], 16)) == 5
 
 
+@pytest.mark.parametrize("bound", ["N", "4"])
+def test_legacy_shift_rewrites_bounded_loop_products(tmp_path: Path, bound: str) -> None:
+    source = f"""# @version 0.2.15
+
+N: constant(int128) = 4
+
+interface Token:
+    def decimals() -> uint256: view
+
+@external
+@pure
+def f() -> uint256:
+    d: uint256 = 0
+    for i in range({bound}):
+        d += shift(1, convert(i * 8, int128))
+    return d
+
+@external
+@view
+def g(t: address) -> uint256:
+    d: uint256 = 0
+    for i in range({bound}):
+        d += shift(shift(Token(t).decimals(), convert(i * 8, int128)), convert(i * 8, int128))
+    return d
+"""
+    path = tmp_path / "entry.vy"
+    path.write_text(source)
+    config = Config(
+        paths=(path,), target_version="0.5.0b1", ignore=frozenset({"VY051"}),
+        allow_storage_layout_change=True,
+    )
+    batch = engine.prepare_migrations([engine.bounded_migration_request(path, source, config)], config)
+    decision = engine.validate_migrations(batch, config)
+    entry = batch.files[0]
+    assert decision.status == "waived", batch.reports
+    assert "shift(" not in entry.rewrite.source
+    assert "convert(i * 8, int128)" not in entry.rewrite.source
+    assert entry.rewrite.source.count("staticcall Token(t).decimals()") == 1
+    original = _deploy(path, source, "0.2.15")
+    migrated = _deploy(path, entry.rewrite.source, "0.5.0b1")
+    assert _call(original, "f()") == _call(migrated, "f()") == 0x01010101
+
+
 def test_shift_preserves_legacy_constant_coercion(tmp_path):
     source = """# @version 0.2.12
 WIDTH: constant(int128) = 8

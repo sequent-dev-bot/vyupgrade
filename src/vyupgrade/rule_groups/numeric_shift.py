@@ -78,18 +78,32 @@ def runtime_shift_replacement(
 
 
 @dataclass(frozen=True)
+class BoundedShiftProduct:
+    index: str
+    factor: int
+
+    def replacement(self, value: str) -> str:
+        # The target can annotate the loop index as signed or unsigned.
+        index_word = f"convert(convert({self.index}, bytes32), uint256)"
+        return f"({operator_operand(value)} << ({index_word} * {self.factor}))"
+
+
+@dataclass(frozen=True)
 class _AmountSite:
     span: SourceSpan
-    integer_type: str
+    evidence: str | BoundedShiftProduct
 
 
 @dataclass
 class ShiftAmountTypes:
     _sites: dict[int, _AmountSite]
 
-    def at(self, call_start: int) -> str | None:
+    def __bool__(self) -> bool:
+        return bool(self._sites)
+
+    def at(self, call_start: int) -> str | BoundedShiftProduct | None:
         site = self._sites.get(call_start)
-        return site.integer_type if site is not None else None
+        return site.evidence if site is not None else None
 
     def apply_edits(self, edits: list[TextEdit]) -> None:
         sites = {}
@@ -151,6 +165,35 @@ def compiler_shift_amount_types(context: RuleContext) -> ShiftAmountTypes:
         if start is not None:
             amount_start = site.span.start + (start - call.start)
             sites[start] = replace(site, span=replace(site.span, start=amount_start))
+    return ShiftAmountTypes(sites)
+
+
+def compiler_bounded_shift_products(context: RuleContext) -> ShiftAmountTypes:
+    facts = context.compiler_facts
+    evidence = facts.external_calls or {}
+    products = evidence.get("bounded_shift_products")
+    if (
+        not isinstance(products, dict)
+        or not products
+        or facts.ast is None
+        or context.source != context.original_source
+    ):
+        return ShiftAmountTypes({})
+    source = CompilerSource(context.source)
+    module_span = node_span(root_ast(facts.ast))
+    if module_span is None or not source.matches_digest(evidence.get("source_sha256sum")):
+        return ShiftAmountTypes({})
+
+    sites = {}
+    for call in calls(facts.ast, "shift"):
+        index = products.get(call.node.get("src"))
+        if not isinstance(index, str) or not index.isidentifier() or len(call.args) != 2:
+            continue
+        span = source.span(call.node, source_id=module_span.source_id)
+        amount = source.span(call.args[1], source_id=module_span.source_id)
+        if span is not None and amount is not None:
+            factor = call.args[1]["args"][0]["right"]["value"]
+            sites[span.start] = _AmountSite(amount, BoundedShiftProduct(index, factor))
     return ShiftAmountTypes(sites)
 
 
