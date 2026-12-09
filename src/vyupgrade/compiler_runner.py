@@ -354,13 +354,10 @@ def _bounded_shift_products_0215(data) -> dict | None:
     from vyper.builtin_functions.functions import Convert, Shift
     from vyper.semantics.types.value.numeric import Int128Definition, Uint256Definition
 
-    original = {}
-    for call in data.vyper_module.get_descendants(vy_ast.Call):
-        if not isinstance(call.func, vy_ast.Name) or call.func.id != "shift" or len(call.args) != 2:
-            continue
+    def literal_product(call):
         amount = call.args[1]
         if not isinstance(amount, vy_ast.Call) or len(amount.args) != 2:
-            continue
+            return None
         product = amount.args[0]
         if (
             isinstance(product, vy_ast.BinOp)
@@ -368,7 +365,17 @@ def _bounded_shift_products_0215(data) -> dict | None:
             and isinstance(product.left, vy_ast.Name)
             and isinstance(product.right, vy_ast.Int)
         ):
-            original[call.node_id, call.src] = product
+            return product
+        return None
+
+    original = {
+        (call.node_id, call.src): product
+        for call in data.vyper_module.get_descendants(vy_ast.Call)
+        if isinstance(call.func, vy_ast.Name)
+        and call.func.id == "shift"
+        and len(call.args) == 2
+        and (product := literal_product(call)) is not None
+    }
     if not original or not data.source_code.endswith("\n"):
         return None
 
@@ -384,13 +391,10 @@ def _bounded_shift_products_0215(data) -> dict | None:
             or not isinstance(amount._metadata.get("type"), Int128Definition)
         ):
             continue
-        product = amount.args[0]
+        product = literal_product(call)
         if (
-            not isinstance(product, vy_ast.BinOp)
-            or not isinstance(product.op, vy_ast.Mult)
-            or not isinstance(product.left, vy_ast.Name)
+            product is None
             or product.left.id != raw.left.id
-            or not isinstance(product.right, vy_ast.Int)
             or product.right.value != raw.right.value
             or not all(
                 isinstance(operand._metadata.get("type"), Uint256Definition)
@@ -399,22 +403,7 @@ def _bounded_shift_products_0215(data) -> dict | None:
         ):
             continue
 
-        loop = call.get_ancestor(vy_ast.For)
-        while loop is not None and loop.target.id != product.left.id:
-            loop = loop.get_ancestor(vy_ast.For)
-        if loop is None or not isinstance(loop.target._metadata.get("type"), Uint256Definition):
-            continue
-        bounds = loop.iter
-        if (
-            not isinstance(bounds, vy_ast.Call)
-            or not isinstance(bounds.func, vy_ast.Name)
-            or bounds.func.id != "range"
-            or len(bounds.args) != 1
-            or not isinstance(bounds.args[0], vy_ast.Int)
-        ):
-            continue
-        stop, factor = bounds.args[0].value, product.right.value
-        if stop > 0 and 0 <= factor < 2**256 and (stop - 1) * factor < 2**127:
+        if _bounded_range_product_0215(call, product.left.id, product.right.value):
             products[call.src] = product.left.id
 
     if not products:
@@ -423,6 +412,28 @@ def _bounded_shift_products_0215(data) -> dict | None:
         source_sha256sum=hashlib.sha256(data.source_code[:-1].encode("utf-8")).hexdigest(),
         bounded_shift_products=products,
     )
+
+
+def _bounded_range_product_0215(call, index: str, factor: int) -> bool:
+    from vyper import ast as vy_ast
+    from vyper.semantics.types.value.numeric import Uint256Definition
+
+    loop = call.get_ancestor(vy_ast.For)
+    while loop is not None and loop.target.id != index:
+        loop = loop.get_ancestor(vy_ast.For)
+    if loop is None or not isinstance(loop.target._metadata.get("type"), Uint256Definition):
+        return False
+    bounds = loop.iter
+    if (
+        not isinstance(bounds, vy_ast.Call)
+        or not isinstance(bounds.func, vy_ast.Name)
+        or bounds.func.id != "range"
+        or len(bounds.args) != 1
+        or not isinstance(bounds.args[0], vy_ast.Int)
+    ):
+        return False
+    stop = bounds.args[0].value
+    return stop > 0 and 0 <= factor < 2**256 and (stop - 1) * factor < 2**127
 
 
 def _external_calls_0310(compiler_data):
