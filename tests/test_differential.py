@@ -219,8 +219,9 @@ def negated_amount(x: uint256, n: int128) -> uint256:
         assert actual == [expected, expected], n
 
 
-def test_shift_rewrites_a_compiler_typed_expression_amount(tmp_path: Path) -> None:
-    source = """# @version 0.3.10
+@pytest.mark.parametrize("version", ["0.3.7", "0.3.8", "0.3.9", "0.3.10"])
+def test_shift_rewrites_a_compiler_typed_expression_amount(tmp_path: Path, version: str) -> None:
+    source = f"""# @version {version}
 
 @external
 @pure
@@ -230,7 +231,7 @@ def f(x: uint256, k: int256) -> uint256:
     entry = _validated_migration(tmp_path, source, "0.5.0b1")
     assert "shift(" not in entry.rewrite.source
     assert not any(diag.rule == "VYD012" for diag in entry.rewrite.diagnostics)
-    original = _deploy(entry.path, source, "0.3.10")
+    original = _deploy(entry.path, source, version)
     migrated = _deploy(entry.path, entry.rewrite.source, "0.5.0b1")
     for amount in (-(2**255), -7, 0, 7, 256):
         x, k = 0xF0, amount + 195
@@ -256,17 +257,21 @@ def f(x: uint256, k: int256) -> uint256:
 
 
 @pytest.mark.parametrize(
-    "amount",
-    ["1 if flag else 2", "unsafe_sub(1 if k > 0 else 2, 195)"],
+    ("version", "amount"),
+    [
+        ("0.3.7", "[1, 2][i]"),
+        ("0.3.10", "1 if flag else 2"),
+        ("0.3.10", "unsafe_sub(1 if k > 0 else 2, 195)"),
+    ],
 )
 def test_shift_keeps_amounts_with_contextually_inferred_integer_width(
-    tmp_path: Path, amount: str,
+    tmp_path: Path, version: str, amount: str,
 ) -> None:
-    entry = _validated_migration(tmp_path, f"""# @version 0.3.10
+    entry = _validated_migration(tmp_path, f"""# @version {version}
 
 @external
 @pure
-def f(x: uint256, flag: bool, k: int256) -> uint256:
+def f(x: uint256, flag: bool, k: int256, i: uint256) -> uint256:
     return shift(x, {amount})
 """, "0.5.0b1")
     assert f"return shift(x, {amount})" in entry.rewrite.source
