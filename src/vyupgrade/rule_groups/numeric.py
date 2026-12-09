@@ -29,6 +29,7 @@ from ..source import (
     span_is_code,
 )
 from .numeric_shift import (
+    bitwise_widths_are_known,
     compiler_shift_amount_types,
     constant_shift_replacement,
     runtime_shift_replacement,
@@ -469,6 +470,7 @@ def _replace_shift_builtin(
                 continue
             value = args[0].strip()
             shift_by = args[1].strip()
+            variables = facts.vars_at_line(line_number(current, match.start()))
             negative = re.fullmatch(r"-\s*(\d[\d_]*)", shift_by)
             negative_constant = re.fullmatch(r"-\s*([A-Za-z_][A-Za-z0-9_]*)", shift_by)
             positive = re.fullmatch(r"\+?\s*(\d[\d_]*)", shift_by)
@@ -482,13 +484,18 @@ def _replace_shift_builtin(
                 amount = int(positive.group(1).replace("_", ""))
             elif positive_constant is not None and positive_constant.group(1) in constant_values:
                 amount = constant_values[positive_constant.group(1)]
-            replacement = (
-                constant_shift_replacement(value, amount)
-                if amount is not None else runtime_shift_replacement(
-                    value, shift_by, facts.vars_at_line(line_number(current, match.start())), facts,
-                    constant_values, compiler_types=compiler_types.at(match.start()),
+            replacement = None
+            if (
+                not rule_context.is_enabled("VY110")
+                or bitwise_widths_are_known(args, variables, facts, constant_values)
+            ):
+                replacement = (
+                    constant_shift_replacement(value, amount)
+                    if amount is not None else runtime_shift_replacement(
+                        value, shift_by, variables, facts,
+                        constant_values, compiler_types=compiler_types.at(match.start()),
+                    )
                 )
-            )
             if replacement is None:
                 if rule_context.is_enabled("VYD012"):
                     diagnostics.append(
