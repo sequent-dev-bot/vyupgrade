@@ -143,7 +143,9 @@ rewrite checks both operands for side effects before emitting shift operators.
 
 VY111 runs before math imports and bitwise operator rewrites. Within an
 operand it preserves the width of bitwise calls that the compiler left as
-runtime uint256 expressions. Folded bitwise calls keep their existing rewrite.
+runtime uint256 expressions. If the width cannot be preserved when a bitwise
+call is rewritten, the shift retains VYD012. Folded bitwise calls outside
+shifts keep their existing rewrite.
 
 `VYD025` flags an interface edit that could turn a read-only external call
 into a state-changing call, reject a previously permitted call, or make an

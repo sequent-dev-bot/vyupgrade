@@ -373,6 +373,47 @@ def f(flag: bool) -> bool:
         assert _call(original, "f(bool)", flag) == _call(migrated, "f(bool)", flag) == flag
 
 
+def test_shift_keeps_unaligned_runtime_bitwise_widths_for_review(tmp_path: Path) -> None:
+    source = """# @version 0.3.10
+
+interface Oracle:
+    def value() -> uint256: view
+
+event Seen:
+    ok: bool
+
+@external
+@pure
+def value() -> uint256:
+    return 0
+
+@external
+@view
+def read(o: address, flag: bool) -> bool:
+    v: uint256 = Oracle(o).value()
+    assert v == 0
+    return shift(bitwise_or(1 if flag else 2, 0), 255) > 0
+
+@external
+def emit(flag: bool):
+    log Seen(shift(bitwise_or(1 if flag else 2, 0), 255) > 0)
+"""
+    entry = _validated_migration(tmp_path, source, "0.5.0b1")
+    assert entry.rewrite.source.count("shift(") == 2
+    assert sum(diag.rule == "VYD012" for diag in entry.rewrite.diagnostics) == 2
+    original = _deploy(entry.path, source, "0.3.10")
+    migrated = _deploy(entry.path, entry.rewrite.source, "0.5.0b1")
+    for deployment in (original, migrated):
+        vm, sender, address = deployment
+        assert _call(deployment, "read(address,bool)", int(address, 16), 1) == 1
+        transaction = vm.send_transaction({
+            "from": sender, "to": address, "gas": 100_000, "data": _calldata("emit(bool)", (1,)),
+        })
+        receipt = vm.get_transaction_receipt(transaction)
+        assert receipt["status"] == 1
+        assert [int(log["data"], 16) for log in receipt["logs"]] == [1]
+
+
 def test_shift_preserves_uint256_width_of_a_bitwise_amount(tmp_path: Path) -> None:
     source = """# @version 0.3.10
 

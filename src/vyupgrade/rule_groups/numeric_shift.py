@@ -9,7 +9,7 @@ from ..analysis import INT_TYPE_RE, SourceFacts, infer_expr_type, is_integer_typ
 from ..ast_facts import CompilerSource, SourceSpan, calls, node_span, root_ast
 from ..rule_helpers import operator_operand
 from ..rule_registry import RuleContext
-from ..source import TextEdit, apply_edits, line_offsets
+from ..source import TextEdit, apply_edits, code_identifiers, line_offsets
 from .compiler_calls import aligned_call_arguments
 from .numeric_types import is_signed_integer_type, is_unsigned_integer_type
 
@@ -39,6 +39,29 @@ def constant_shift_replacement(value: str, amount: int) -> str:
     signed_amount = word - 2**256 if word >= 2**255 else word
     operator = "<<" if signed_amount >= 0 else ">>"
     return f"({operator_operand(value)} {operator} {abs(signed_amount)})"
+
+
+def bitwise_widths_are_known(
+    operands: list[str], variables: dict[str, str], facts: SourceFacts, constants: dict[str, int],
+) -> bool:
+    for operand in operands:
+        if not (_BITWISE_BUILTINS & code_identifiers(operand)):
+            continue
+        try:
+            tree = ast.parse(operand.strip(), mode="eval")
+        except SyntaxError:
+            return False
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in _BITWISE_BUILTINS
+                and not any(
+                    _integer_expression_type(arg, variables, facts, constants) == "uint256"
+                    for arg in node.args
+                )
+            ):
+                return False
+    return True
 
 
 def runtime_shift_replacement(
