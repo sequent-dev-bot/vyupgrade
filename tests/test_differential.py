@@ -238,6 +238,26 @@ def f(x: uint256, k: int256) -> uint256:
         assert _call(original, signature, x, k) == _call(migrated, signature, x, k)
 
 
+def test_shift_preserves_non_integer_constants_in_typed_amount(tmp_path: Path) -> None:
+    source = """# @version 0.3.10
+
+B: constant(bytes1) = 0x01
+
+@external
+@pure
+def f(x: uint256, k: int256, b: bytes1) -> uint256:
+    return shift(x, k if b == B else 0)
+"""
+    entry = _validated_migration(tmp_path, source, "0.5.0b1")
+    assert "shift(" not in entry.rewrite.source
+    original = _deploy(entry.path, source, "0.3.10")
+    migrated = _deploy(entry.path, entry.rewrite.source, "0.5.0b1")
+    for b in (1, 2):
+        calldata = 0xF0, -4, b << 248
+        signature = "f(uint256,int256,bytes1)"
+        assert _call(original, signature, *calldata) == _call(migrated, signature, *calldata)
+
+
 def test_shift_rewrites_before_isqrt_adds_a_math_import(tmp_path: Path) -> None:
     entry = _validated_migration(tmp_path, """# @version 0.3.10
 

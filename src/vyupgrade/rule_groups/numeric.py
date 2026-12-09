@@ -453,8 +453,12 @@ def _replace_shift_builtin(
     while True:
         current_context = rule_context.with_source(current)
         mask = current_context.code_mask
-        constant_values = integer_constant_values(current, rule_context.compiler_facts.ast)
         facts = current_context.facts
+        constant_values = {
+            name: value
+            for name, value in integer_constant_values(current, rule_context.compiler_facts.ast).items()
+            if is_integer_type(facts.storage_vars.get(name))
+        }
         fixes: list[Fix] = []
         diagnostics: list[Diagnostic] = []
         edits: list[TextEdit] = []
