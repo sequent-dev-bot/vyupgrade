@@ -10,7 +10,7 @@ from ..analysis import INT_TYPE_RE, SourceFacts, infer_expr_type, is_integer_typ
 from ..ast_facts import CompilerSource, SourceSpan, calls, node_span, root_ast
 from ..rule_helpers import operator_operand
 from ..rule_registry import RuleContext
-from ..source import TextEdit, apply_edits, find_matching
+from ..source import TextEdit, apply_edits, find_matching, line_offsets
 from .compiler_calls import aligned_call_arguments
 from .numeric_types import is_signed_integer_type, is_unsigned_integer_type
 
@@ -160,15 +160,15 @@ def compiler_shift_amount_types(context: RuleContext) -> ShiftAmountTypes:
 
 def _inline_integer_constants(expr: str, constants: dict[str, int]) -> str:
     """Preserve legacy constant coercion without removing checked casts or arithmetic."""
-    lines = expr.splitlines(keepends=True)
+    offsets = [*line_offsets(expr), len(expr)]
     edits: list[TextEdit] = []
     # _pure already parsed this expression. AST names exclude attributes and text
     # inside literals; Python's column offsets count UTF-8 bytes, not characters.
     for node in ast.walk(ast.parse(expr, mode="eval")):
         if not isinstance(node, ast.Name) or node.id not in constants:
             continue
-        line = lines[node.lineno - 1].encode("utf-8")
-        line_start = sum(map(len, lines[:node.lineno - 1]))
+        line_start = offsets[node.lineno - 1]
+        line = expr[line_start : offsets[node.lineno]].encode("utf-8")
         start = line_start + len(line[:node.col_offset].decode("utf-8"))
         end = line_start + len(line[:node.end_col_offset].decode("utf-8"))
         value = constants[node.id]

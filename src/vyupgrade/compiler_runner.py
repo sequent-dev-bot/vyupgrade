@@ -487,7 +487,10 @@ class _ShiftTyping:
             from vyper.semantics.types.primitives import IntegerT
 
             self.integer_bases = (IntegerT,)
-        self.fixed_calls = (functions.Abs, functions.Convert, functions.Len)
+        self.fixed_calls = (
+            functions.Abs, functions.BitwiseAnd, functions.BitwiseNot, functions.BitwiseOr,
+            functions.BitwiseXor, functions.Convert, functions.Len,
+        )
         self.common_calls = (
             functions.Max, functions.Min, functions.UnsafeAdd, functions.UnsafeDiv,
             functions.UnsafeMul, functions.UnsafeSub,

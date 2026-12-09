@@ -136,9 +136,8 @@ resolve a runtime shift amount. The compiler evidence identifies the call
 by its span and requires a fixed integer type for the result of the amount
 expression. Before VY111 starts, the call must match the current text and
 bindings after accounting for VY050's integer division edits. A nested shift
-rewrite can carry the outer call’s type forward
-when the amount is unchanged. The rewrite checks both operands for side
-effects before emitting shift operators.
+rewrite can carry the outer call’s type forward when the amount is unchanged.
+The rewrite checks both operands for side effects before emitting shift operators.
 
 `VYD025` flags an interface edit that could turn a read-only external call
 into a state-changing call, reject a previously permitted call, or make an
