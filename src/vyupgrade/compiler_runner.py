@@ -378,7 +378,7 @@ def _source_call_evidence(compiler_data, version: str) -> dict | None:
         for node in original_calls
         if isinstance(node.func, vy_ast.Name)
         and node.func.id == "shift"
-        and not isinstance(node.args[1], (vy_ast.Name, vy_ast.Int))
+        and not isinstance(node.args[1], vy_ast.Int)
     }
     if not external and not original_shifts:
         return None
