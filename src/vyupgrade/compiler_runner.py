@@ -370,14 +370,15 @@ def _external_calls_0310(compiler_data):
         if isinstance(node.func, vy_ast.Attribute)
         and not (isinstance(node.func.value, vy_ast.Name) and node.func.value.id == "self")
     }
-    original_shifts = {
-        (node.node_id, node.src)
+    shifts = [
+        node
         for node in original_calls
-        if isinstance(node.func, vy_ast.Name)
-        and node.func.id == "shift"
-        and not isinstance(node.args[1], vy_ast.Int)
+        if isinstance(node.func, vy_ast.Name) and node.func.id == "shift"
+    ]
+    original_shifts = {
+        (node.node_id, node.src) for node in shifts if not isinstance(node.args[1], vy_ast.Int)
     }
-    if not original and not original_shifts:
+    if not original and not shifts:
         return None
     calls = []
     member_calls = []
@@ -432,6 +433,7 @@ def _external_calls_0310(compiler_data):
         "calls": calls,
         "member_calls": member_calls,
         "shift_amounts": _shift_amount_types_0310(original_shifts, typed_calls),
+        "runtime_bitwise_calls": _runtime_bitwise_calls(typed_calls) if shifts else [],
     }
 
 
@@ -439,6 +441,16 @@ def _external_calls_0310(compiler_data):
 class _ShiftTypes:
     amount: str
     value: str
+
+
+def _runtime_bitwise_calls(typed_calls: list[vy_ast.Call]) -> list[str]:
+    from vyper.builtins.functions import BitwiseAnd, BitwiseNot, BitwiseOr, BitwiseXor
+
+    return [
+        node.src for node in typed_calls
+        if isinstance(node.func._metadata.get("type"), (BitwiseAnd, BitwiseNot, BitwiseOr, BitwiseXor))
+        and str(node._metadata.get("type")) == "uint256"
+    ]
 
 
 def _shift_amount_types_0310(
@@ -464,7 +476,8 @@ def _shift_amount_types_0310(
 def _fixed_integer_type_0310(node: vy_ast.VyperNode) -> bool:
     from vyper import ast as vy_ast
     from vyper.builtins.functions import (
-        Abs, Convert, Len, Max, Min, UnsafeAdd, UnsafeDiv, UnsafeMul, UnsafeSub,
+        Abs, BitwiseAnd, BitwiseNot, BitwiseOr, BitwiseXor, Convert, Len, Max, Min,
+        UnsafeAdd, UnsafeDiv, UnsafeMul, UnsafeSub,
     )
     from vyper.semantics.types.primitives import IntegerT
 
@@ -477,7 +490,7 @@ def _fixed_integer_type_0310(node: vy_ast.VyperNode) -> bool:
         # are ambiguous. A cached singleton on the call alone proves too little.
         if isinstance(callee_type, (Max, Min, UnsafeAdd, UnsafeDiv, UnsafeMul, UnsafeSub)):
             return any(_fixed_integer_type_0310(arg) for arg in node.args)
-        return isinstance(callee_type, (Abs, Convert, Len))
+        return isinstance(callee_type, (Abs, BitwiseAnd, BitwiseNot, BitwiseOr, BitwiseXor, Convert, Len))
     if isinstance(node, vy_ast.IfExp):
         return _fixed_integer_type_0310(node.body) or _fixed_integer_type_0310(node.orelse)
     if isinstance(node, vy_ast.UnaryOp):
