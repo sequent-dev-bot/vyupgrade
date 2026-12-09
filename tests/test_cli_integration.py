@@ -777,6 +777,181 @@ def x() -> uint256:
     } == {"lib.vy": "passed", "main.vy": "passed"}
 
 
+def _compile_vyper_050b1(entry: Path, *roots: Path) -> subprocess.CompletedProcess[str]:
+    search_args = [arg for root in roots for arg in ("-p", str(root))]
+    return subprocess.run(
+        [find_uv_bin(), "tool", "run", "--python", "3.11", "--from", "vyper==0.5.0b1", "vyper",
+         *search_args, str(entry)],
+        check=False, capture_output=True, text=True,
+    )
+
+
+@pytest.fixture
+def sibling_interfaces(tmp_path: Path) -> Path:
+    interfaces = tmp_path / "interfaces"
+    interfaces.mkdir()
+    (interfaces / "IB.vyi").write_text("@view\n@external\ndef rate() -> uint256:\n    ...\n")
+    return interfaces
+
+
+@pytest.mark.parametrize("rewrite", [False, True])
+def test_migrated_nested_interface_compiles_from_project_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sibling_interfaces: Path, rewrite: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    interface = sibling_interfaces / "IA.vyi"
+    elsewhere = Path("elsewhere")
+    elsewhere.mkdir()
+    shutil.copyfile(sibling_interfaces / "IB.vyi", elsewhere / "IB.vyi")
+    continued_import = "from elsewhere \\\nimport IB as Remote"
+    interface.write_text(
+        f"import IB as Local\n{continued_import}\n\n@view\n@external\ndef policy() -> Local:\n    ...\n"
+    )
+    entry = Path("Lens.vy")
+    entry.write_text(
+        "# pragma version ~=0.4.0\nfrom interfaces import IA\nfrom interfaces import IB\n\n"
+        "@view\n@external\ndef rate(a: IA) -> uint256:\n"
+        "    p: IB = staticcall a.policy()\n    return staticcall p.rate()\n"
+    )
+    options = [] if rewrite else ["--ignore", "VY132"]
+    report = Path("report.json")
+    assert main([
+        str(entry), str(sibling_interfaces), str(elsewhere), "--write", "--format", "none", "--target-version", "0.5.0b1",
+        "--report-json", str(report), *options,
+    ]) == 0
+
+    files = json.loads(report.read_text())["files"]
+    lens = next(file for file in files if Path(file["path"]).name == entry.name)
+    assert lens["validation"]["source_compiler"] == "0.4.3"
+    assert f"\n{continued_import}\n".encode() in interface.read_bytes()
+    direct = _compile_vyper_050b1(entry)
+    if rewrite:
+        assert "from . import IB as Local" in interface.read_text().splitlines()
+        assert direct.returncode == 0, direct.stderr
+    else:
+        assert direct.returncode != 0
+        assert "ModuleNotFound: IB" in direct.stderr
+
+
+@pytest.mark.parametrize("layout", ["local-interface", "local-module", "module-link", "modern"])
+def test_import_rewrite_preserves_the_compilers_requested_file_kind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    interfaces = Path("interfaces")
+    vendor = Path("vendor")
+    interfaces.mkdir()
+    vendor.mkdir()
+    interface = interfaces / "IA.vyi"
+    interface.write_text("import IB\n@view\n@external\ndef rate() -> IB.Rate:\n    ...\n")
+    sibling = interfaces / "IB.vyi"
+    sibling.write_text("struct Rate:\n    value: uint256\n")
+    if layout == "local-module":
+        shutil.copyfile(sibling, sibling.with_suffix(".vy"))
+        sibling.write_text("struct Other:\n    value: uint256\n")
+    if layout in {"module-link", "modern"}:
+        link = vendor / ("IB.vy" if layout == "module-link" else "IB.vyi")
+        link.symlink_to(sibling.resolve())
+    pragma = "~=0.4.0" if layout == "modern" else "0.4.0"
+    entry = Path("Lens.vy")
+    entry.write_text(
+        f"# pragma version {pragma}\nfrom interfaces import IA\n"
+        "@view\n@external\ndef rate(a: IA) -> uint256:\n"
+        "    return (staticcall a.rate()).value\n"
+    )
+
+    assert main([
+        str(entry), str(interfaces), "--compiler-search-paths", str(vendor),
+        "--write", "--format", "none", "--target-version", "0.5.0b1",
+    ]) == 0
+    expected = "from . import IB" if layout in {"local-interface", "local-module"} else "import IB"
+    assert expected in interface.read_text().splitlines()
+    direct = _compile_vyper_050b1(entry, vendor)
+    assert direct.returncode == 0, direct.stderr
+
+
+@pytest.mark.parametrize("case", ["shadowed", "mixed", "lone_cr"])
+def test_nested_interface_import_rewrite_uses_original_compiler_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sibling_interfaces: Path, case: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    interface = sibling_interfaces / "IA.vyi"
+    import_line = "import IB as Policy  # default policy"
+    source = f"# interface\n{import_line}\n@view\n@external\ndef rate() -> uint256:\n    ...\n"
+    newline = "\r" if case == "lone_cr" else "\n"
+    interface.write_bytes(source.replace("\n", newline).encode())
+    entry = Path("Lens.vy")
+    pragma = "0.4.0" if case == "shadowed" else "~=0.4.0"
+    entry.write_text(f"# pragma version {pragma}\nfrom interfaces import IA\n")
+    inputs = [str(entry), str(sibling_interfaces)]
+    options = ["--write", "--format", "none", "--target-version", "0.5.0b1"]
+    if case == "shadowed":
+        vendors = Path("vendor")
+        vendors.mkdir()
+        shadow = vendors / "IB.vy"
+        shadow.write_text("OTHER: constant(uint256) = 2\n")
+        options += ["--compiler-search-paths", str(vendors)]
+    if case == "mixed":
+        modern = Path("modern/Other.vy")
+        modern.parent.mkdir()
+        modern.write_text("# pragma version 0.4.1\nfrom interfaces import \uff29\uff21\n")
+        modern.with_name("IB.vy").write_text("OTHER: constant(uint256) = 2\n")
+        inputs.append(str(modern))
+
+    assert main([*inputs, *options]) == 0
+
+    expected = f"from . {import_line}" if case == "lone_cr" else import_line
+    assert f"{newline}{expected}{newline}".encode() in interface.read_bytes()
+
+
+@pytest.mark.parametrize("alias,rewrite", [("IRole", False), ("IRole", True), ("Role", True)])
+def test_locked_source_rewrites_dotted_import_in_migrated_dependency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alias: str, rewrite: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    deps = Path("deps")
+    nested = deps / "vendor" / "auth"
+    interfaces = nested / "interfaces"
+    interfaces.mkdir(parents=True)
+    (interfaces / "IRole.vyi").write_text("@view\n@external\ndef role() -> bool:\n    ...\n")
+    importer = nested / "Access.vy"
+    module = "interfaces . IRole" if alias == "Role" else "interfaces.IRole"
+    import_line = f"import {module} as {alias}  # role interface"
+    importer.write_text(
+        f"{import_line}\n\n@view\n@external\ndef has_role(a: {alias}) -> bool:\n"
+        "    return staticcall a.role()\n"
+    )
+    entry = Path("Root.vy")
+    entry.write_text("# pragma version ~=0.4.0\nfrom vendor.auth import Access\nexports: Access.has_role\n")
+    Path("pyproject.toml").write_text(
+        '[project]\nname = "dotted-import"\nversion = "0.1.0"\n'
+        'requires-python = ">=3.11,<3.14"\ndependencies = ["vyper==0.4.0"]\n'
+        "[tool.uv]\npackage = false\n"
+    )
+    subprocess.run([find_uv_bin(), "lock"], check=True, capture_output=True)
+
+    options = [] if rewrite else ["--ignore", "VY132"]
+    export = Path("migrated")
+    assert main([
+        str(entry), "--include-dependencies", "--closure-output", str(export), "--write",
+        "--compiler-search-paths", str(deps), "--format", "none", "--target-version", "0.5.0b1", *options,
+    ]) == 0
+    assert import_line in importer.read_text()
+
+    target_project = Path("target")
+    shutil.copytree(export / "vendor", target_project / deps / "vendor")
+    shutil.copyfile(export / entry, target_project / entry)
+    monkeypatch.chdir(target_project)
+    direct = _compile_vyper_050b1(entry, deps)
+    if rewrite:
+        expected = "from .interfaces import IRole" + (" as Role" if alias == "Role" else "")
+        assert f"{expected}  # role interface" in importer.read_text()
+        assert direct.returncode == 0, direct.stderr
+    else:
+        assert direct.returncode != 0
+        assert "ModuleNotFound: interfaces.IRole" in direct.stderr
+
+
 def test_repeated_singleton_natspec_fields_compile_after_rewrite(tmp_path: Path) -> None:
     contract = tmp_path / "documented.vy"
     contract.write_text(

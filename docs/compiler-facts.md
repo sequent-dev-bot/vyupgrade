@@ -89,6 +89,7 @@ shift, and numeric conversion rules use the same lookup. A rule can consult
 | Managed Vyper 0.2.15 | Folded, type-checked constant-range loops and shift calls | Bounded shift products with an originally unsigned loop index |
 | Managed Vyper 0.3.10 | Folded, type-checked calls and integer divisions joined to the original syntax tree by node ID and span | Call mode, discarded return type, native array members, runtime shift operand types, and integer division |
 | Managed Vyper 0.3.7–0.3.9 | Folded, type-checked shift calls matched to the original syntax tree | Runtime shift operand types |
+| Managed Vyper 0.4.0 and later | Resolved module inventories from the original source paths, matched to captured files by path and digest. Vyper 0.4.0 also supplies resolved absolute import bindings. | Local import migration (`VY132`) |
 | Managed Vyper 0.4.3 | Annotated syntax trees for the compiled roots and imported modules, matched to the captured files by overlay path and source digest | Exceeded interface return bounds and call sites in the captured closure |
 | Vyper 0.5.0a3 and 0.5.0b1 | Public annotated syntax tree, including imported Vyper declarations | Ordered field names for a positional custom error when targeting 0.5.0b2 or later |
 | Other source versions, explicit 0.2.15 or 0.3.7–0.3.10 executables, or missing optional evidence | Current-source bindings and existing migration rules | Local rewrites and diagnostics for unresolved cases |
@@ -99,12 +100,25 @@ fold erases the result. If the compiler drops a quotient without typing or
 evaluating it, VYD004 reports its line and leaves the slash for review. The
 source-only rules still run when matching compiler evidence is unavailable.
 
-The managed worker obtains optional metadata from the same compiler object
-used for the required source compile. It records the required result first.
-Optional collection can fail or time out without hiding a compiler failure
-or changing a successful attestation. An explicit executable can supply the
-public annotated format in a separate query. Both queries must agree on the
-source snapshot, compiler identity and dependency context.
+The managed worker records the compile result before collecting optional
+metadata. An explicit executable can supply the public annotated format in
+a separate query that agrees on the source snapshot, compiler identity and
+dependency context.
+
+`VY132` checks import bindings from their original paths with the project's
+configured search roots. This preserves the lookup Vyper applies to an
+importing file's directory. If an inferred newer compiler reports a missing
+module and the source pragma permits Vyper 0.4.0, vyupgrade can query 0.4.0
+for evidence. The reported validation compiler and results come from the
+ordinary validation compile.
+
+The rule makes a local import explicit when Vyper 0.4.0 establishes its
+binding and the observed consumers agree. The compiler's requested path must
+match the captured local file's relative path and suffix, and the resolved
+destination must match its canonical path and digest. For a consumer with
+incomplete evidence, the staged file set determines which imports may be affected.
+`VYD015` asks for review when an import may need the rewrite and its binding
+remains unconfirmed.
 
 ## Applying a fact after the source changes
 
