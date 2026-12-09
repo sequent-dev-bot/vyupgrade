@@ -568,8 +568,16 @@ def high_bit() -> bool:
     assert _call(original, "high_bit()") == _call(migrated, "high_bit()") == 1
 
 
-def test_legacy_shift_retains_checked_conversion_at_signed_limit(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("factor", "comment"),
+    [(str(2**127), ""), ("SCALE", ""), ("8", " # Keep the checked conversion")],
+)
+def test_legacy_shift_retains_unproven_or_commented_conversions(
+    tmp_path: Path, factor: str, comment: str,
+) -> None:
     source = f"""# @version 0.2.15
+
+SCALE: constant(uint256) = 8
 
 interface Token:
     def decimals() -> uint256: view
@@ -579,7 +587,10 @@ interface Token:
 def f(t: address) -> uint256:
     d: uint256 = 0
     for i in range(2):
-        d += shift(Token(t).decimals(), convert(i * {2**127}, int128))
+        d += shift(
+            Token(t).decimals(),{comment}
+            convert(i * {factor}, int128),
+        )
     return d
 """
     path = tmp_path / "entry.vy"
