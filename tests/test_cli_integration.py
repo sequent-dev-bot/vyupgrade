@@ -25,6 +25,7 @@ from vyupgrade.compiler import (
     CompilerHooks,
     compare_artifact_details,
     compare_artifacts,
+    compile_source_ast,
     compile_source_file,
     compile_target_source,
     unavailable_validation_artifacts,
@@ -2898,6 +2899,89 @@ value: public(uint256)
     assert attestation["authority_rule"] == "project-manifest"
     assert attestation["compiler_started"] is True
     assert attestation["failure_origin"] is None
+
+
+@pytest.mark.parametrize(
+    ("dependency", "expected", "config_version", "args"),
+    [
+        ('Vyper = "0.3.10"', "0.3.10", "", ()),
+        ('vyper = {version = "^0.3.8, !=0.3.10"}', "0.3.9", "", ()),
+        ('vyper = "~0.3.8, !=0.3.10"', "0.3.9", "", ()),
+        ('vyper = ">=0.3.8"', "0.4.3", "", ()),
+        ('vyper = "0.4"', "0.4.0", "", ()),
+        ('vyper = "*"', "0.4.3", "", ()),
+        ('vyper = ">=0.4.0, ==0.4.1b4"', "0.4.1b4", "", ()),
+        ('vyper = "===0.4.1b4"', "0.4.1b4", "", ()),
+        ('vyper = "0.3.10"', "0.3.9", 'source-version = "0.3.9"\n', ()),
+        ('vyper = "0.3.10"', "0.3.9", "", ("--source-version", ">=0.3.9,<0.5")),
+        ('vyper = "==0.3.10, !=0.3.10"', None, "", ()),
+        ('vyper = "^invalid"', None, "", ()),
+        ('vyper = ","', None, "", ()),
+        ('vyper = {version = 310}', None, "", ()),
+    ],
+    ids=[
+        "mixed-case", "caret-with-exclusion", "tilde-with-exclusion", "open-range",
+        "short-pin", "wildcard", "exact-beta", "arbitrary-equality", "config-pin",
+        "cli-range-floor", "unsatisfiable", "malformed", "empty-clauses", "numeric-version",
+    ],
+)
+def test_real_poetry_compiler_validates_source_without_pragma(
+    tmp_path: Path,
+    dependency: str,
+    expected: str | None,
+    config_version: str,
+    args: tuple[str, ...],
+) -> None:
+    manifest = tmp_path / "pyproject.toml"
+    manifest.write_text(
+        f"[tool.poetry.dependencies]\n{dependency}\n\n[tool.vyupgrade]\n{config_version}"
+    )
+    contract = tmp_path / "contract.vy"
+    contract.write_text(
+        "@external\ndef __init__(owner: address):\n    pass\n"
+        if expected and expected.startswith("0.3.")
+        else "owner: public(address)\n"
+    )
+    report = tmp_path / "report.json"
+
+    assert main(
+        [
+            str(contract), "--diff", "--format", "none", "--target-version", "0.4.3",
+            "--report-json", str(report), "--config", str(manifest), *args,
+        ]
+    ) == (0 if expected else 3)
+
+    file_report = json.loads(report.read_text())["files"][0]
+    validation = file_report["validation"]
+    source = validation["source_attestation"]
+    assert validation["source_compiler"] == expected
+    from_poetry = not (config_version or args)
+    assert source["authority_rule"] == ("project-manifest" if from_poetry else "default")
+    declared_paths = [
+        entry["path"] for entry in source["declared_spec"]["compiler_declarations"]
+    ]
+    assert declared_paths == ([str(manifest)] if from_poetry else [])
+    if expected is None:
+        assert source["failure_origin"] == "environment"
+        assert source["compiler_started"] is False
+        assert str(manifest) in file_report["source_error"]
+
+
+def test_real_poetry_compiler_for_dependency_ast(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text('[tool.poetry.dependencies]\nvyper = "0.3.10"\n')
+    contract = tmp_path / "dependency.vy"
+    contract.write_text("owner: public(address)\n")
+    config = Config(paths=(contract,))
+
+    inferred = compile_source_ast(contract, config, None)
+    assert inferred.status == "passed"
+    assert inferred.resolved_compiler == "0.3.10"
+    assert inferred.compiler_authority == "project-manifest"
+
+    explicit = compile_source_ast(contract, config, "0.3.9")
+    assert explicit.status == "passed"
+    assert explicit.resolved_compiler == "0.3.9"
+    assert explicit.compiler_authority == "default"
 
 
 def test_real_conflicting_project_compiles_with_pragma_compiler(

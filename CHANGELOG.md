@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Use the Poetry Vyper requirement to choose the source compiler for files
+  without a pragma when no source version or compiler is supplied.
 - Compile a file whose pragma conflicts with its project's declared or locked
   Vyper with the pragma's compiler, layered over the project environment,
   instead of failing with a compiler coherence error. Reports record
