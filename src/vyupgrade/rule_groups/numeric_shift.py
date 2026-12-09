@@ -89,6 +89,7 @@ def runtime_shift_replacement(
         amount_type = _integer_expression_type(amount_expr, vars_for_line, facts, constants)
     else:
         amount_type = compiler_types.amount
+        value = _inline_integer_constants(value, value_expr, constants)
     amount = _inline_integer_constants(amount, amount_expr, constants)
     shifted, distance = operator_operand(value), operator_operand(amount)
     if compiler_types is not None:
