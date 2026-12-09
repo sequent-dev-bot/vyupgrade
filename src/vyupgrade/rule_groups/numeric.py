@@ -12,6 +12,7 @@ from ..constant_evaluation import integer_constant_values
 from ..models import Diagnostic, Fix
 from ..rule_helpers import (
     find_matching_open as _find_matching_open,
+    has_line_comment,
     innermost_non_overlapping as _innermost_non_overlapping,
     insert_import as _insert_import,
     line_match_starts_outside_string as _line_match_starts_outside_string,
@@ -479,7 +480,7 @@ def _replace_shift_builtin(
                 continue
             value = args[0].strip()
             if isinstance(proof, BoundedShiftProduct):
-                if "#" in current[match.start() : close + 1]:
+                if has_line_comment(current[match.start() : close + 1]):
                     continue
                 replacement = proof.replacement(value)
             else:
