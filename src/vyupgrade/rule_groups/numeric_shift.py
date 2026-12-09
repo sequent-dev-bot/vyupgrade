@@ -19,6 +19,10 @@ from .numeric_types import is_signed_integer_type, is_unsigned_integer_type
 _PURE_BUILTINS = frozenset(
     {
         "abs",
+        "bitwise_and",
+        "bitwise_not",
+        "bitwise_or",
+        "bitwise_xor",
         "convert",
         "len",
         "max",

@@ -192,6 +192,10 @@ def _bitwise(
     fixes: list[Fix] = []
     diagnostics: list[Diagnostic] = []
     current = source
+    if rule_context.any_enabled({"VY111", "VYD012"}):
+        current, new_fixes, new_diagnostics = _replace_shift_builtin(rule_context)
+        fixes.extend(new_fixes)
+        diagnostics.extend(new_diagnostics)
     if rule_context.is_enabled("VY110"):
         for name, operator, unary in [
             ("bitwise_and", "&", False),
@@ -204,11 +208,6 @@ def _bitwise(
                 if not new_fixes:
                     break
                 fixes.extend(new_fixes)
-    if rule_context.any_enabled({"VY111", "VYD012"}):
-        current_context = rule_context.with_source(current)
-        current, new_fixes, new_diagnostics = _replace_shift_builtin(current_context)
-        fixes.extend(new_fixes)
-        diagnostics.extend(new_diagnostics)
     return current, fixes, diagnostics
 
 
@@ -454,8 +453,12 @@ def _replace_shift_builtin(
     while True:
         current_context = rule_context.with_source(current)
         mask = current_context.code_mask
-        constant_values = integer_constant_values(current, rule_context.compiler_facts.ast)
         facts = current_context.facts
+        constant_values = {
+            name: value
+            for name, value in integer_constant_values(current, rule_context.compiler_facts.ast).items()
+            if is_integer_type(facts.storage_vars.get(name))
+        }
         fixes: list[Fix] = []
         diagnostics: list[Diagnostic] = []
         edits: list[TextEdit] = []
@@ -701,8 +704,6 @@ REDUNDANT_CONVERT_RULES = (
 )
 
 LATE_RULES = (
-    Rule("sqrt", runner=_sqrt, changes=(crossing("VY100", (0, 4, 2)),)),
-    Rule("isqrt", runner=_isqrt, changes=(crossing("VY101", "0.5.0a1"),)),
     Rule(
         "bitwise",
         runner=_bitwise,
@@ -720,4 +721,6 @@ LATE_RULES = (
             crossing("VYD004", (0, 4, 0)),
         ),
     ),
+    Rule("sqrt", runner=_sqrt, changes=(crossing("VY100", (0, 4, 2)),)),
+    Rule("isqrt", runner=_isqrt, changes=(crossing("VY101", "0.5.0a1"),)),
 )
