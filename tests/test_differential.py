@@ -497,6 +497,14 @@ def g(t: address) -> uint256:
     for i in range({bound}):
         d += shift(shift(Token(t).decimals(b"#"), convert(i * 8, int128)), convert(i * 8, int128))
     return d
+
+@external
+@pure
+def high_bit() -> bool:
+    nonzero: bool = False
+    for i in range(2):
+        nonzero = shift(1, convert(i * 255, int128)) > 0
+    return nonzero
 """
     path = tmp_path / "entry.vy"
     path.write_text(source)
@@ -514,6 +522,7 @@ def g(t: address) -> uint256:
     original = _deploy(path, source, "0.2.15")
     migrated = _deploy(path, entry.rewrite.source, "0.5.0b1")
     assert _call(original, "f()") == _call(migrated, "f()") == 0x01010101
+    assert _call(original, "high_bit()") == _call(migrated, "high_bit()") == 1
 
 
 def test_legacy_shift_retains_checked_conversion_at_signed_limit(tmp_path: Path) -> None:
