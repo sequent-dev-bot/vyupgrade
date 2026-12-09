@@ -210,11 +210,13 @@ def _inline_integer_constants(expr: str, constants: dict[str, int]) -> str:
     for node in ast.walk(ast.parse(expr, mode="eval")):
         if not isinstance(node, ast.Name) or node.id not in constants:
             continue
-        prefix = lines[node.lineno - 1].encode("utf-8")[:node.col_offset].decode("utf-8")
-        start = sum(map(len, lines[:node.lineno - 1])) + len(prefix)
+        line = lines[node.lineno - 1].encode("utf-8")
+        line_start = sum(map(len, lines[:node.lineno - 1]))
+        start = line_start + len(line[:node.col_offset].decode("utf-8"))
+        end = line_start + len(line[:node.end_col_offset].decode("utf-8"))
         value = constants[node.id]
         replacement = f"({value})" if value < 0 else str(value)
-        edits.append(TextEdit(start, start + len(node.id), replacement))
+        edits.append(TextEdit(start, end, replacement))
     return apply_edits(expr, edits)
 
 
