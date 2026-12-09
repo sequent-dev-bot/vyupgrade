@@ -1092,6 +1092,127 @@ def read(other: address) -> uint256:
     assert _call(migrated, "read(address)", int(migrated[2], 16)) == 5
 
 
+@pytest.mark.parametrize("bound", ["N", "4"])
+def test_legacy_shift_rewrites_bounded_loop_products(tmp_path: Path, bound: str) -> None:
+    source = f"""# @version 0.2.15
+
+N: constant(int128) = 4
+
+interface Token:
+    def decimals(tag: Bytes[8]) -> uint256: nonpayable
+
+reads: public(uint256)
+
+@external
+def decimals(tag: Bytes[8]) -> uint256:
+    self.reads += 1
+    return len(tag)
+
+@external
+@pure
+def f() -> uint256:
+    d: uint256 = 0
+    for i in range({bound}):
+        d += shift(1, convert(i * 8, int128))
+    return d
+
+@external
+def g(t: address) -> uint256:
+    d: uint256 = 0
+    for i in range({bound}):
+        d += shift(shift(Token(t).decimals(b'''a
+#b'''), convert(i * 8, int128)), convert(i * 8, int128))
+    return d
+
+@external
+@pure
+def high_bit() -> bool:
+    nonzero: bool = False
+    for i in range(2):
+        nonzero = shift(1, convert(i * 255, int128)) > 0
+    return nonzero
+
+@external
+@pure
+def exact_limit() -> uint256:
+    value: uint256 = 0
+    for i in range(2):
+        value += shift(1, convert(i * {2**127 - 1}, int128))
+    return value
+"""
+    path = tmp_path / "entry.vy"
+    path.write_text(source)
+    config = Config(
+        paths=(path,), target_version="0.5.0b1", ignore=frozenset({"VY051"}),
+        allow_storage_layout_change=True,
+    )
+    batch = engine.prepare_migrations([engine.bounded_migration_request(path, source, config)], config)
+    decision = engine.validate_migrations(batch, config)
+    entry = batch.files[0]
+    assert decision.status == "waived", batch.reports
+    assert "shift(" not in entry.rewrite.source
+    assert "convert(i * 8, int128)" not in entry.rewrite.source
+    original = _deploy(path, source, "0.2.15")
+    migrated = _deploy(path, entry.rewrite.source, "0.5.0b1")
+    assert _call(original, "f()") == _call(migrated, "f()") == 0x01010101
+    assert _call(original, "high_bit()") == _call(migrated, "high_bit()") == 1
+    assert _call(original, "exact_limit()") == _call(migrated, "exact_limit()") == 1
+    expected_nested = 4 * sum(1 << (16 * i) for i in range(4))
+    for deployment in (original, migrated):
+        vm, sender, address = deployment
+        target = int(address, 16)
+        assert _call(deployment, "g(address)", target) == expected_nested
+        assert _call(deployment, "reads()") == 0
+        tx = vm.send_transaction({
+            "from": sender, "to": address, "gas": 300_000,
+            "data": _calldata("g(address)", (target,)),
+        })
+        assert vm.get_transaction_receipt(tx)["status"] == 1
+        assert _call(deployment, "reads()") == 4
+
+
+@pytest.mark.parametrize(
+    ("bounds", "product", "comment"),
+    [
+        ("2", f"i * {2**127}", ""),
+        ("3", f"i * {2**126}", ""),
+        ("2", "i * SCALE", ""),
+        ("2", "i * 8", " # Keep the checked conversion"),
+        ("0, 4", "i * 8", ""),
+        ("2", "8 * i", ""),
+    ],
+)
+def test_legacy_shift_retains_unproven_or_commented_conversions(
+    tmp_path: Path, bounds: str, product: str, comment: str,
+) -> None:
+    source = f"""# @version 0.2.15
+
+SCALE: constant(uint256) = 8
+
+interface Token:
+    def decimals() -> uint256: view
+
+@external
+@view
+def f(t: address) -> uint256:
+    d: uint256 = 0
+    for i in range({bounds}):
+        d += shift(
+            Token(t).decimals(),{comment}
+            convert({product}, int128),
+        )
+    return d
+"""
+    path = tmp_path / "entry.vy"
+    path.write_text(source)
+    config = Config(paths=(path,), target_version="0.5.0b1", select=frozenset({"VY111", "VYD012"}))
+    batch = engine.prepare_migrations([engine.bounded_migration_request(path, source, config)], config)
+    entry = batch.files[0]
+    assert entry.source_compile.status == "degraded"
+    assert entry.rewrite.source == source
+    assert any(diag.rule == "VYD012" for diag in entry.rewrite.diagnostics)
+
+
 def test_shift_preserves_legacy_constant_coercion(tmp_path):
     source = """# @version 0.2.12
 WIDTH: constant(int128) = 8
