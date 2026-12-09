@@ -33,6 +33,7 @@ from ..source import (
 )
 from .numeric_shift import (
     BoundedShiftProduct,
+    bitwise_widths_are_known,
     compiler_bounded_shift_products,
     compiler_shift_amount_types,
     constant_shift_replacement,
@@ -481,7 +482,14 @@ def _replace_shift_builtin(
             if args is None or len(args) != 2:
                 continue
             value = args[0].strip()
-            if isinstance(proof, BoundedShiftProduct):
+            line = line_number(current, match.start())
+            variables = facts.vars_at_line(line)
+            replacement = None
+            if rule_context.is_enabled("VY110") and not bitwise_widths_are_known(
+                args, variables, facts, constant_values,
+            ):
+                pass
+            elif isinstance(proof, BoundedShiftProduct):
                 call = lone_cr_as_lf(current[match.start() : close + 1])
                 if any(token.type == COMMENT for token in generate_tokens(StringIO(call).readline)):
                     continue
@@ -492,8 +500,7 @@ def _replace_shift_builtin(
                 replacement = (
                     constant_shift_replacement(value, amount)
                     if amount is not None else runtime_shift_replacement(
-                        value, shift_by, facts.vars_at_line(line_number(current, match.start())),
-                        facts, constant_values, compiler_types=proof,
+                        value, shift_by, variables, facts, constant_values, compiler_types=proof,
                     )
                 )
             if replacement is None:
@@ -501,7 +508,7 @@ def _replace_shift_builtin(
                     diagnostics.append(
                         Diagnostic(
                             "VYD012",
-                            line_number(current, match.start()),
+                            line,
                             "shift() with side-effecting or untyped operands needs"
                             " manual << or >> review",
                         )
@@ -513,7 +520,7 @@ def _replace_shift_builtin(
             fixes.append(
                 Fix(
                     "VY111",
-                    line_number(current, match.start()),
+                    line,
                     "replaced shift builtin",
                     current[match.start() : close + 1],
                     replacement,

@@ -143,7 +143,9 @@ carry the outer call's type forward when the amount is unchanged. Conditional ex
 
 VY111 runs before math imports and bitwise operator rewrites. Within an
 operand it preserves the width of bitwise calls that the compiler left as
-runtime uint256 expressions. Folded bitwise calls keep their existing rewrite.
+runtime uint256 expressions. If the width cannot be preserved when a bitwise
+call is rewritten, the shift retains VYD012. Folded bitwise calls outside
+shifts keep their existing rewrite.
 
 Vyper 0.2.15 can infer an unsigned loop counter from a constant range
 whose migrated annotation is signed. For a shift by a checked product
