@@ -204,7 +204,9 @@ def _bitwise(
             ("bitwise_not", "~", True),
         ]:
             while True:
-                current, new_fixes = _replace_builtin_call(current, name, operator, unary, "VY110")
+                current, new_fixes = _replace_bitwise_builtin(
+                    rule_context.with_source(current), name, operator, unary=unary,
+                )
                 if not new_fixes:
                     break
                 fixes.extend(new_fixes)
@@ -407,10 +409,10 @@ def _multiline_integer_division_assignment_context(
     return False
 
 
-def _replace_builtin_call(
-    source: str, name: str, operator: str, unary: bool, rule: str
+def _replace_bitwise_builtin(
+    context: RuleContext, name: str, operator: str, *, unary: bool,
 ) -> tuple[str, list[Fix]]:
-    mask = code_mask(source)
+    source, mask, facts = context.source, context.code_mask, context.facts
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
     for match in re.finditer(rf"\b{re.escape(name)}\s*\(", source):
@@ -420,19 +422,20 @@ def _replace_builtin_call(
         if close is None:
             continue
         args = split_top_level_args(source[match.end() : close])
-        if args is None:
+        if args is None or len(args) != (1 if unary else 2):
             continue
-        if unary and len(args) == 1:
-            replacement = f"(~{operator_operand(args[0])})"
-        elif not unary and len(args) == 2:
-            replacement = f"({operator_operand(args[0])} {operator} {operator_operand(args[1])})"
-        else:
-            continue
+        line = line_number(source, match.start())
+        variables = facts.vars_at_line(line)
+        operands = [operator_operand(arg) for arg in args]
+        # A plain local or parameter already constrains the operator to uint256.
+        if not any(arg not in facts.global_vars and variables.get(arg) == "uint256" for arg in args):
+            operands[0] = f"({operands[0]} | empty(uint256))"
+        replacement = f"(~{operands[0]})" if unary else f"({operands[0]} {operator} {operands[1]})"
         edits.append(TextEdit(match.start(), close + 1, replacement))
         fixes.append(
             Fix(
-                rule,
-                line_number(source, match.start()),
+                "VY110",
+                line,
                 f"replaced {name} builtin",
                 source[match.start() : close + 1],
                 replacement,

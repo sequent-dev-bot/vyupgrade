@@ -328,7 +328,7 @@ def g(x: uint256) -> uint256:
 def h(x: uint256, k: int256) -> uint256:
     y: uint256 = isqrt(x)
     z: uint256 = bitwise_and(y, 255)
-    return shift(z / 2, unsafe_sub(k, 195))
+    return shift(z / 2, unsafe_sub(k / 2, 195))
 
 @external
 @pure
@@ -340,6 +340,25 @@ def j(x: uint256) -> uint256:
     assert "shift(" not in entry.rewrite.source
     assert "bitwise_and(" not in entry.rewrite.source
     assert "bitwise_or(" not in entry.rewrite.source
+    assert "unsafe_sub(k // 2, 195)" in entry.rewrite.source
+
+
+def test_shift_preserves_uint256_width_of_a_bitwise_amount(tmp_path: Path) -> None:
+    source = """# @version 0.3.10
+
+@external
+@pure
+def f(x: uint256, flag: bool) -> uint256:
+    return shift(x, unsafe_add(bitwise_or(1 if flag else 2, 0), 255))
+"""
+    entry = _validated_migration(tmp_path, source, "0.5.0b1")
+    assert "shift(" not in entry.rewrite.source
+    original = _deploy(entry.path, source, "0.3.10")
+    migrated = _deploy(entry.path, entry.rewrite.source, "0.5.0b1")
+    for flag in (0, 1):
+        assert _call(original, "f(uint256,bool)", 0xF0, flag) == _call(
+            migrated, "f(uint256,bool)", 0xF0, flag
+        )
 
 
 def test_shift_keeps_a_side_effecting_compiler_typed_amount(tmp_path: Path) -> None:
