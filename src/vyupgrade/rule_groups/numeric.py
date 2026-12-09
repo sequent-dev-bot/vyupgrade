@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+from io import StringIO
+from tokenize import COMMENT, generate_tokens
 
 from ..analysis import (
     SourceFacts,
@@ -12,7 +14,6 @@ from ..constant_evaluation import integer_constant_values
 from ..models import Diagnostic, Fix
 from ..rule_helpers import (
     find_matching_open as _find_matching_open,
-    has_line_comment,
     innermost_non_overlapping as _innermost_non_overlapping,
     insert_import as _insert_import,
     line_match_starts_outside_string as _line_match_starts_outside_string,
@@ -26,6 +27,7 @@ from ..source import (
     code_mask,
     find_matching,
     line_number,
+    lone_cr_as_lf,
     split_top_level_args,
     span_is_code,
 )
@@ -480,7 +482,8 @@ def _replace_shift_builtin(
                 continue
             value = args[0].strip()
             if isinstance(proof, BoundedShiftProduct):
-                if has_line_comment(current[match.start() : close + 1]):
+                call = lone_cr_as_lf(current[match.start() : close + 1])
+                if any(token.type == COMMENT for token in generate_tokens(StringIO(call).readline)):
                     continue
                 replacement = proof.replacement(value)
             else:

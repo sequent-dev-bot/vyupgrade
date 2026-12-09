@@ -89,7 +89,8 @@ class BoundedShiftProduct:
     def replacement(self, value: str) -> str:
         # The target can annotate the loop index as signed or unsigned.
         index_word = f"convert(convert({self.index}, bytes32), uint256)"
-        return f"({operator_operand(value)} << ({index_word} * {self.factor}))"
+        unsigned_value = f"({operator_operand(value)} | empty(uint256))"
+        return f"({unsigned_value} << ({index_word} * {self.factor}))"
 
 
 @dataclass(frozen=True)

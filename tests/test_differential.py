@@ -503,7 +503,7 @@ def test_legacy_shift_rewrites_bounded_loop_products(tmp_path: Path, bound: str)
 N: constant(int128) = 4
 
 interface Token:
-    def decimals(tag: Bytes[1]) -> uint256: view
+    def decimals(tag: Bytes[8]) -> uint256: view
 
 @external
 @pure
@@ -518,7 +518,8 @@ def f() -> uint256:
 def g(t: address) -> uint256:
     d: uint256 = 0
     for i in range({bound}):
-        d += shift(shift(Token(t).decimals(b"#"), convert(i * 8, int128)), convert(i * 8, int128))
+        d += shift(shift(Token(t).decimals(b'''a
+#b'''), convert(i * 8, int128)), convert(i * 8, int128))
     return d
 
 @external
@@ -541,7 +542,7 @@ def high_bit() -> bool:
     assert decision.status == "waived", batch.reports
     assert "shift(" not in entry.rewrite.source
     assert "convert(i * 8, int128)" not in entry.rewrite.source
-    assert entry.rewrite.source.count('staticcall Token(t).decimals(b"#")') == 1
+    assert entry.rewrite.source.count("staticcall Token(t).decimals(b'''a\n#b''')") == 1
     original = _deploy(path, source, "0.2.15")
     migrated = _deploy(path, entry.rewrite.source, "0.5.0b1")
     assert _call(original, "f()") == _call(migrated, "f()") == 0x01010101
