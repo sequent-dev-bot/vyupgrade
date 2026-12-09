@@ -1106,6 +1106,19 @@ def f(x: uint256, k: int128, flag: bool) -> uint256:
     assert [diag.line for diag in result.diagnostics if diag.rule == "VYD012"] == [15, 16, 18]
 
 
+def test_shift_builtin_rewrites_a_bitwise_value_with_a_declared_type(config) -> None:
+    source = """# @version 0.4.1
+@external
+@pure
+def f(x: uint256, k: int256) -> uint256:
+    return shift(bitwise_and(x, 255), k)
+"""
+    result = apply_rules(source, config(target_version="0.4.3"))
+    assert "shift(" not in result.source
+    assert "bitwise_and(" not in result.source
+    assert not any(diag.rule == "VYD012" for diag in result.diagnostics)
+
+
 def test_shift_builtin_rewrites_positive_convert_amount(config) -> None:
     source = """# @version 0.4.1
 @external

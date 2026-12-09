@@ -9,12 +9,13 @@ from ..analysis import INT_TYPE_RE, SourceFacts, infer_expr_type, is_integer_typ
 from ..ast_facts import CompilerSource, SourceSpan, calls, node_span, root_ast
 from ..rule_helpers import operator_operand
 from ..rule_registry import RuleContext
-from ..source import TextEdit, apply_edits
+from ..source import TextEdit, apply_edits, line_offsets
 from .compiler_calls import aligned_call_arguments
 from .numeric_types import is_signed_integer_type, is_unsigned_integer_type
 
 # Builtins without side effects. The sign-dispatching rewrite evaluates the amount
 # twice, and before the shifted value, which only pure operands make unobservable.
+_BITWISE_BUILTINS = frozenset({"bitwise_and", "bitwise_not", "bitwise_or", "bitwise_xor"})
 _PURE_BUILTINS = frozenset(
     {
         "abs",
@@ -30,7 +31,7 @@ _PURE_BUILTINS = frozenset(
         "unsafe_mul",
         "unsafe_sub",
     }
-)
+) | _BITWISE_BUILTINS
 
 
 def constant_shift_replacement(value: str, amount: int) -> str:
@@ -100,10 +101,19 @@ class _AmountSite:
 @dataclass
 class ShiftAmountTypes:
     _sites: dict[int, _AmountSite]
+    _bitwise_operands: tuple[SourceSpan, ...] = ()
 
     def at(self, call_start: int) -> ShiftTypes | None:
         site = self._sites.get(call_start)
         return site.types if site is not None else None
+
+    def operand_text(self, source: str, start: int, end: int) -> str:
+        edits = []
+        for operand in self._bitwise_operands:
+            if start <= operand.start < operand.end <= end:
+                first, last = operand.start - start, operand.end - start
+                edits.extend([TextEdit(first, first, "("), TextEdit(last, last, " | empty(uint256))")])
+        return apply_edits(source[start:end], edits)
 
     def apply_edits(self, edits: list[TextEdit]) -> None:
         sites = {}
@@ -125,15 +135,36 @@ class ShiftAmountTypes:
                     site, span=replace(site.span, start=site.span.start + amount_offset),
                 )
         self._sites = sites
+        self._bitwise_operands = tuple(
+            updated for operand in self._bitwise_operands
+            if (updated := _rebase_operand(operand, edits)) is not None
+        )
+
+
+def _rebase_operand(operand: SourceSpan, edits: list[TextEdit]) -> SourceSpan | None:
+    start_delta = length_delta = 0
+    for edit in edits:
+        delta = len(edit.replacement) - (edit.end - edit.start)
+        if edit.end <= operand.start:
+            start_delta += delta
+        elif operand.start <= edit.start and edit.end <= operand.end:
+            length_delta += delta
+        elif edit.start < operand.end:
+            return None
+    return replace(operand, start=operand.start + start_delta, length=operand.length + length_delta)
 
 
 def compiler_shift_amount_types(context: RuleContext) -> ShiftAmountTypes:
     facts = context.compiler_facts
     evidence = facts.external_calls or {}
-    types = evidence.get("shift_amounts")
+    types = evidence.get("shift_amounts", {})
+    runtime_bitwise = (
+        frozenset(evidence.get("runtime_bitwise_calls", ()))
+        if context.is_enabled("VY110") else frozenset()
+    )
     if (
         not isinstance(types, dict)
-        or not types
+        or not (types or runtime_bitwise)
         or facts.ast is None
         or context.original_source is None
     ):
@@ -144,9 +175,16 @@ def compiler_shift_amount_types(context: RuleContext) -> ShiftAmountTypes:
     if module_span is None or not original.matches_digest(evidence.get("source_sha256sum")):
         return ShiftAmountTypes({})
     spans: dict[SourceSpan, _AmountSite] = {}
-    for call in calls(facts.ast, "shift"):
+    bitwise_arguments: dict[SourceSpan, SourceSpan] = {}
+    for call in calls(facts.ast):
         span = original.span(call.node, source_id=module_span.source_id)
-        if span is None or len(call.args) != 2 or call.node["src"] not in types:
+        if span is None or not call.args:
+            continue
+        if call.node["src"] in runtime_bitwise:
+            argument = original.span(call.args[0], source_id=module_span.source_id)
+            if argument is not None:
+                bitwise_arguments[span] = argument
+        if call.name != "shift" or len(call.args) != 2 or call.node["src"] not in types:
             continue
         row = types[call.node["src"]]
         if not isinstance(row, dict):
@@ -166,26 +204,31 @@ def compiler_shift_amount_types(context: RuleContext) -> ShiftAmountTypes:
             spans[span] = _AmountSite(amount, ShiftTypes(amount_type, value_type))
     aligned = aligned_call_arguments(
         context, original, module, module_span.source_id,
-        {call: site.span for call, site in spans.items()},
+        {**bitwise_arguments, **{call: site.span for call, site in spans.items()}},
     )
-    return ShiftAmountTypes({
-        site.call_start: replace(spans[call], span=site.argument)
-        for call, site in aligned.items()
-    })
+    return ShiftAmountTypes(
+        {
+            site.call_start: replace(spans[call], span=site.argument)
+            for call, site in aligned.items() if call in spans
+        },
+        tuple(site.argument for call, site in aligned.items() if call in bitwise_arguments),
+    )
 
 
 def _inline_integer_constants(expr: str, tree: ast.expr, constants: dict[str, int]) -> str:
     """Preserve legacy constant coercion without removing checked casts or arithmetic."""
-    lines = expr.splitlines(keepends=True)
+    offsets = [*line_offsets(expr), len(expr)]
     edits: list[TextEdit] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Name) or node.id not in constants:
             continue
-        prefix = lines[node.lineno - 1].encode("utf-8")[:node.col_offset].decode("utf-8")
-        start = sum(map(len, lines[:node.lineno - 1])) + len(prefix)
+        line_start = offsets[node.lineno - 1]
+        line = expr[line_start : offsets[node.lineno]].encode("utf-8")
+        start = line_start + len(line[:node.col_offset].decode("utf-8"))
+        end = line_start + len(line[:node.end_col_offset].decode("utf-8"))
         value = constants[node.id]
         replacement = f"({value})" if value < 0 else str(value)
-        edits.append(TextEdit(start, start + len(node.id), replacement))
+        edits.append(TextEdit(start, end, replacement))
     return apply_edits(expr, edits)
 
 
@@ -200,7 +243,7 @@ def _integer_expression_type(
         operands = (expr.body, expr.orelse)
     elif (
         isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name)
-        and expr.func.id in {"min", "max"}
+        and expr.func.id in ({"min", "max"} | _BITWISE_BUILTINS)
     ):
         operands = expr.args
     elif isinstance(expr, ast.BinOp):

@@ -238,6 +238,171 @@ def f(x: uint256, k: int256) -> uint256:
         assert _call(original, signature, x, k) == _call(migrated, signature, x, k)
 
 
+def test_shift_preserves_non_integer_constants_in_typed_amount(tmp_path: Path) -> None:
+    source = """# @version 0.3.10
+
+B: constant(bytes1) = 0x01
+
+@external
+@pure
+def f(x: uint256, k: int256, b: bytes1) -> uint256:
+    return shift(x, k if b == B else 0)
+"""
+    entry = _validated_migration(tmp_path, source, "0.5.0b1")
+    assert "shift(" not in entry.rewrite.source
+    original = _deploy(entry.path, source, "0.3.10")
+    migrated = _deploy(entry.path, entry.rewrite.source, "0.5.0b1")
+    for b in (1, 2):
+        calldata = 0xF0, -4, b << 248
+        signature = "f(uint256,int256,bytes1)"
+        assert _call(original, signature, *calldata) == _call(migrated, signature, *calldata)
+
+
+@pytest.mark.parametrize("declaration", ["(C): constant(uint256) = 2", "C: constant (uint256) = 2"])
+def test_shift_inlines_integer_constant_declarations(tmp_path: Path, declaration: str) -> None:
+    entry = _validated_migration(tmp_path, f"""# @version 0.3.10
+
+{declaration}
+
+@external
+@pure
+def f(x: uint256) -> uint256:
+    return shift(x, C)
+""", "0.5.0b1")
+    assert "return (x << 2)" in entry.rewrite.source
+
+
+def test_shift_inlines_normalized_identifier_using_its_source_span(tmp_path: Path) -> None:
+    source = """# @version 0.3.10
+
+ff: constant(int256) = 2
+
+@external
+@pure
+def f(x: uint256, k: int256) -> uint256:
+    return shift(x, unsafe_sub(k, ﬀ))
+"""
+    entry = _validated_migration(tmp_path, source, "0.5.0b1")
+    assert "shift(" not in entry.rewrite.source
+    original = _deploy(entry.path, source, "0.3.10")
+    migrated = _deploy(entry.path, entry.rewrite.source, "0.5.0b1")
+    for k in (0, 2, 4):
+        assert _call(original, "f(uint256,int256)", 240, k) == _call(
+            migrated, "f(uint256,int256)", 240, k
+        )
+
+
+def test_shift_preserves_form_feed_in_compiler_typed_amount(tmp_path: Path) -> None:
+    source = """# @version 0.3.10
+
+C: constant(int256) = -2
+
+@external
+@pure
+def f(x: uint256, k: int256) -> uint256:
+    return shift(x, unsafe_add(k, 0 if len("a\fb") == 3 else C))
+"""
+    entry = _validated_migration(tmp_path, source, "0.5.0b1")
+    assert "shift(" not in entry.rewrite.source
+    original = _deploy(entry.path, source, "0.3.10")
+    migrated = _deploy(entry.path, entry.rewrite.source, "0.5.0b1")
+    signature = "f(uint256,int256)"
+    assert _call(original, signature, 0xF0, 0) == _call(migrated, signature, 0xF0, 0) == 0xF0
+
+
+def test_shift_rewrites_before_isqrt_adds_a_math_import(tmp_path: Path) -> None:
+    source = """# @version 0.3.10
+
+@external
+@pure
+def f(x: uint256, k: int256) -> uint256:
+    return shift(x, unsafe_sub(k, 195))
+
+@external
+@pure
+def g(x: uint256) -> uint256:
+    return isqrt(x)
+
+@external
+@pure
+def h(x: uint256, k: int256) -> uint256:
+    y: uint256 = isqrt(x)
+    z: uint256 = bitwise_and(y, 255)
+    return shift(z / 2, unsafe_sub(k / 2, 195))
+
+@external
+@pure
+def j(x: uint256) -> uint256:
+    return shift(bitwise_or(x, 1), bitwise_and(x, 255))
+"""
+    entry = _validated_migration(tmp_path, source, "0.5.0b1")
+    assert "import math" in entry.rewrite.source
+    assert "math.isqrt(x)" in entry.rewrite.source
+    assert "shift(" not in entry.rewrite.source
+    assert "bitwise_and(" not in entry.rewrite.source
+    assert "bitwise_or(" not in entry.rewrite.source
+    assert "unsafe_sub(k // 2, 195)" in entry.rewrite.source
+    original = _deploy(entry.path, source, "0.3.10")
+    migrated = _deploy(entry.path, entry.rewrite.source, "0.5.0b1")
+    for k in (388, 392):
+        assert _call(original, "h(uint256,int256)", 144, k) == _call(
+            migrated, "h(uint256,int256)", 144, k
+        )
+    for x in (4, 255):
+        assert _call(original, "j(uint256)", x) == _call(migrated, "j(uint256)", x)
+
+
+@pytest.mark.parametrize("distance", ["255", "DISTANCE"])
+def test_shift_pins_runtime_bitwise_values_with_constant_distances(
+    tmp_path: Path, distance: str,
+) -> None:
+    source = f"""# @version 0.3.10
+
+DISTANCE: constant(uint256) = 255
+
+@external
+@pure
+def f(flag: bool) -> bool:
+    return shift(bitwise_or(1 if flag else 2, 0), {distance}) > 0
+"""
+    entry = _validated_migration(tmp_path, source, "0.5.0b1")
+    assert "shift(" not in entry.rewrite.source
+    original = _deploy(entry.path, source, "0.3.10")
+    migrated = _deploy(entry.path, entry.rewrite.source, "0.5.0b1")
+    for flag in (0, 1):
+        assert _call(original, "f(bool)", flag) == _call(migrated, "f(bool)", flag) == flag
+
+
+def test_shift_preserves_uint256_width_of_a_bitwise_amount(tmp_path: Path) -> None:
+    source = """# @version 0.3.10
+
+SIZE: constant(uint256) = bitwise_or(1, 2)
+slots: uint256[SIZE]
+
+@external
+@pure
+def f(x: uint256, flag: bool) -> uint256:
+    return shift(x, unsafe_add(
+        bitwise_or(bitwise_and(1 if flag else 2, 3), 0),
+        bitwise_xor(255 if flag else 254, 0),
+    ))
+
+@external
+@pure
+def folded() -> int128:
+    return bitwise_and(3, 1)
+"""
+    entry = _validated_migration(tmp_path, source, "0.5.0b1")
+    assert "shift(" not in entry.rewrite.source
+    original = _deploy(entry.path, source, "0.3.10")
+    migrated = _deploy(entry.path, entry.rewrite.source, "0.5.0b1")
+    assert _call(original, "folded()") == _call(migrated, "folded()") == 1
+    for flag in (0, 1):
+        assert _call(original, "f(uint256,bool)", 0xF0, flag) == _call(
+            migrated, "f(uint256,bool)", 0xF0, flag
+        )
+
+
 def test_shift_preserves_compiler_typed_value_signedness(tmp_path: Path) -> None:
     source = """# @version 0.3.10
 
