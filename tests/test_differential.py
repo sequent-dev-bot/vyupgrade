@@ -257,6 +257,18 @@ def f(x: uint256, n: int256, k: int256) -> uint256:
         assert _call(original, signature, x, -1, k) == _call(migrated, signature, x, -1, k)
 
 
+def test_shift_drops_compiler_type_after_other_amount_edits(tmp_path: Path) -> None:
+    entry = _validated_migration(tmp_path, """# @version 0.3.7
+
+@external
+@pure
+def f(x: uint256, k: int256) -> uint256:
+    return shift(x, unsafe_sub(k, 1 ** 2))
+""", "0.5.0b1")
+    assert "return shift(x, unsafe_sub(k, 1))" in entry.rewrite.source
+    assert any(diag.rule == "VYD012" for diag in entry.rewrite.diagnostics)
+
+
 def test_shift_preserves_non_integer_constants_in_typed_amount(tmp_path: Path) -> None:
     source = """# @version 0.3.10
 
