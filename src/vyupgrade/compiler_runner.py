@@ -432,6 +432,7 @@ def _external_calls_0310(compiler_data):
         "calls": calls,
         "member_calls": member_calls,
         "shift_amounts": _shift_amount_types_0310(original_shifts, typed_calls),
+        "runtime_bitwise_calls": _runtime_bitwise_calls(typed_calls) if original_shifts else [],
     }
 
 
@@ -439,6 +440,16 @@ def _external_calls_0310(compiler_data):
 class _ShiftTypes:
     amount: str
     value: str
+
+
+def _runtime_bitwise_calls(typed_calls: list[vy_ast.Call]) -> list[str]:
+    from vyper.builtins.functions import BitwiseAnd, BitwiseNot, BitwiseOr, BitwiseXor
+
+    return [
+        node.src for node in typed_calls
+        if isinstance(node.func._metadata.get("type"), (BitwiseAnd, BitwiseNot, BitwiseOr, BitwiseXor))
+        and str(node._metadata.get("type")) == "uint256"
+    ]
 
 
 def _shift_amount_types_0310(

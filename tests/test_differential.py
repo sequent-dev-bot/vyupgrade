@@ -346,15 +346,27 @@ def j(x: uint256) -> uint256:
 def test_shift_preserves_uint256_width_of_a_bitwise_amount(tmp_path: Path) -> None:
     source = """# @version 0.3.10
 
+SIZE: constant(uint256) = bitwise_or(1, 2)
+slots: uint256[SIZE]
+
 @external
 @pure
 def f(x: uint256, flag: bool) -> uint256:
-    return shift(x, unsafe_add(bitwise_or(1 if flag else 2, 0), 255))
+    return shift(x, unsafe_add(
+        bitwise_or(bitwise_and(1 if flag else 2, 3), 0),
+        bitwise_xor(255 if flag else 254, 0),
+    ))
+
+@external
+@pure
+def folded() -> int128:
+    return bitwise_and(3, 1)
 """
     entry = _validated_migration(tmp_path, source, "0.5.0b1")
     assert "shift(" not in entry.rewrite.source
     original = _deploy(entry.path, source, "0.3.10")
     migrated = _deploy(entry.path, entry.rewrite.source, "0.5.0b1")
+    assert _call(original, "folded()") == _call(migrated, "folded()") == 1
     for flag in (0, 1):
         assert _call(original, "f(uint256,bool)", 0xF0, flag) == _call(
             migrated, "f(uint256,bool)", 0xF0, flag

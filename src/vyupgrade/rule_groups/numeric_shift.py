@@ -104,10 +104,19 @@ class _AmountSite:
 @dataclass
 class ShiftAmountTypes:
     _sites: dict[int, _AmountSite]
+    _bitwise_operands: tuple[SourceSpan, ...] = ()
 
     def at(self, call_start: int) -> ShiftTypes | None:
         site = self._sites.get(call_start)
         return site.types if site is not None else None
+
+    def operand_text(self, source: str, start: int, end: int) -> str:
+        edits = []
+        for operand in self._bitwise_operands:
+            if start <= operand.start < operand.end <= end:
+                first, last = operand.start - start, operand.end - start
+                edits.extend([TextEdit(first, first, "("), TextEdit(last, last, " | empty(uint256))")])
+        return apply_edits(source[start:end], edits)
 
     def apply_edits(self, edits: list[TextEdit]) -> None:
         sites = {}
@@ -129,6 +138,23 @@ class ShiftAmountTypes:
                     site, span=replace(site.span, start=site.span.start + amount_offset),
                 )
         self._sites = sites
+        self._bitwise_operands = tuple(
+            updated for operand in self._bitwise_operands
+            if (updated := _rebase_operand(operand, edits)) is not None
+        )
+
+
+def _rebase_operand(operand: SourceSpan, edits: list[TextEdit]) -> SourceSpan | None:
+    start_delta = length_delta = 0
+    for edit in edits:
+        delta = len(edit.replacement) - (edit.end - edit.start)
+        if edit.end <= operand.start:
+            start_delta += delta
+        elif operand.start <= edit.start and edit.end <= operand.end:
+            length_delta += delta
+        elif edit.start < operand.end:
+            return None
+    return replace(operand, start=operand.start + start_delta, length=operand.length + length_delta)
 
 
 def compiler_shift_amount_types(context: RuleContext) -> ShiftAmountTypes:
@@ -147,10 +173,21 @@ def compiler_shift_amount_types(context: RuleContext) -> ShiftAmountTypes:
     module_span = node_span(module)
     if module_span is None or not original.matches_digest(evidence.get("source_sha256sum")):
         return ShiftAmountTypes({})
+    runtime_bitwise = (
+        frozenset(evidence.get("runtime_bitwise_calls", ()))
+        if context.is_enabled("VY110") else frozenset()
+    )
     spans: dict[SourceSpan, _AmountSite] = {}
-    for call in calls(facts.ast, "shift"):
+    bitwise_arguments: dict[SourceSpan, SourceSpan] = {}
+    for call in calls(facts.ast):
         span = original.span(call.node, source_id=module_span.source_id)
-        if span is None or len(call.args) != 2 or call.node["src"] not in types:
+        if span is None or not call.args:
+            continue
+        if call.node["src"] in runtime_bitwise:
+            argument = original.span(call.args[0], source_id=module_span.source_id)
+            if argument is not None:
+                bitwise_arguments[span] = argument
+        if call.name != "shift" or len(call.args) != 2 or call.node["src"] not in types:
             continue
         row = types[call.node["src"]]
         if not isinstance(row, dict):
@@ -170,12 +207,15 @@ def compiler_shift_amount_types(context: RuleContext) -> ShiftAmountTypes:
             spans[span] = _AmountSite(amount, ShiftTypes(amount_type, value_type))
     aligned = aligned_call_arguments(
         context, original, module, module_span.source_id,
-        {call: site.span for call, site in spans.items()},
+        {**bitwise_arguments, **{call: site.span for call, site in spans.items()}},
     )
-    return ShiftAmountTypes({
-        site.call_start: replace(spans[call], span=site.argument)
-        for call, site in aligned.items()
-    })
+    return ShiftAmountTypes(
+        {
+            site.call_start: replace(spans[call], span=site.argument)
+            for call, site in aligned.items() if call in spans
+        },
+        tuple(site.argument for call, site in aligned.items() if call in bitwise_arguments),
+    )
 
 
 def _inline_integer_constants(expr: str, tree: ast.expr, constants: dict[str, int]) -> str:

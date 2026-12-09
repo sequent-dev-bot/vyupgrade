@@ -141,6 +141,10 @@ integer division edits. A nested shift rewrite can carry the outer call’s type
 when the amount is unchanged. The rewrite checks both operands for side
 effects before emitting shift operators.
 
+VY111 runs before math imports and bitwise operator rewrites. Within an
+operand it preserves the width of bitwise calls that the compiler left as
+runtime uint256 expressions. Folded bitwise calls keep their existing rewrite.
+
 `VYD025` flags an interface edit that could turn a read-only external call
 into a state-changing call, reject a previously permitted call, or make an
 entry point accept ETH. Changing a local declaration purely for conformance
