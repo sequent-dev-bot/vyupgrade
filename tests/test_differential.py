@@ -554,6 +554,11 @@ interface Token:
 
 @external
 @pure
+def decimals(tag: Bytes[8]) -> uint256:
+    return len(tag)
+
+@external
+@pure
 def f() -> uint256:
     d: uint256 = 0
     for i in range({bound}):
@@ -594,6 +599,9 @@ def high_bit() -> bool:
     migrated = _deploy(path, entry.rewrite.source, "0.5.0b1")
     assert _call(original, "f()") == _call(migrated, "f()") == 0x01010101
     assert _call(original, "high_bit()") == _call(migrated, "high_bit()") == 1
+    expected_nested = 4 * sum(1 << (16 * i) for i in range(4))
+    for deployment in (original, migrated):
+        assert _call(deployment, "g(address)", int(deployment[2], 16)) == expected_nested
 
 
 @pytest.mark.parametrize(
