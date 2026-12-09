@@ -238,6 +238,53 @@ def f(x: uint256, k: int256) -> uint256:
         assert _call(original, signature, x, k) == _call(migrated, signature, x, k)
 
 
+def test_shift_preserves_non_integer_constants_in_typed_amount(tmp_path: Path) -> None:
+    source = """# @version 0.3.10
+
+B: constant(bytes1) = 0x01
+
+@external
+@pure
+def f(x: uint256, k: int256, b: bytes1) -> uint256:
+    return shift(x, k if b == B else 0)
+"""
+    entry = _validated_migration(tmp_path, source, "0.5.0b1")
+    assert "shift(" not in entry.rewrite.source
+    original = _deploy(entry.path, source, "0.3.10")
+    migrated = _deploy(entry.path, entry.rewrite.source, "0.5.0b1")
+    for b in (1, 2):
+        calldata = 0xF0, -4, b << 248
+        signature = "f(uint256,int256,bytes1)"
+        assert _call(original, signature, *calldata) == _call(migrated, signature, *calldata)
+
+
+def test_shift_rewrites_before_isqrt_adds_a_math_import(tmp_path: Path) -> None:
+    entry = _validated_migration(tmp_path, """# @version 0.3.10
+
+@external
+@pure
+def f(x: uint256, k: int256) -> uint256:
+    return shift(x, unsafe_sub(k, 195))
+
+@external
+@pure
+def g(x: uint256) -> uint256:
+    return isqrt(x)
+
+@external
+@pure
+def h(x: uint256, k: int256) -> uint256:
+    y: uint256 = isqrt(x)
+    z: uint256 = bitwise_and(y, 255)
+    return shift(bitwise_or(z, 1), unsafe_sub(k, 195))
+""", "0.5.0b1")
+    assert "import math" in entry.rewrite.source
+    assert "math.isqrt(x)" in entry.rewrite.source
+    assert "shift(" not in entry.rewrite.source
+    assert "bitwise_and(" not in entry.rewrite.source
+    assert "bitwise_or(" not in entry.rewrite.source
+
+
 def test_shift_keeps_a_side_effecting_compiler_typed_amount(tmp_path: Path) -> None:
     entry = _validated_migration(tmp_path, """# @version 0.3.10
 count: int256
