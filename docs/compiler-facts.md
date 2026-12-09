@@ -134,11 +134,17 @@ function cannot be matched, the current-source rules take over.
 VY111 reuses the function alignment to recover compiler types for runtime
 shifts. The compiler evidence identifies the call
 by its span and supplies the shifted value's type and the fixed integer
-type of the amount. The rewrite preserves the shifted value's signedness.
+type of the amount. Both take precedence over source inference. The rewrite
+preserves the shifted value's signedness. Without matching compiler evidence,
+untyped values and unresolved amounts retain the review diagnostic.
 The call must match the current text and bindings after accounting for VY050's
 integer division edits. A nested shift rewrite can carry the outer call's type
 forward when the amount is unchanged. Conditional expansion checks both operands for
 side effects before emitting shift operators.
+
+VY111 runs before math imports and bitwise operator rewrites. Within an
+operand it preserves the width of bitwise calls that the compiler left as
+runtime uint256 expressions. Folded bitwise calls keep their existing rewrite.
 
 Vyper 0.2.15 can infer an unsigned loop counter from a constant range
 whose migrated annotation is signed. For a shift by a checked product

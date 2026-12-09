@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass, replace
-import re
 
 from ..analysis import INT_TYPE_RE, SourceFacts, infer_expr_type, is_integer_type, normalize_type
 from ..ast_facts import CompilerSource, SourceSpan, calls, node_span, root_ast
 from ..rule_helpers import operator_operand
 from ..rule_registry import RuleContext
-from ..source import TextEdit, apply_edits, find_matching, line_offsets
+from ..source import TextEdit, apply_edits, line_offsets
 from .compiler_calls import aligned_call_arguments
 from .numeric_types import is_signed_integer_type, is_unsigned_integer_type
 
@@ -36,7 +35,6 @@ _PURE_BUILTINS = frozenset(
         "unsafe_sub",
     }
 )
-_INTEGER_LITERAL = re.compile(r"0x[0-9A-Fa-f_]+|\d[\d_]*")
 
 
 def constant_shift_replacement(value: str, amount: int) -> str:
@@ -60,12 +58,18 @@ def runtime_shift_replacement(
     ``-amount`` would revert, and a ``uint256`` amount of at least ``2**255`` still
     shifts right.
     """
-    if not (_pure(value) and _pure(amount)):
+    value_expr, amount_expr = _pure_expression(value), _pure_expression(amount)
+    if value_expr is None or amount_expr is None:
         return None
-    amount_type = integer_expression_type(amount, vars_for_line, facts, constant_values)
-    if compiler_types is not None:
-        amount_type = amount_type or compiler_types.amount
-    amount = _inline_integer_constants(amount, constant_values or {})
+    constants = constant_values or {}
+    if compiler_types is None:
+        value_type = _integer_expression_type(value_expr, vars_for_line, facts, constants)
+        if value_type not in ("int256", "uint256"):
+            return None
+        amount_type = _integer_expression_type(amount_expr, vars_for_line, facts, constants)
+    else:
+        amount_type = compiler_types.amount
+    amount = _inline_integer_constants(amount, amount_expr, constants)
     shifted, distance = operator_operand(value), operator_operand(amount)
     if compiler_types is not None:
         shifted = f"({shifted} + empty({compiler_types.value}))"
@@ -112,6 +116,7 @@ class _AmountSite:
 @dataclass
 class ShiftAmountTypes:
     _sites: dict[int, _AmountSite]
+    _bitwise_operands: tuple[SourceSpan, ...] = ()
 
     def __bool__(self) -> bool:
         return bool(self._sites)
@@ -119,6 +124,14 @@ class ShiftAmountTypes:
     def at(self, call_start: int) -> ShiftTypes | BoundedShiftProduct | None:
         site = self._sites.get(call_start)
         return site.evidence if site is not None else None
+
+    def operand_text(self, source: str, start: int, end: int) -> str:
+        edits = []
+        for operand in self._bitwise_operands:
+            if start <= operand.start < operand.end <= end:
+                first, last = operand.start - start, operand.end - start
+                edits.extend([TextEdit(first, first, "("), TextEdit(last, last, " | empty(uint256))")])
+        return apply_edits(source[start:end], edits)
 
     def apply_edits(self, edits: list[TextEdit]) -> None:
         sites = {}
@@ -140,6 +153,23 @@ class ShiftAmountTypes:
                     site, span=replace(site.span, start=site.span.start + amount_offset),
                 )
         self._sites = sites
+        self._bitwise_operands = tuple(
+            updated for operand in self._bitwise_operands
+            if (updated := _rebase_operand(operand, edits)) is not None
+        )
+
+
+def _rebase_operand(operand: SourceSpan, edits: list[TextEdit]) -> SourceSpan | None:
+    start_delta = length_delta = 0
+    for edit in edits:
+        delta = len(edit.replacement) - (edit.end - edit.start)
+        if edit.end <= operand.start:
+            start_delta += delta
+        elif operand.start <= edit.start and edit.end <= operand.end:
+            length_delta += delta
+        elif edit.start < operand.end:
+            return None
+    return replace(operand, start=operand.start + start_delta, length=operand.length + length_delta)
 
 
 def compiler_shift_amount_types(context: RuleContext) -> ShiftAmountTypes:
@@ -158,10 +188,21 @@ def compiler_shift_amount_types(context: RuleContext) -> ShiftAmountTypes:
     module_span = node_span(module)
     if module_span is None or not original.matches_digest(evidence.get("source_sha256sum")):
         return ShiftAmountTypes({})
+    runtime_bitwise = (
+        frozenset(evidence.get("runtime_bitwise_calls", ()))
+        if context.is_enabled("VY110") else frozenset()
+    )
     spans: dict[SourceSpan, _AmountSite] = {}
-    for call in calls(facts.ast, "shift"):
+    bitwise_arguments: dict[SourceSpan, SourceSpan] = {}
+    for call in calls(facts.ast):
         span = original.span(call.node, source_id=module_span.source_id)
-        if span is None or len(call.args) != 2 or call.node["src"] not in types:
+        if span is None or not call.args:
+            continue
+        if call.node["src"] in runtime_bitwise:
+            argument = original.span(call.args[0], source_id=module_span.source_id)
+            if argument is not None:
+                bitwise_arguments[span] = argument
+        if call.name != "shift" or len(call.args) != 2 or call.node["src"] not in types:
             continue
         row = types[call.node["src"]]
         if not isinstance(row, dict):
@@ -181,12 +222,15 @@ def compiler_shift_amount_types(context: RuleContext) -> ShiftAmountTypes:
             spans[span] = _AmountSite(amount, ShiftTypes(amount_type, value_type))
     aligned = aligned_call_arguments(
         context, original, module, module_span.source_id,
-        {call: site.span for call, site in spans.items()},
+        {**bitwise_arguments, **{call: site.span for call, site in spans.items()}},
     )
-    return ShiftAmountTypes({
-        site.call_start: replace(spans[call], span=site.argument)
-        for call, site in aligned.items()
-    })
+    return ShiftAmountTypes(
+        {
+            site.call_start: replace(spans[call], span=site.argument)
+            for call, site in aligned.items() if call in spans
+        },
+        tuple(site.argument for call, site in aligned.items() if call in bitwise_arguments),
+    )
 
 
 def compiler_bounded_shift_products(context: RuleContext) -> ShiftAmountTypes:
@@ -218,13 +262,11 @@ def compiler_bounded_shift_products(context: RuleContext) -> ShiftAmountTypes:
     return ShiftAmountTypes(sites)
 
 
-def _inline_integer_constants(expr: str, constants: dict[str, int]) -> str:
+def _inline_integer_constants(expr: str, tree: ast.expr, constants: dict[str, int]) -> str:
     """Preserve legacy constant coercion without removing checked casts or arithmetic."""
     offsets = [*line_offsets(expr), len(expr)]
     edits: list[TextEdit] = []
-    # _pure already parsed this expression. AST names exclude attributes and text
-    # inside literals; Python's column offsets count UTF-8 bytes, not characters.
-    for node in ast.walk(ast.parse(expr, mode="eval")):
+    for node in ast.walk(tree):
         if not isinstance(node, ast.Name) or node.id not in constants:
             continue
         line_start = offsets[node.lineno - 1]
@@ -237,72 +279,48 @@ def _inline_integer_constants(expr: str, constants: dict[str, int]) -> str:
     return apply_edits(expr, edits)
 
 
-def integer_expression_type(
-    expr: str, vars_for_line: dict[str, str], facts: SourceFacts,
-    constant_values: dict[str, int] | None = None,
+def _integer_expression_type(
+    expr: ast.expr, vars_for_line: dict[str, str], facts: SourceFacts, constants: dict[str, int],
 ) -> str | None:
-    """Return the integer type of ``expr``, or None when source text does not determine it.
-
-    Vyper requires both operands of ``+ - * / %`` to share one type (untyped
-    literals adapt), so arithmetic has the type its typed operands agree on.
-    """
-    expr = _strip_parens(expr.strip())
-    inferred = infer_expr_type(expr, vars_for_line, facts)
-    if is_integer_type(inferred):
-        return normalize_type(inferred)
-    operands = _arithmetic_operands(expr)
-    if operands == [expr]:
+    if isinstance(expr, ast.Constant) or (isinstance(expr, ast.Name) and expr.id in constants):
         return None
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.UAdd, ast.USub)):
+        return _integer_expression_type(expr.operand, vars_for_line, facts, constants)
+    if isinstance(expr, ast.IfExp):
+        operands = (expr.body, expr.orelse)
+    elif isinstance(expr, ast.BinOp):
+        if isinstance(expr.op, (ast.LShift, ast.RShift)):
+            return _integer_expression_type(expr.left, vars_for_line, facts, constants)
+        if not isinstance(expr.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod)):
+            return None
+        operands = (expr.left, expr.right)
+    else:
+        inferred = infer_expr_type(ast.unparse(expr), vars_for_line, facts)
+        return normalize_type(inferred) if is_integer_type(inferred) else None
     operand_types = {
-        integer_expression_type(operand, vars_for_line, facts, constant_values)
-        for operand in operands
-        if not _INTEGER_LITERAL.fullmatch(operand)
-        and operand not in (constant_values or {})
+        typ for operand in operands
+        if (typ := _integer_expression_type(operand, vars_for_line, facts, constants)) is not None
     }
     return operand_types.pop() if len(operand_types) == 1 else None
 
 
-def _pure(expr: str) -> bool:
-    """True when ``expr`` can be copied as text and evaluated repeatedly, in any order."""
+def _pure_expression(expr: str) -> ast.expr | None:
     if "#" in expr:
-        return False
+        return None
     try:
         expression = ast.parse(expr, mode="eval")
     except (SyntaxError, ValueError):
-        return False
+        return None
     for node in ast.walk(expression):
         if isinstance(node, ast.Call) and (
             not isinstance(node.func, ast.Name) or node.func.id not in _PURE_BUILTINS
         ):
-            return False
+            return None
         if (
             isinstance(node, ast.Attribute)
             and isinstance(node.value, ast.Name)
             and node.value.id == "msg"
             and node.attr == "gas"
         ):
-            return False
-    return True
-
-
-def _arithmetic_operands(expr: str) -> list[str]:
-    """Split ``expr`` at top-level ``+ - * / %``; unary and doubled operators add no operand."""
-    operands: list[str] = []
-    depth = 0
-    start = 0
-    for index, char in enumerate(expr):
-        if char in "([":
-            depth += 1
-        elif char in ")]":
-            depth -= 1
-        elif depth == 0 and char in "+-*/%":
-            operands.append(expr[start:index].strip())
-            start = index + 1
-    operands.append(expr[start:].strip())
-    return [operand for operand in operands if operand]
-
-
-def _strip_parens(expr: str) -> str:
-    while expr.startswith("(") and find_matching(expr, 0) == len(expr) - 1:
-        expr = expr[1:-1].strip()
-    return expr
+            return None
+    return expression.body

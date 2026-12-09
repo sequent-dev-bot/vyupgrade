@@ -346,15 +346,27 @@ def j(x: uint256) -> uint256:
 def test_shift_preserves_uint256_width_of_a_bitwise_amount(tmp_path: Path) -> None:
     source = """# @version 0.3.10
 
+SIZE: constant(uint256) = bitwise_or(1, 2)
+slots: uint256[SIZE]
+
 @external
 @pure
 def f(x: uint256, flag: bool) -> uint256:
-    return shift(x, unsafe_add(bitwise_or(1 if flag else 2, 0), 255))
+    return shift(x, unsafe_add(
+        bitwise_or(bitwise_and(1 if flag else 2, 3), 0),
+        bitwise_xor(255 if flag else 254, 0),
+    ))
+
+@external
+@pure
+def folded() -> int128:
+    return bitwise_and(3, 1)
 """
     entry = _validated_migration(tmp_path, source, "0.5.0b1")
     assert "shift(" not in entry.rewrite.source
     original = _deploy(entry.path, source, "0.3.10")
     migrated = _deploy(entry.path, entry.rewrite.source, "0.5.0b1")
+    assert _call(original, "folded()") == _call(migrated, "folded()") == 1
     for flag in (0, 1):
         assert _call(original, "f(uint256,bool)", 0xF0, flag) == _call(
             migrated, "f(uint256,bool)", 0xF0, flag
@@ -387,6 +399,38 @@ def signed_value(x: int256, k: int256) -> int256:
         assert _call(deployment, "unsigned_value(uint256)", 256) == 1
         assert _call(deployment, "unsigned_value_by_name(uint256)", 255) == 1
         assert _call(deployment, "signed_value(int256,int256)", -8, 0) == -4
+
+
+def test_shift_requires_a_known_runtime_value_type(tmp_path: Path) -> None:
+    source = """# @version 0.3.10
+
+@external
+@pure
+def f(n: uint256) -> bool:
+    return shift(1, n) > 0
+"""
+    config = Config(paths=(tmp_path,), target_version="0.5.0b1")
+    rewritten = apply_rules(source, config)
+    assert "shift(1, n)" in rewritten.source
+    assert any(diag.rule == "VYD012" for diag in rewritten.diagnostics)
+
+
+def test_shift_prefers_the_compiler_type_of_the_whole_amount(tmp_path: Path) -> None:
+    source = """# @version 0.3.10
+
+@external
+@pure
+def f(x: uint256, k: int128, n: uint8) -> uint256:
+    return shift(x, convert(k, int256) << convert(n, uint256))
+"""
+    entry = _validated_migration(tmp_path, source, "0.5.0b1")
+    assert "shift(" not in entry.rewrite.source
+    original = _deploy(entry.path, source, "0.3.10")
+    migrated = _deploy(entry.path, entry.rewrite.source, "0.5.0b1")
+    for k in (-1, 0, 1):
+        assert _call(original, "f(uint256,int128,uint8)", 240, k, 1) == _call(
+            migrated, "f(uint256,int128,uint8)", 240, k, 1
+        )
 
 
 def test_shift_keeps_a_side_effecting_compiler_typed_amount(tmp_path: Path) -> None:
