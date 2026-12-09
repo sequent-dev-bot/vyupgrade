@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import traceback
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -450,9 +451,15 @@ def _external_calls_0310(
     return dict(calls=calls, member_calls=member_calls)
 
 
+@dataclass(frozen=True)
+class _ShiftTypes:
+    amount: str
+    value: str
+
+
 def _shift_amount_types(
     original: set[tuple[int, str]], typed_calls: list[vy_ast.Call], version: str,
-) -> dict[str, str]:
+) -> dict[str, dict[str, str]]:
     from vyper import ast as vy_ast
 
     if not original:
@@ -466,9 +473,10 @@ def _shift_amount_types(
             or node.func.id != "shift"
         ):
             continue
+        value_type = str(node.args[0]._metadata.get("type"))
         amount = node.args[1]
-        if typing.is_fixed(amount):
-            types[node.src] = str(amount._metadata["type"])
+        if value_type in {"int256", "uint256"} and typing.is_fixed(amount):
+            types[node.src] = asdict(_ShiftTypes(str(amount._metadata["type"]), value_type))
     return types
 
 
