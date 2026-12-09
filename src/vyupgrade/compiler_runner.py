@@ -475,19 +475,18 @@ def _shift_amount_types(
 class _ShiftTyping:
     def __init__(self, version: str) -> None:
         self.legacy = version == "0.3.7"
-        self.integer_types: tuple[type, ...]
+        self.integer_bases: tuple[type, ...]
         if self.legacy:
             from vyper.builtin_functions import functions
-            from vyper.semantics.types.value.numeric import (
-                _SignedIntegerDefinition, _UnsignedIntegerDefinition,
-            )
+            from vyper.semantics.types.abstract import IntegerAbstractType
+            from vyper.semantics.types.bases import ValueTypeDefinition
 
-            self.integer_types = (_SignedIntegerDefinition, _UnsignedIntegerDefinition)
+            self.integer_bases = (IntegerAbstractType, ValueTypeDefinition)
         else:
             from vyper.builtins import functions
             from vyper.semantics.types.primitives import IntegerT
 
-            self.integer_types = (IntegerT,)
+            self.integer_bases = (IntegerT,)
         self.fixed_calls = (functions.Abs, functions.Convert, functions.Len)
         self.common_calls = (
             functions.Max, functions.Min, functions.UnsafeAdd, functions.UnsafeDiv,
@@ -498,7 +497,7 @@ class _ShiftTyping:
         from vyper import ast as vy_ast
 
         integer_type = node._metadata.get("type")
-        if not isinstance(integer_type, self.integer_types):
+        if not all(isinstance(integer_type, base) for base in self.integer_bases):
             return False
         if isinstance(node, vy_ast.Call):
             callee_type = node.func._metadata.get("type")
