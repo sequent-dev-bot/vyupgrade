@@ -39,6 +39,8 @@
   wrapping compiler adapter launches.
 - Rewrite integer division with call operands such as `abs(a) / abs(b)`
   using Vyper 0.3.10 compiler evidence (`VY050`).
+- Allow `--allow-storage-layout-change` to waive an unparseable source layout
+  when ABI and method identifiers were compared.
 
 ## 0.11.0 - 2026-11-18
 
