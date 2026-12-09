@@ -10,8 +10,8 @@ from ..analysis import INT_TYPE_RE, SourceFacts, infer_expr_type, is_integer_typ
 from ..ast_facts import CompilerSource, SourceSpan, calls, node_span, root_ast
 from ..rule_helpers import operator_operand
 from ..rule_registry import RuleContext
-from ..source import TextEdit, apply_edits, find_matching
-from .compiler_calls import unchanged_call_starts
+from ..source import TextEdit, apply_edits, find_matching, line_offsets
+from .compiler_calls import aligned_call_arguments
 from .numeric_types import is_signed_integer_type, is_unsigned_integer_type
 
 # Builtins without side effects. The sign-dispatching rewrite evaluates the amount
@@ -162,14 +162,14 @@ def compiler_shift_amount_types(context: RuleContext) -> ShiftAmountTypes:
             and span.start < amount.start < amount.end < span.end
         ):
             spans[span] = _AmountSite(amount, types[call.node["src"]])
-    starts = unchanged_call_starts(context, original, module, module_span.source_id, list(spans))
-    sites = {}
-    for call, site in spans.items():
-        start = starts.get(call.start)
-        if start is not None:
-            amount_start = site.span.start + (start - call.start)
-            sites[start] = replace(site, span=replace(site.span, start=amount_start))
-    return ShiftAmountTypes(sites)
+    aligned = aligned_call_arguments(
+        context, original, module, module_span.source_id,
+        {call: site.span for call, site in spans.items()},
+    )
+    return ShiftAmountTypes({
+        site.call_start: replace(spans[call], span=site.argument)
+        for call, site in aligned.items()
+    })
 
 
 def compiler_bounded_shift_products(context: RuleContext) -> ShiftAmountTypes:
@@ -203,15 +203,15 @@ def compiler_bounded_shift_products(context: RuleContext) -> ShiftAmountTypes:
 
 def _inline_integer_constants(expr: str, constants: dict[str, int]) -> str:
     """Preserve legacy constant coercion without removing checked casts or arithmetic."""
-    lines = expr.splitlines(keepends=True)
+    offsets = [*line_offsets(expr), len(expr)]
     edits: list[TextEdit] = []
     # _pure already parsed this expression. AST names exclude attributes and text
     # inside literals; Python's column offsets count UTF-8 bytes, not characters.
     for node in ast.walk(ast.parse(expr, mode="eval")):
         if not isinstance(node, ast.Name) or node.id not in constants:
             continue
-        line = lines[node.lineno - 1].encode("utf-8")
-        line_start = sum(map(len, lines[:node.lineno - 1]))
+        line_start = offsets[node.lineno - 1]
+        line = expr[line_start : offsets[node.lineno]].encode("utf-8")
         start = line_start + len(line[:node.col_offset].decode("utf-8"))
         end = line_start + len(line[:node.end_col_offset].decode("utf-8"))
         value = constants[node.id]

@@ -546,7 +546,8 @@ def _shift_amount_types_0310(
 def _fixed_integer_type_0310(node: vy_ast.VyperNode) -> bool:
     from vyper import ast as vy_ast
     from vyper.builtins.functions import (
-        Abs, Convert, Len, Max, Min, UnsafeAdd, UnsafeDiv, UnsafeMul, UnsafeSub,
+        Abs, BitwiseAnd, BitwiseNot, BitwiseOr, BitwiseXor, Convert, Len, Max, Min,
+        UnsafeAdd, UnsafeDiv, UnsafeMul, UnsafeSub,
     )
     from vyper.semantics.types.primitives import IntegerT
 
@@ -559,7 +560,7 @@ def _fixed_integer_type_0310(node: vy_ast.VyperNode) -> bool:
         # are ambiguous. A cached singleton on the call alone proves too little.
         if isinstance(callee_type, (Max, Min, UnsafeAdd, UnsafeDiv, UnsafeMul, UnsafeSub)):
             return any(_fixed_integer_type_0310(arg) for arg in node.args)
-        return isinstance(callee_type, (Abs, Convert, Len))
+        return isinstance(callee_type, (Abs, BitwiseAnd, BitwiseNot, BitwiseOr, BitwiseXor, Convert, Len))
     if isinstance(node, vy_ast.IfExp):
         return _fixed_integer_type_0310(node.body) or _fixed_integer_type_0310(node.orelse)
     if isinstance(node, vy_ast.UnaryOp):
