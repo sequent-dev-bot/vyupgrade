@@ -484,11 +484,10 @@ def _replace_shift_builtin(
             value = args[0].strip()
             line = line_number(current, match.start())
             variables = facts.vars_at_line(line)
-            replacement = None
             if rule_context.is_enabled("VY110") and not bitwise_widths_are_known(
                 args, variables, facts, constant_values,
             ):
-                pass
+                replacement = None
             elif isinstance(proof, BoundedShiftProduct):
                 call = lone_cr_as_lf(current[match.start() : close + 1])
                 if any(token.type == COMMENT for token in generate_tokens(StringIO(call).readline)):
