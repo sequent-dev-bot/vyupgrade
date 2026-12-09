@@ -289,6 +289,40 @@ def f(x: uint256, k: int256, b: bytes1) -> uint256:
         assert _call(original, signature, *calldata) == _call(migrated, signature, *calldata)
 
 
+@pytest.mark.parametrize("declaration", ["(C): constant(uint256) = 2", "C: constant (uint256) = 2"])
+def test_shift_inlines_integer_constant_declarations(tmp_path: Path, declaration: str) -> None:
+    entry = _validated_migration(tmp_path, f"""# @version 0.3.10
+
+{declaration}
+
+@external
+@pure
+def f(x: uint256) -> uint256:
+    return shift(x, C)
+""", "0.5.0b1")
+    assert "return (x << 2)" in entry.rewrite.source
+
+
+def test_shift_inlines_normalized_identifier_using_its_source_span(tmp_path: Path) -> None:
+    source = """# @version 0.3.10
+
+ff: constant(int256) = 2
+
+@external
+@pure
+def f(x: uint256, k: int256) -> uint256:
+    return shift(x, unsafe_sub(k, ﬀ))
+"""
+    entry = _validated_migration(tmp_path, source, "0.5.0b1")
+    assert "shift(" not in entry.rewrite.source
+    original = _deploy(entry.path, source, "0.3.10")
+    migrated = _deploy(entry.path, entry.rewrite.source, "0.5.0b1")
+    for k in (0, 2, 4):
+        assert _call(original, "f(uint256,int256)", 240, k) == _call(
+            migrated, "f(uint256,int256)", 240, k
+        )
+
+
 def test_shift_rewrites_before_isqrt_adds_a_math_import(tmp_path: Path) -> None:
     entry = _validated_migration(tmp_path, """# @version 0.3.10
 
