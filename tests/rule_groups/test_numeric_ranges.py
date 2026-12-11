@@ -102,22 +102,25 @@ def f(limit: {param_type}):
 
 
 @pytest.mark.parametrize(
-    "following",
+    "body",
     [
-        "    for i in range(3):\n        assert self.limit > i",
-        "        # self.limit > i",
+        "        pass\n    for i in range(3):\n        assert self.limit > i",
+        "        pass  # self.limit > i",
         '        assert True, "self.limit > i"',
+        "        assert self.i < self.limit",
+        "        assert self . i < self.limit",
+        "        assert i == i",
     ],
 )
-def test_literal_range_ignores_storage_peer_outside_its_body_code(config, following: str) -> None:
+def test_literal_range_requires_evidence_from_its_own_iterator(config, body: str) -> None:
     source = f"""# @version 0.3.10
+i: uint8
 limit: uint8
 
 @external
 def f(limit: uint256):
     for i in range(300):
-        pass
-{following}
+{body}
 """
 
     result = apply_rules(source, config())
@@ -148,6 +151,8 @@ def f():
     ("body", "expected_type"),
     [
         ("value: int128 = self.tick * i", "int128"),
+        ("value: int128 = i * self.tick", "int128"),
+        ("value: int128 = self.i * self.tick", "int256"),
         ("pass  # self.tick * i", "int256"),
     ],
 )
@@ -155,6 +160,7 @@ def test_negative_range_bound_uses_shadowed_storage_operand_type(
     config, body: str, expected_type: str
 ) -> None:
     source = f"""# @version 0.3.10
+i: int128
 tick: int128
 MAX_TICKS: constant(uint256) = 4
 

@@ -22,7 +22,6 @@ from ..source import (
     apply_edits,
     find_matching,
     line_number,
-    line_offsets as _source_line_offsets,
     logical_statements,
     split_top_level_arg_spans,
     split_top_level_args,
@@ -51,7 +50,7 @@ def _typed_range_loops(rule_context: RuleContext) -> tuple[str, list[Fix], list[
     facts = rule_context.facts
     qualified_types = _qualified_storage_types(facts)
     mask = rule_context.code_mask
-    offsets = _source_line_offsets(source)
+    offsets = rule_context.line_offsets
     flag_member_values = _flag_or_enum_member_values(source)
     pattern = re.compile(
         r"^([ \t]*)for[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+in[ \t]+(.+?):", re.MULTILINE
@@ -85,8 +84,7 @@ def _typed_range_loops(rule_context: RuleContext) -> tuple[str, list[Fix], list[
             var_type = _negative_range_loop_operand_type(
                 _masked_loop_body(source, mask, offsets, line, match.end()),
                 match.group(2),
-                vars_for_line,
-                facts.storage_vars,
+                vars_for_line | qualified_types,
             ) or var_type
         before = match.group(0)
         after = f"{match.group(1)}for {match.group(2)}: {var_type} in {annotated_iterable}:"
@@ -150,11 +148,12 @@ def _signed_negative_range_bounds(
 ) -> tuple[str, list[Fix], list[Diagnostic]]:
     source = rule_context.source
     facts = rule_context.facts
+    qualified_types = _qualified_storage_types(facts)
     constant_values = integer_constant_values(source, rule_context.compiler_facts.ast)
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
     mask = rule_context.code_mask
-    offsets = _source_line_offsets(source)
+    offsets = rule_context.line_offsets
     for match in re.finditer(r"\brange\s*\(", source):
         if not span_is_code(mask, match.start(), match.end()):
             continue
@@ -184,8 +183,7 @@ def _signed_negative_range_bounds(
             _negative_range_loop_operand_type(
                 _masked_loop_body(source, mask, offsets, line, close + 1),
                 loop_var_match.group(1),
-                vars_for_line,
-                facts.storage_vars,
+                vars_for_line | qualified_types,
             )
             if loop_var_match is not None
             else None
@@ -782,20 +780,27 @@ def _masked_loop_body(
     )
 
 
+def _loop_has_peer(body: str, iterator: str, peer: str, operator: str) -> bool:
+    if peer == iterator:
+        return False
+    iterator_ref = re.escape(iterator)
+    peer_ref = re.escape(peer)
+    # Start before any whitespace so a spaced dot also blocks an attribute suffix.
+    return re.search(
+        rf"(?<![.\s])\s*\b(?:{iterator_ref}\s*{operator}\s*{peer_ref}|"
+        rf"{peer_ref}\s*{operator}\s*{iterator_ref})\b(?!\s*\.)",
+        body,
+    ) is not None
+
+
 def _narrow_unsigned_range_loop_operand_type(
     body: str, loop_var: str, vars_for_line: dict[str, str]
 ) -> str | None:
     candidate_types: set[str] = set()
     for name, type_name in vars_for_line.items():
         normalized = normalize_type(type_name)
-        if not _is_narrow_unsigned_integer_type(normalized):
-            continue
-        name_ref = re.escape(name)
-        if not name.startswith("self."):
-            name_ref = rf"(?<!self\.){name_ref}"
-        if re.search(
-            rf"\b(?:{re.escape(loop_var)}\s*(?:[<>]=?|==|!=)\s*{name_ref}|{name_ref}\s*(?:[<>]=?|==|!=)\s*{re.escape(loop_var)}|{name_ref}\s*[-+]\s*{re.escape(loop_var)}|{re.escape(loop_var)}\s*[-+]\s*{name_ref})\b",
-            body,
+        if _is_narrow_unsigned_integer_type(normalized) and _loop_has_peer(
+            body, loop_var, name, r"(?:[<>]=?|==|!=|[-+])"
         ):
             candidate_types.add(normalized)
     return next(iter(candidate_types)) if len(candidate_types) == 1 else None
@@ -807,25 +812,12 @@ def _is_narrow_unsigned_integer_type(type_name: str) -> bool:
 
 
 def _negative_range_loop_operand_type(
-    body: str,
-    loop_var: str,
-    vars_for_line: dict[str, str],
-    storage_vars: dict[str, str],
+    body: str, loop_var: str, vars_for_line: dict[str, str]
 ) -> str | None:
-    loop_ref = re.escape(loop_var)
-    for name in vars_for_line | storage_vars:
-        bare_type = normalize_type(vars_for_line.get(name, ""))
-        storage_type = normalize_type(storage_vars.get(name, ""))
-        if not (_is_signed_integer_type(bare_type) or _is_signed_integer_type(storage_type)):
-            continue
-        name_ref = re.escape(name)
-        for match in re.finditer(
-            rf"\b(?:{loop_ref}\s*\*\s*{name_ref}|(?P<storage>self\.)?{name_ref}\s*\*\s*{loop_ref})\b",
-            body,
-        ):
-            type_name = storage_type if match.group("storage") else bare_type
-            if _is_signed_integer_type(type_name):
-                return type_name
+    for name, type_name in vars_for_line.items():
+        normalized = normalize_type(type_name)
+        if _is_signed_integer_type(normalized) and _loop_has_peer(body, loop_var, name, r"\*"):
+            return normalized
     return None
 
 
