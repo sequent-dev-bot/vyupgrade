@@ -22,6 +22,8 @@ from ..source import (
     apply_edits,
     find_matching,
     line_number,
+    line_offsets as _source_line_offsets,
+    logical_statements,
     split_top_level_arg_spans,
     split_top_level_args,
     span_is_code,
@@ -49,6 +51,7 @@ def _typed_range_loops(rule_context: RuleContext) -> tuple[str, list[Fix], list[
     facts = rule_context.facts
     qualified_types = _qualified_storage_types(facts)
     mask = rule_context.code_mask
+    offsets = _source_line_offsets(source)
     flag_member_values = _flag_or_enum_member_values(source)
     pattern = re.compile(
         r"^([ \t]*)for[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+in[ \t]+(.+?):", re.MULTILINE
@@ -74,11 +77,16 @@ def _typed_range_loops(rule_context: RuleContext) -> tuple[str, list[Fix], list[
             continue
         if var_type == "uint256" and _range_iterable_has_literal_bounds(iterable):
             var_type = _narrow_unsigned_range_loop_operand_type(
-                source[match.end() :], match.group(2), vars_for_line | qualified_types
+                _masked_loop_body(source, mask, offsets, line, match.end()),
+                match.group(2),
+                vars_for_line | qualified_types,
             ) or var_type
-        if var_type == "int256" and _range_iterable_has_leading_negative_start(iterable):
+        elif var_type == "int256" and _range_iterable_has_leading_negative_start(iterable):
             var_type = _negative_range_loop_operand_type(
-                source[match.end() :], match.group(2), vars_for_line, facts.storage_vars
+                _masked_loop_body(source, mask, offsets, line, match.end()),
+                match.group(2),
+                vars_for_line,
+                facts.storage_vars,
             ) or var_type
         before = match.group(0)
         after = f"{match.group(1)}for {match.group(2)}: {var_type} in {annotated_iterable}:"
@@ -146,6 +154,7 @@ def _signed_negative_range_bounds(
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
     mask = rule_context.code_mask
+    offsets = _source_line_offsets(source)
     for match in re.finditer(r"\brange\s*\(", source):
         if not span_is_code(mask, match.start(), match.end()):
             continue
@@ -162,17 +171,21 @@ def _signed_negative_range_bounds(
         name = _negative_range_bound_name(first)
         if name is None:
             continue
-        vars_for_line = facts.vars_at_line(line_number(source, match.start()))
+        line = line_number(source, match.start())
+        vars_for_line = facts.vars_at_line(line)
         if not _is_unsigned_integer_type(vars_for_line.get(name)):
             continue
-        line_start = source.rfind("\n", 0, match.start()) + 1
+        line_start = offsets[line - 1]
         loop_var_match = re.search(
             r"\bfor\s+([A-Za-z_][A-Za-z0-9_]*)(?::[^:]+)?\s+in\s+$",
             source[line_start : match.start()],
         )
         target_type = (
             _negative_range_loop_operand_type(
-                source[close:], loop_var_match.group(1), vars_for_line, facts.storage_vars
+                _masked_loop_body(source, mask, offsets, line, close + 1),
+                loop_var_match.group(1),
+                vars_for_line,
+                facts.storage_vars,
             )
             if loop_var_match is not None
             else None
@@ -746,8 +759,31 @@ def _range_iterable_has_literal_bounds(iterable: str) -> bool:
     return bool(args) and all(_literal_integer(arg.strip()) for arg in args)
 
 
+def _masked_loop_body(
+    source: str, mask: list[bool], offsets: list[int], line: int, body_start: int
+) -> str:
+    statements = logical_statements(source[offsets[line - 1] :])
+    header = next(statements, None)
+    if header is None:
+        return ""
+    first, last = header
+    body_end = last.end
+    if last.string == ":":
+        indent = _line_indent(first.line.expandtabs())
+        for first, last in statements:
+            if _line_indent(first.line.expandtabs()) <= indent:
+                break
+            body_end = last.end
+    row, column = body_end
+    end = offsets[line + row - 2] + column
+    return "".join(
+        char if is_code else " "
+        for char, is_code in zip(source[body_start:end], mask[body_start:end], strict=True)
+    )
+
+
 def _narrow_unsigned_range_loop_operand_type(
-    following_source: str, loop_var: str, vars_for_line: dict[str, str]
+    body: str, loop_var: str, vars_for_line: dict[str, str]
 ) -> str | None:
     candidate_types: set[str] = set()
     for name, type_name in vars_for_line.items():
@@ -759,7 +795,7 @@ def _narrow_unsigned_range_loop_operand_type(
             name_ref = rf"(?<!self\.){name_ref}"
         if re.search(
             rf"\b(?:{re.escape(loop_var)}\s*(?:[<>]=?|==|!=)\s*{name_ref}|{name_ref}\s*(?:[<>]=?|==|!=)\s*{re.escape(loop_var)}|{name_ref}\s*[-+]\s*{re.escape(loop_var)}|{re.escape(loop_var)}\s*[-+]\s*{name_ref})\b",
-            following_source,
+            body,
         ):
             candidate_types.add(normalized)
     return next(iter(candidate_types)) if len(candidate_types) == 1 else None
@@ -771,7 +807,7 @@ def _is_narrow_unsigned_integer_type(type_name: str) -> bool:
 
 
 def _negative_range_loop_operand_type(
-    following_source: str,
+    body: str,
     loop_var: str,
     vars_for_line: dict[str, str],
     storage_vars: dict[str, str],
@@ -785,7 +821,7 @@ def _negative_range_loop_operand_type(
         name_ref = re.escape(name)
         for match in re.finditer(
             rf"\b(?:{loop_ref}\s*\*\s*{name_ref}|(?P<storage>self\.)?{name_ref}\s*\*\s*{loop_ref})\b",
-            following_source,
+            body,
         ):
             type_name = storage_type if match.group("storage") else bare_type
             if _is_signed_integer_type(type_name):

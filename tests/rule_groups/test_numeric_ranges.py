@@ -101,6 +101,30 @@ def f(limit: {param_type}):
     assert result.replace("def f(limit:", "def f(arg:") == control
 
 
+@pytest.mark.parametrize(
+    "following",
+    [
+        "    for i in range(3):\n        assert self.limit > i",
+        "        # self.limit > i",
+        '        assert True, "self.limit > i"',
+    ],
+)
+def test_literal_range_ignores_storage_peer_outside_its_body_code(config, following: str) -> None:
+    source = f"""# @version 0.3.10
+limit: uint8
+
+@external
+def f(limit: uint256):
+    for i in range(300):
+        pass
+{following}
+"""
+
+    result = apply_rules(source, config())
+
+    assert "for i: uint256 in range(300):" in result.source
+
+
 def test_negative_range_bound_converts_unsigned_constant_to_signed(config) -> None:
     source = """# @version 0.3.6
 MAX_PRICES: constant(uint256) = 20
@@ -120,15 +144,24 @@ def f():
     )
 
 
-def test_negative_range_bound_uses_shadowed_storage_operand_type(config) -> None:
-    source = """# @version 0.3.10
+@pytest.mark.parametrize(
+    ("body", "expected_type"),
+    [
+        ("value: int128 = self.tick * i", "int128"),
+        ("pass  # self.tick * i", "int256"),
+    ],
+)
+def test_negative_range_bound_uses_shadowed_storage_operand_type(
+    config, body: str, expected_type: str
+) -> None:
+    source = f"""# @version 0.3.10
 tick: int128
 MAX_TICKS: constant(uint256) = 4
 
 @external
 def f(tick: uint256):
     for i in range((-1 * MAX_TICKS / 2), (MAX_TICKS / 2)):
-        value: int128 = self.tick * i
+        {body}
 """
     renamed = source.replace("def f(tick:", "def f(arg:")
 
@@ -136,8 +169,8 @@ def f(tick: uint256):
     control = apply_rules(renamed, config()).source
 
     assert (
-        "for i: int128 in range((-1 * convert(MAX_TICKS, int128) // 2), "
-        "(convert(MAX_TICKS, int128) // 2), bound=4):" in control
+        f"for i: {expected_type} in range((-1 * convert(MAX_TICKS, {expected_type}) // 2), "
+        f"(convert(MAX_TICKS, {expected_type}) // 2), bound=4):" in control
     )
     assert result.replace("def f(tick:", "def f(arg:") == control
 
