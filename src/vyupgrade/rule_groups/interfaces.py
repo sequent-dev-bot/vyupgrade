@@ -1026,20 +1026,25 @@ def _absolute_relative_imports(
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
     diagnostics: list[Diagnostic] = []
+    snapshot = config.source_snapshot
     for statement in plain_imports(source):
         module = statement.module
-        package, _, name = module.rpartition(".")
+        package, _, name = statement.spelling.rpartition(".")
         relative_import = f"from .{package} import {name}"
         line = line_number(source, statement.start)
         if rule_context.is_enabled("VY132") and module in sibling_imports.confirmed:
-            alias = statement.alias if statement.alias_name != name else ""
+            alias = statement.alias if statement.alias_name != module.rsplit(".", 1)[-1] else ""
             after = f"{statement.indent}{relative_import}{alias}"
             edits.append(TextEdit(statement.start, statement.end, after))
             fixes.append(Fix(
                 "VY132", line, "made a compiler-resolved local import relative",
                 source[statement.start:statement.end], after,
             ))
-        elif module in observed or (nested and not package and module != "math"):
+        elif (
+            module in observed
+            or (nested and not package and module != "math")
+            or (nested and package and snapshot is not None and snapshot.local_import_paths(path, module))
+        ):
             diagnostics.append(Diagnostic(
                 "VYD015", line,
                 f"review import of {module}; use '{relative_import}' if it is file-relative",
