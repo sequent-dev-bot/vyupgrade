@@ -1284,14 +1284,17 @@ def test_signedness_rewrites_use_storage_destination_type(config) -> None:
     source = """# @version 0.3.10
 signed: int256
 unsigned: uint256
+entries: HashMap[int256, int256]
 NEG: constant(int256) = -2
 POS: constant(uint256) = 2
 
 @external
-def write(signed: uint256, unsigned: int256, xs: int256[2], ys: uint256[2]):
+def write(signed: uint256, unsigned: int256, xs: int256[2], ys: uint256[2], entries: uint256[2]):
     self.signed = max_value(int256)
     self.signed = NEG + 1
     self.unsigned = POS + 1
+    self.entries[0] = NEG + 1
+    self.entries [0] = NEG + 1
     for i in xs:
         self.signed = i + 1
     for j in ys:
@@ -1303,6 +1306,7 @@ def write(signed: uint256, unsigned: int256, xs: int256[2], ys: uint256[2]):
     for assignment in (
         "signed = max_value(int256)", "signed = NEG + 1", "signed = i + 1",
         "unsigned = POS + 1", "unsigned = j + 1",
+        "entries[0] = NEG + 1", "entries [0] = NEG + 1",
     ):
         assert f"self.{assignment}" in result.source
 
@@ -1437,3 +1441,18 @@ def lookup(values: int256, x: int256, y: int256) -> uint256:
 """
 
     assert "return self.values[x - y]" in apply_rules(source, config()).source
+
+
+def test_suppressed_map_key_cast_still_blocks_overlapping_convert_edit(config) -> None:
+    source = """# @version 0.3.10
+very_long_storage_name_entries: HashMap[int256, int256]
+
+@external
+@view
+def f(very_long_storage_name_entries: DynArray[int256, 4], i: int256, u: uint256, xs: int256[4]) -> int128:
+    return convert(self.very_long_storage_name_entries[i] + xs[u], int128)
+"""
+
+    result = apply_rules(source, config())
+
+    assert "return convert(self.very_long_storage_name_entries[i] + xs[u], int128)" in result.source

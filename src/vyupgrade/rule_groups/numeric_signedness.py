@@ -45,6 +45,7 @@ def _mixed_signed_unsigned_arithmetic(
     mask = rule_context.code_mask
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
+    vetoed_edit_ids: set[int] = set()
     offset = 0
     for raw_line in source.splitlines(keepends=True):
         if not line_starts_in_code(source, mask, offset):
@@ -72,11 +73,10 @@ def _mixed_signed_unsigned_arithmetic(
         storage_lhs_type = None
         if rhs_offset:
             if code_line.lstrip().startswith("self."):
-                storage_lhs_type = _lhs_assigned_expr_type(code_line, vars_for_line, facts)
+                storage_lhs_type = _lhs_assigned_type(code_line, facts.storage_vars)
             lhs_type = (
                 _lhs_declared_type(code_line)
                 or _lhs_assigned_type(code_line, vars_for_line)
-                or storage_lhs_type
                 or _lhs_assigned_expr_type(code_line, vars_for_line, facts)
             )
         lhs_matches_storage = storage_lhs_type is None or (
@@ -88,9 +88,6 @@ def _mixed_signed_unsigned_arithmetic(
             r"(?P<prefix>\s*)max_value\s*\(\s*(?P<type>int\d+)\s*\)(?P<suffix>\s*)", rhs
         )
         if signed_max_assignment is not None and _is_unsigned_integer_type(lhs_type):
-            if not lhs_matches_storage:
-                offset += len(raw_line)
-                continue
             replacement = (
                 f"{signed_max_assignment.group('prefix')}"
                 f"convert(max_value({signed_max_assignment.group('type')}), "
@@ -98,6 +95,8 @@ def _mixed_signed_unsigned_arithmetic(
                 f"{signed_max_assignment.group('suffix')}"
             )
             edits.append(TextEdit(rhs_start, rhs_start + len(rhs), replacement))
+            if not lhs_matches_storage:
+                vetoed_edit_ids.add(id(edits[-1]))
             fixes.append(
                 Fix(
                     "VY052",
@@ -115,11 +114,10 @@ def _mixed_signed_unsigned_arithmetic(
         if negative_assignment is not None and _is_unsigned_integer_type(lhs_type):
             name = negative_assignment.group("name")
             if _is_signed_integer_type(vars_for_line.get(name)):
-                if not lhs_matches_storage:
-                    offset += len(raw_line)
-                    continue
                 replacement = f"{negative_assignment.group('prefix')}convert(-{name}, {normalize_type(lhs_type or 'uint256')}){negative_assignment.group('suffix')}"
                 edits.append(TextEdit(rhs_start, rhs_start + len(rhs), replacement))
+                if not lhs_matches_storage:
+                    vetoed_edit_ids.add(id(edits[-1]))
                 fixes.append(
                     Fix(
                         "VY052",
@@ -178,7 +176,19 @@ def _mixed_signed_unsigned_arithmetic(
                     or (
                         comparison_target is None
                         and not _signed_name_has_unsigned_context(
+                            rhs, match.start(), name, lhs_type, vars_for_line, facts
+                        )
+                    )
+                ):
+                    continue
+                replacement = f"convert({name}, {comparison_target or 'uint256'})"
+                edits.append(TextEdit(start, end, replacement))
+                if (
+                    (
+                        comparison_target is None
+                        and not _signed_name_has_unsigned_context(
                             rhs, match.start(), name, lhs_type, vars_for_line, facts,
+                            check_storage=True,
                             lhs_matches_storage=lhs_matches_storage,
                         )
                     )
@@ -188,9 +198,7 @@ def _mixed_signed_unsigned_arithmetic(
                         )
                     )
                 ):
-                    continue
-                replacement = f"convert({name}, {comparison_target or 'uint256'})"
-                edits.append(TextEdit(start, end, replacement))
+                    vetoed_edit_ids.add(id(edits[-1]))
                 fixes.append(
                     Fix(
                         "VY052",
@@ -259,18 +267,6 @@ def _mixed_signed_unsigned_arithmetic(
                 if comparison_target is None:
                     direct_peer = comparison_peer
                     comparison_target = _signed_peer_type(direct_peer, vars_for_line)
-                if comparison_target is not None and not _comparison_type_matches_storage(
-                    direct_peer, comparison_target, facts
-                ):
-                    continue
-                if (
-                    comparison_target is None
-                    and unsigned_comparison_target is None
-                    and arithmetic_target is not None
-                    and _is_signed_integer_type(lhs_type)
-                    and not lhs_matches_storage
-                ):
-                    continue
                 target_type = (
                     comparison_target or unsigned_comparison_target or arithmetic_target
                     or _signed_internal_call_arg_target_type(source, start, name, facts)
@@ -280,10 +276,6 @@ def _mixed_signed_unsigned_arithmetic(
                     call_target = _signed_external_call_arg_target_type(
                         source, start, name, facts, vars_for_line
                     )
-                if call_target is not None and not _external_call_type_matches_binding(
-                    source, start, name, call_target, facts, vars_for_line
-                ):
-                    continue
                 target_type = target_type or call_target or subscript_target
                 if target_type is None:
                     continue
@@ -292,6 +284,23 @@ def _mixed_signed_unsigned_arithmetic(
                 )
                 replacement = literal or f"convert({name}, {target_type})"
                 edits.append(TextEdit(start, end, replacement))
+                if (
+                    not _comparison_type_matches_storage(direct_peer, comparison_target, facts)
+                    or (
+                        comparison_target is None
+                        and unsigned_comparison_target is None
+                        and arithmetic_target is not None
+                        and _is_signed_integer_type(lhs_type)
+                        and not lhs_matches_storage
+                    )
+                    or not _external_call_type_matches_binding(
+                        source, start, name, call_target, facts, vars_for_line
+                    )
+                    or _unsigned_external_call_arg_context(
+                        source, start, name, facts, vars_for_line, lexical_receiver=True
+                    )
+                ):
+                    vetoed_edit_ids.add(id(edits[-1]))
                 fixes.append(
                     Fix(
                         "VY052",
@@ -327,7 +336,10 @@ def _mixed_signed_unsigned_arithmetic(
                     or _inside_type_subscript(source, start)
                     or (_is_unsigned_integer_type(lhs_type) and call_target is None)
                     or (_unsigned_internal_call_arg_context(source, start, facts) and call_target is None)
-                    or _unsigned_external_call_arg_context(source, start, name, facts, vars_for_line)
+                    or (
+                        call_target is None
+                        and _unsigned_external_call_arg_context(source, start, name, facts, vars_for_line)
+                    )
                 ):
                     continue
                 local_expr = _local_expression(source, start)
@@ -345,26 +357,6 @@ def _mixed_signed_unsigned_arithmetic(
                 division_target = _unsigned_name_signed_division_target_type(
                     local_expr, name, vars_for_line, facts
                 )
-                if comparison_target is not None and not _comparison_type_matches_storage(
-                    _comparison_peer(comparison_expr, name), comparison_target, facts
-                ):
-                    continue
-                if (
-                    comparison_target is None
-                    and call_target is not None
-                    and not _external_call_type_matches_binding(
-                        source, start, name, call_target, facts, vars_for_line
-                    )
-                ):
-                    continue
-                if (
-                    comparison_target is None
-                    and call_target is None
-                    and arithmetic_target is not None
-                    and _is_signed_integer_type(lhs_type)
-                    and not lhs_matches_storage
-                ):
-                    continue
                 target_type = comparison_target or call_target or arithmetic_target or division_target
                 if target_type is None:
                     continue
@@ -375,6 +367,28 @@ def _mixed_signed_unsigned_arithmetic(
                     continue
                 replacement = literal or f"convert({name}, {target_type})"
                 edits.append(TextEdit(start, end, replacement))
+                if (
+                    not _comparison_type_matches_storage(
+                        _comparison_peer(comparison_expr, name), comparison_target, facts
+                    )
+                    or (
+                        comparison_target is None
+                        and not _external_call_type_matches_binding(
+                            source, start, name, call_target, facts, vars_for_line
+                        )
+                    )
+                    or (
+                        comparison_target is None
+                        and call_target is None
+                        and arithmetic_target is not None
+                        and _is_signed_integer_type(lhs_type)
+                        and not lhs_matches_storage
+                    )
+                    or _unsigned_external_call_arg_context(
+                        source, start, name, facts, vars_for_line, lexical_receiver=True
+                    )
+                ):
+                    vetoed_edit_ids.add(id(edits[-1]))
                 fixes.append(
                     Fix(
                         "VY052",
@@ -408,6 +422,7 @@ def _mixed_signed_unsigned_arithmetic(
             line_no,
             vars_for_line,
             facts,
+            vetoed_edit_ids,
         )
         edits.extend(mixed_edits)
         fixes.extend(mixed_fixes)
@@ -424,8 +439,9 @@ def _mixed_signed_unsigned_arithmetic(
         )
         edits.extend(unsafe_edits)
         fixes.extend(unsafe_fixes)
-        if not _has_unsigned_context(expr, vars_for_line, facts):
+        if not _has_unsigned_context(expr, vars_for_line):
             continue
+        unsigned_context_matches_storage = _has_unsigned_context(expr, vars_for_line, facts)
         absolute_expr_start = match.end() + expr_start
         for name, type_name in sorted(
             vars_for_line.items(), key=lambda item: len(item[0]), reverse=True
@@ -443,6 +459,8 @@ def _mixed_signed_unsigned_arithmetic(
                     continue
                 replacement = f"convert({name}, uint256)"
                 edits.append(TextEdit(start, end, replacement))
+                if not unsigned_context_matches_storage:
+                    vetoed_edit_ids.add(id(edits[-1]))
                 fixes.append(
                     Fix(
                         "VY052",
@@ -467,7 +485,7 @@ def _mixed_signed_unsigned_arithmetic(
     edits.extend(narrow_comparison_edits)
     fixes.extend(narrow_comparison_fixes)
     subscript_convert_edits, subscript_convert_fixes = _unsigned_subscript_signed_convert_casts(
-        source, facts, mask
+        source, facts, mask, vetoed_edit_ids
     )
     edits.extend(subscript_convert_edits)
     fixes.extend(subscript_convert_fixes)
@@ -480,11 +498,15 @@ def _mixed_signed_unsigned_arithmetic(
         expr = source[bracket.end() : close]
         line_no = line_number(source, bracket.start())
         vars_for_line = facts.vars_at_line(line_no)
-        index_expects_unsigned = _subscript_index_expects_unsigned(
-            source, bracket.start(), vars_for_line, facts
-        )
-        if not (_has_unsigned_context(expr, vars_for_line, facts) or index_expects_unsigned):
+        root = _subscript_root(source, bracket.start())
+        if not (
+            _has_unsigned_context(expr, vars_for_line)
+            or _subscript_expects_unsigned(root, vars_for_line)
+        ):
             continue
+        unsigned_context_matches_storage = _has_unsigned_context(
+            expr, vars_for_line, facts
+        ) or _subscript_expects_unsigned(root, vars_for_line, facts)
         for name, type_name in sorted(
             vars_for_line.items(), key=lambda item: len(item[0]), reverse=True
         ):
@@ -493,17 +515,20 @@ def _mixed_signed_unsigned_arithmetic(
             for name_match in re.finditer(rf"\b{re.escape(name)}\b", expr):
                 start = bracket.end() + name_match.start()
                 end = bracket.end() + name_match.end()
+                enclosing_root = _enclosing_subscript_root(source, start)
                 if (
                     _inside_attribute_access(source, start, end)
                     or inside_convert_call(source, start)
                     or _inside_type_subscript(source, start)
-                    or not _subscript_expects_unsigned(
-                        _enclosing_subscript_root(source, start), vars_for_line, facts
-                    )
+                    or not _subscript_expects_unsigned(enclosing_root, vars_for_line)
                 ):
                     continue
                 replacement = f"convert({name}, uint256)"
                 edits.append(TextEdit(start, end, replacement))
+                if not unsigned_context_matches_storage or not _subscript_expects_unsigned(
+                    enclosing_root, vars_for_line, facts
+                ):
+                    vetoed_edit_ids.add(id(edits[-1]))
                 fixes.append(
                     Fix(
                         "VY052",
@@ -514,7 +539,14 @@ def _mixed_signed_unsigned_arithmetic(
                     )
                 )
     selected_edits, selected_fixes = _innermost_non_overlapping(edits, fixes)
-    current = apply_edits(source, selected_edits)
+    # A rejected edit still competes for its original span.
+    accepted_edits: list[TextEdit] = []
+    accepted_fixes: list[Fix] = []
+    for edit, fix in zip(selected_edits, selected_fixes, strict=True):
+        if id(edit) not in vetoed_edit_ids:
+            accepted_edits.append(edit)
+            accepted_fixes.append(fix)
+    current = apply_edits(source, accepted_edits)
     cleanup_edits, cleanup_fixes = _signed_loop_comparison_convert_cleanup(
         current, parse_source_facts(current), code_mask(current)
     )
@@ -522,7 +554,7 @@ def _mixed_signed_unsigned_arithmetic(
     return_edits, return_fixes = _signed_return_unsigned_unsafe_shift_casts(
         current, parse_source_facts(current), code_mask(current)
     )
-    return apply_edits(current, return_edits), selected_fixes + cleanup_fixes + return_fixes, []
+    return apply_edits(current, return_edits), accepted_fixes + cleanup_fixes + return_fixes, []
 
 
 def _max_value_comparison_casts(
@@ -749,7 +781,7 @@ def _narrow_unsigned_comparison_arithmetic_casts(
 
 
 def _unsigned_subscript_signed_convert_casts(
-    source: str, facts: SourceFacts, mask: list[bool]
+    source: str, facts: SourceFacts, mask: list[bool], vetoed_edit_ids: set[int]
 ) -> tuple[list[TextEdit], list[Fix]]:
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
@@ -761,8 +793,10 @@ def _unsigned_subscript_signed_convert_casts(
             continue
         line_no = line_number(source, bracket.start())
         vars_for_line = facts.vars_at_line(line_no)
-        if not _subscript_index_expects_unsigned(source, bracket.start(), vars_for_line, facts):
+        root = _subscript_root(source, bracket.start())
+        if not _subscript_expects_unsigned(root, vars_for_line):
             continue
+        unsigned_key_matches_storage = _subscript_expects_unsigned(root, vars_for_line, facts)
         expr_start = bracket.end()
         expr = source[expr_start:close]
         for match in re.finditer(r"\bconvert\s*\(", expr):
@@ -785,6 +819,8 @@ def _unsigned_subscript_signed_convert_casts(
                 replacement = f"({replacement})"
             before = source[absolute_start : absolute_close + 1]
             edits.append(TextEdit(absolute_start, absolute_close + 1, replacement))
+            if not unsigned_key_matches_storage:
+                vetoed_edit_ids.add(id(edits[-1]))
             fixes.append(
                 Fix(
                     "VY052",
@@ -827,10 +863,12 @@ def _signed_convert_mixed_integer_casts(
     line_no: int,
     vars_for_line: dict[str, str],
     facts: SourceFacts,
+    vetoed_edit_ids: set[int],
 ) -> tuple[list[TextEdit], list[Fix]]:
     if not _expression_has_signed_integer(expr, vars_for_line, facts):
         return [], []
     replacements: list[tuple[int, int, str, str]] = []
+    vetoed = False
     for name, type_name in sorted(vars_for_line.items(), key=lambda item: len(item[0]), reverse=True):
         if not _is_unsigned_integer_type(type_name):
             continue
@@ -845,6 +883,9 @@ def _signed_convert_mixed_integer_casts(
                 source, start, name, facts, vars_for_line
             ):
                 continue
+            vetoed = vetoed or _unsigned_external_call_arg_context(
+                source, start, name, facts, vars_for_line, lexical_receiver=True
+            )
             replacement = f"convert({name}, {normalize_type(target_type)})"
             replacements.append((match.start(), match.end(), name, replacement))
     if not replacements:
@@ -862,7 +903,10 @@ def _signed_convert_mixed_integer_casts(
             outer_replacement,
         )
     ]
-    return [TextEdit(convert_start, convert_end, outer_replacement)], fixes
+    edit = TextEdit(convert_start, convert_end, outer_replacement)
+    if vetoed:
+        vetoed_edit_ids.add(id(edit))
+    return [edit], fixes
 
 
 def _signed_convert_unsafe_literal_casts(
@@ -1038,7 +1082,8 @@ def _signed_name_has_unsigned_context(
     vars_for_line: dict[str, str],
     facts: SourceFacts,
     *,
-    lhs_matches_storage: bool,
+    check_storage: bool = False,
+    lhs_matches_storage: bool = True,
 ) -> bool:
     if _is_signed_integer_type(lhs_type):
         return False
@@ -1053,14 +1098,17 @@ def _signed_name_has_unsigned_context(
     if _is_unsigned_integer_type(lhs_type):
         return lhs_matches_storage
     root = _enclosing_subscript_root(source, index)
+    storage_facts = facts if check_storage else None
     if _subscript_expects_unsigned(root, vars_for_line):
-        return _subscript_expects_unsigned(root, vars_for_line, facts)
+        return _subscript_expects_unsigned(root, vars_for_line, storage_facts)
     return _has_unsigned_context(
-        _local_expression(source, index), vars_for_line, facts
-    ) or _enclosing_argument_has_unsigned_context(source, index, vars_for_line, facts)
+        _local_expression(source, index), vars_for_line, storage_facts
+    ) or _enclosing_argument_has_unsigned_context(source, index, vars_for_line, storage_facts)
 
 
-def _has_unsigned_context(line: str, vars_for_line: dict[str, str], facts: SourceFacts) -> bool:
+def _has_unsigned_context(
+    line: str, vars_for_line: dict[str, str], facts: SourceFacts | None = None
+) -> bool:
     if re.search(r"\bconvert\s*\([^,\n]+,\s*uint(?:\d+)?\s*\)", line):
         return True
     if re.search(
@@ -1071,7 +1119,7 @@ def _has_unsigned_context(line: str, vars_for_line: dict[str, str], facts: Sourc
     for name, type_name in vars_for_line.items():
         if not _is_unsigned_integer_type(type_name):
             continue
-        storage_type = facts.storage_vars.get(name)
+        storage_type = facts.storage_vars.get(name) if facts is not None else None
         for match in re.finditer(rf"\b(?:self\.)?{re.escape(name)}\b", line):
             if not match.group().startswith("self.") or storage_type is None or (
                 _is_unsigned_integer_type(storage_type)
@@ -1081,7 +1129,7 @@ def _has_unsigned_context(line: str, vars_for_line: dict[str, str], facts: Sourc
 
 
 def _enclosing_argument_has_unsigned_context(
-    source: str, index: int, vars_for_line: dict[str, str], facts: SourceFacts
+    source: str, index: int, vars_for_line: dict[str, str], facts: SourceFacts | None
 ) -> bool:
     line_start = source.rfind("\n", 0, index) + 1
     line_end = source.find("\n", index)
@@ -1125,8 +1173,10 @@ def _signed_peer_type(peer: str | None, vars_for_line: dict[str, str]) -> str | 
     return normalize_type(peer_type) if _is_signed_integer_type(peer_type) else None
 
 
-def _comparison_type_matches_storage(peer: str | None, type_name: str, facts: SourceFacts) -> bool:
-    if peer is None:
+def _comparison_type_matches_storage(
+    peer: str | None, type_name: str | None, facts: SourceFacts
+) -> bool:
+    if peer is None or type_name is None:
         return True
     reference = _strip_comparison_wrappers(peer)
     storage_type = facts.storage_vars.get(reference[5:]) if reference.startswith("self.") else None
@@ -1360,12 +1410,17 @@ def _unsigned_internal_call_arg_context(source: str, index: int, facts: SourceFa
 
 
 def _unsigned_external_call_arg_context(
-    source: str, index: int, name: str, facts: SourceFacts, vars_for_line: dict[str, str]
+    source: str,
+    index: int,
+    name: str,
+    facts: SourceFacts,
+    vars_for_line: dict[str, str],
+    *,
+    lexical_receiver: bool = False,
 ) -> bool:
-    target_type = _external_call_arg_expected_type(source, index, name, facts, vars_for_line)
-    return _is_unsigned_integer_type(target_type) or _is_unsigned_integer_type(
+    return _is_unsigned_integer_type(
         _external_call_arg_expected_type(
-            source, index, name, facts, vars_for_line, lexical_receiver=True
+            source, index, name, facts, vars_for_line, lexical_receiver=lexical_receiver
         )
     )
 
@@ -1381,10 +1436,12 @@ def _external_call_type_matches_binding(
     source: str,
     index: int,
     name: str,
-    target_type: str,
+    target_type: str | None,
     facts: SourceFacts,
     vars_for_line: dict[str, str],
 ) -> bool:
+    if target_type is None:
+        return True
     bound_type = _external_call_arg_expected_type(
         source, index, name, facts, vars_for_line, lexical_receiver=True
     )
@@ -1456,7 +1513,7 @@ def _signed_subscript_key_target_type(
         return None
     if source[open_index + 1 : close_index].strip() != name:
         return None
-    root = _subscript_root(source, line_start, open_index)
+    root = _subscript_root(source, open_index)
     if root is None:
         return None
     root_type = _root_type(root, vars_for_line, facts)
@@ -1510,7 +1567,7 @@ def _enclosing_subscript_root(source: str, index: int) -> str | None:
     close_index = find_matching(source, open_index, "[", "]")
     if close_index is None or not (open_index < index < close_index):
         return None
-    return _subscript_root(source, line_start, open_index)
+    return _subscript_root(source, open_index)
 
 
 def _inside_subscript(source: str, index: int) -> bool:
@@ -1522,15 +1579,8 @@ def _inside_subscript(source: str, index: int) -> bool:
     return close_index is not None and open_index < index < close_index
 
 
-def _subscript_index_expects_unsigned(
-    source: str, open_index: int, vars_for_line: dict[str, str], facts: SourceFacts
-) -> bool:
+def _subscript_root(source: str, open_index: int) -> str | None:
     line_start = source.rfind("\n", 0, open_index) + 1
-    root = _subscript_root(source, line_start, open_index)
-    return _subscript_expects_unsigned(root, vars_for_line, facts)
-
-
-def _subscript_root(source: str, line_start: int, open_index: int) -> str | None:
     root_match = re.search(
         r"((?:self\.)?[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*$",
         source[line_start:open_index],
