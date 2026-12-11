@@ -94,6 +94,20 @@ def f():
         ("uint256", "uint8", "range(300)", "assert self.limit > i", "for i: uint256 in range(300):"),
         ("uint8", "uint256", "range(3)", "assert self.limit > i", "for i: uint8 in range(3):"),
         ("uint8", "uint256", "range(3)", "assert i < self . limit", "for i: uint8 in range(3):"),
+        (
+            "int128[2]",
+            "uint256",
+            "range(self.limit[0], self.limit[0] + 3)",
+            "pass",
+            "for i: int128 in range(self.limit[0], self.limit[0] + 3, bound=3):",
+        ),
+        (
+            "uint16[2]",
+            "uint256",
+            "range(self.limit[0], self.limit[0] + max_value(uint8))",
+            "pass",
+            "for i: uint16 in range(self.limit[0], self.limit[0] + convert(max_value(uint8), uint16), bound=255):",
+        ),
     ],
 )
 def test_range_uses_storage_type_when_parameter_shadows_it(
@@ -202,19 +216,33 @@ def f(tick: uint256):
     assert result.replace("def f(tick:", "def f(arg:") == control
 
 
-def test_nested_negative_range_bound_uses_outer_iterator_type(config) -> None:
-    source = """# @version 0.3.10
+@pytest.mark.parametrize(
+    ("outer", "inner"),
+    [
+        ("x in xs", "i in range(-1 * N / 2, N / 2)"),
+        ("i in range(-1 * N / 2, N / 2)", "x in xs"),
+    ],
+)
+@pytest.mark.parametrize("split_rules", [False, True])
+def test_nested_negative_range_bound_uses_array_iterator_type(
+    config, outer: str, inner: str, split_rules: bool
+) -> None:
+    source = f"""# @version 0.3.10
 N: constant(uint256) = 6
 
 @external
 def f(xs: DynArray[int128, 3]) -> int128:
     s: int128 = 0
-    for x in xs:
-        for i in range(-1 * N / 2, N / 2):
+    for {outer}:
+        for {inner}:
             s += i * x
     return s
 """
 
+    if split_rules:
+        source = apply_rules(source, config(select=frozenset({"VY052", "VY071"}))).source
+        assert "for i in range(" in source
+        assert "convert(N, int128)" in source
     result = apply_rules(source, config())
 
     assert "for x: int128 in xs:" in result.source
@@ -223,6 +251,77 @@ def f(xs: DynArray[int128, 3]) -> int128:
         "convert(N, int128) // 2, bound=6):" in result.source
     )
     assert not any(diagnostic.rule == "VYD011" for diagnostic in result.diagnostics)
+
+
+@pytest.mark.parametrize(
+    ("iterator", "constant", "divisor", "body", "expected_header"),
+    [
+        (
+            "i: int128", 6, 2, "pass",
+            "for i: int128 in range(-1 * convert(N, int128) // 2, "
+            "convert(N, int128) // 2, bound=6):",
+        ),
+        ("i", 201, 100, "s += i * self.tick", "for i: int8 in range(-2, 2):"),
+    ],
+)
+def test_signed_range_bound_fits_iterator(
+    config, iterator: str, constant: int, divisor: int, body: str, expected_header: str
+) -> None:
+    source = f"""# @version 0.3.10
+N: constant(uint256) = {constant}
+tick: int8
+
+@external
+def f(tick: uint256) -> int8:
+    s: int8 = 0
+    for {iterator} in range(-1 * N / {divisor}, N / {divisor}):
+        {body}
+    return s
+"""
+
+    result = apply_rules(source, config())
+
+    assert expected_header in result.source
+
+
+def test_nested_signed_range_keeps_outer_storage_peer_type(config) -> None:
+    source = """# @version 0.3.10
+N: constant(uint256) = 6
+tick: int128
+
+@external
+def f() -> int128:
+    s: int128 = 0
+    for i in range(-1 * N / 2, N / 2):
+        for j in range(-1 * N / 2, N / 2):
+            s += i * j
+        s += i * self.tick
+    return s
+"""
+
+    result = apply_rules(source, config())
+
+    for iterator in ("i", "j"):
+        assert f"for {iterator}: int128 in range(-1 * convert(N, int128)" in result.source
+
+
+def test_nested_range_endpoints_use_refined_outer_iterator_type(config) -> None:
+    source = """# @version 0.3.10
+width: uint8
+
+@external
+def f():
+    for i in range(3):
+        (width): (uint8) = 2
+        assert i < width
+        for j in range(i, i + 2):
+            pass
+"""
+
+    result = apply_rules(source, config())
+
+    assert "for i: uint8 in range(3):" in result.source
+    assert "for j: uint8 in range(i, i + 2, bound=2):" in result.source
 
 
 def test_signed_integer_declaration_casts_unsigned_loop_expression(config) -> None:

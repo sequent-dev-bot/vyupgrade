@@ -355,6 +355,11 @@ def is_integer_type(type_name: str | None) -> bool:
 
 
 def normalize_type(type_name: str) -> str:
+    type_name = type_name.strip()
+    if type_name.startswith("("):
+        ungrouped = _strip_outer_parens(type_name)
+        if IDENT_RE.fullmatch(ungrouped):
+            return ungrouped
     type_name = type_name.split("[", 1)[0].strip()
     return unwrap_type(type_name)
 

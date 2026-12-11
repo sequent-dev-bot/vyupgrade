@@ -4,6 +4,7 @@ import re
 import tokenize
 from collections.abc import Iterator
 from dataclasses import dataclass
+from functools import cached_property
 
 from ..analysis import (
     SourceFacts,
@@ -36,68 +37,127 @@ from .numeric_types import (
 )
 
 
+_RANGE_CALL = re.compile(r"\brange\s*\(")
+
+
 @dataclass(frozen=True)
 class _FlagMemberList:
     type_name: str
     replacement: str
 
 
-def _qualified_storage_types(facts: SourceFacts) -> dict[str, str]:
-    return {f"self.{name}": type_name for name, type_name in facts.storage_vars.items()}
+@dataclass(frozen=True)
+class _LegacyLoop:
+    match: re.Match[str]
+    iterable: str
+    flag_members: _FlagMemberList | None
+
+    def infer_iterable_type(self, variables: dict[str, str], facts: SourceFacts) -> str | None:
+        if self.flag_members is not None:
+            return "uint256"
+        return _loop_var_type(self.iterable, variables, facts)
+
+
+def _legacy_loops(context: RuleContext) -> dict[int, _LegacyLoop]:
+    source = context.source
+    mask = context.code_mask
+    flag_member_values = _flag_or_enum_member_values(source)
+    pattern = re.compile(
+        r"^([ \t]*)for[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+in[ \t]+(.+?):", re.MULTILINE
+    )
+    loops: dict[int, _LegacyLoop] = {}
+    for match in pattern.finditer(source):
+        if not _line_match_starts_outside_string(source, mask, match.start()):
+            continue
+        iterable = match.group(3).strip()
+        loops[line_number(source, match.start())] = _LegacyLoop(
+            match, iterable, _literal_flag_member_list(iterable, flag_member_values)
+        )
+    return loops
+
+
+def _infer_loop_types(context: RuleContext, loops: dict[int, _LegacyLoop]) -> dict[int, str]:
+    facts = context.facts
+    # A signed range may use a nested array's iterator as a type peer.
+    seed_types: dict[int, str] = {}
+    for line, loop in loops.items():
+        if _RANGE_CALL.match(loop.iterable):
+            continue
+        var_type = loop.infer_iterable_type(facts.vars_at_line(line, seed_types), facts)
+        if var_type is not None:
+            seed_types[line] = var_type
+
+    types: dict[int, str] = {}
+    for line, loop in loops.items():
+        var_type = loop.infer_iterable_type(facts.vars_at_line(line, types), facts)
+        if var_type is None:
+            continue
+        body_start, var = loop.match.end(), loop.match.group(2)
+        if var_type == "uint256" and _range_iterable_has_literal_bounds(loop.iterable):
+            var_type = _narrow_unsigned_range_loop_operand_type(
+                context, line, body_start, var, types
+            ) or var_type
+        elif var_type == "int256" and _range_iterable_has_leading_negative_start(loop.iterable):
+            var_type = _negative_range_loop_operand_type(
+                context, line, body_start, var, seed_types | types
+            ) or var_type
+        types[line] = var_type
+    return types
+
+
+@dataclass(frozen=True)
+class _LoopTypes:
+    context: RuleContext
+
+    @cached_property
+    def legacy_loops(self) -> dict[int, _LegacyLoop]:
+        return _legacy_loops(self.context)
+
+    @cached_property
+    def inferred(self) -> dict[int, str]:
+        return _infer_loop_types(self.context, self.legacy_loops)
+
+    def at_range(self, line: int, start: int, close: int) -> str:
+        line_start = self.context.line_offsets[line - 1]
+        header = re.search(
+            r"\bfor\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*([^:]+?))?\s+in\s+$",
+            self.context.source[line_start:start],
+        )
+        if header is None:
+            return "int256"
+        var, annotation = header.groups()
+        if annotation is not None:
+            return normalize_type(annotation)
+        if line in self.inferred:
+            return self.inferred[line]
+        return _negative_range_loop_operand_type(
+            self.context, line, close + 1, var, self.inferred
+        ) or "int256"
 
 
 def _typed_range_loops(rule_context: RuleContext) -> tuple[str, list[Fix], list[Diagnostic]]:
     source = rule_context.source
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
-    facts = rule_context.facts
-    qualified_types = _qualified_storage_types(facts)
-    mask = rule_context.code_mask
-    flag_member_values = _flag_or_enum_member_values(source)
-    pattern = re.compile(
-        r"^([ \t]*)for[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+in[ \t]+(.+?):", re.MULTILINE
-    )
-    inferred_loop_types: dict[int, str] = {}
-
-    for match in pattern.finditer(source):
-        if not _line_match_starts_outside_string(source, mask, match.start()):
-            continue
-        iterable = match.group(3).strip()
-        if ":" in source[match.start() : match.end()].split(" in ", 1)[0]:
-            continue
-        line = line_number(source, match.start())
-        vars_for_line = facts.vars_at_line(line, inferred_loop_types)
-        flag_member_list = _literal_flag_member_list(iterable, flag_member_values)
-        if flag_member_list is not None:
-            var_type = "uint256"
-            annotated_iterable = flag_member_list.replacement
-        else:
-            var_type = _loop_var_type(iterable, vars_for_line, facts, qualified_types)
-            annotated_iterable = iterable
+    loop_types = _LoopTypes(rule_context)
+    for line, loop in loop_types.legacy_loops.items():
+        var_type = loop_types.inferred.get(line)
         if var_type is None:
             continue
-        if var_type == "uint256" and _range_iterable_has_literal_bounds(iterable):
-            var_type = _narrow_unsigned_range_loop_operand_type(
-                rule_context, line, match.end(), match.group(2), inferred_loop_types
-            ) or var_type
-        elif var_type == "int256" and _range_iterable_has_leading_negative_start(iterable):
-            var_type = _negative_range_loop_operand_type(
-                rule_context, line, match.end(), match.group(2), inferred_loop_types
-            ) or var_type
+        match = loop.match
+        annotated_iterable = loop.flag_members.replacement if loop.flag_members else loop.iterable
         before = match.group(0)
         after = f"{match.group(1)}for {match.group(2)}: {var_type} in {annotated_iterable}:"
         edits.append(TextEdit(match.start(), match.end(), after))
         fixes.append(
             Fix(
                 "VY070",
-                line_number(source, match.start()),
+                line,
                 f"added {var_type} loop variable type",
                 before,
                 after,
             )
         )
-        inferred_loop_types[line] = var_type
-
     return apply_edits(source, edits), fixes, []
 
 
@@ -141,6 +201,31 @@ def _flag_or_enum_return_casts(
     return apply_edits(source, edits), fixes, []
 
 
+@dataclass(frozen=True)
+class _RangeCall:
+    start: int
+    args_start: int
+    close: int
+    raw_args: str
+    spans: list[tuple[int, int, str]]
+
+
+def _range_calls(context: RuleContext) -> Iterator[_RangeCall]:
+    source = context.source
+    mask = context.code_mask
+    for match in _RANGE_CALL.finditer(source):
+        if not span_is_code(mask, match.start(), match.end()):
+            continue
+        args_start = match.end()
+        close = find_matching(source, args_start - 1)
+        if close is None:
+            continue
+        raw_args = source[args_start:close]
+        spans = split_top_level_arg_spans(raw_args)
+        if spans is not None:
+            yield _RangeCall(match.start(), args_start, close, raw_args, spans)
+
+
 def _signed_negative_range_bounds(
     rule_context: RuleContext,
 ) -> tuple[str, list[Fix], list[Diagnostic]]:
@@ -149,72 +234,88 @@ def _signed_negative_range_bounds(
     constant_values = integer_constant_values(source, rule_context.compiler_facts.ast)
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
-    mask = rule_context.code_mask
-    offsets = rule_context.line_offsets
-    for match in re.finditer(r"\brange\s*\(", source):
-        if not span_is_code(mask, match.start(), match.end()):
+    loop_types = _LoopTypes(rule_context)
+    for call in _range_calls(rule_context):
+        if len(call.spans) != 2:
             continue
-        open_index = source.find("(", match.start())
-        close = find_matching(source, open_index)
-        if close is None:
-            continue
-        raw_args = source[open_index + 1 : close]
-        arg_spans = split_top_level_arg_spans(raw_args)
-        if arg_spans is None or len(arg_spans) != 2:
-            continue
-        first_start, _first_end, first = arg_spans[0]
-        second_start, _second_end, second = arg_spans[1]
+        first, second = [arg for _start, _end, arg in call.spans]
         name = _negative_range_bound_name(first)
-        if name is None:
+        line = line_number(source, call.start)
+        if name is None or not _is_unsigned_integer_type(facts.vars_at_line(line).get(name)):
             continue
-        line = line_number(source, match.start())
-        vars_for_line = facts.vars_at_line(line)
-        if not _is_unsigned_integer_type(vars_for_line.get(name)):
+        target_type = loop_types.at_range(line, call.start, call.close)
+        if not _is_signed_integer_type(target_type):
             continue
-        line_start = offsets[line - 1]
-        loop_var_match = re.search(
-            r"\bfor\s+([A-Za-z_][A-Za-z0-9_]*)(?::[^:]+)?\s+in\s+$",
-            source[line_start : match.start()],
-        )
-        target_type = (
-            _negative_range_loop_operand_type(
-                rule_context, line, close + 1, loop_var_match.group(1)
-            )
-            if loop_var_match is not None
-            else None
-        ) or "int256"
-        bound = str(constant_values.get(name, name))
-        if not any(arg.partition("=")[0].strip() == "bound" for _s, _e, arg in arg_spans):
-            edits.append(TextEdit(close, close, f", bound={bound}"))
+        signed_max = (1 << (int(target_type[3:] or "256") - 1)) - 1
+        value = constant_values.get(name)
+        folded = None
+        if value is not None and value > signed_max:
+            if "#" not in call.raw_args and _range_bound_uses_name(second, name):
+                folded = _fold_signed_range(first, second, constant_values, signed_max)
+            if folded is None:
+                continue
+        if folded is None and not any(
+            arg.partition("=")[0].strip() == "bound" for _start, _end, arg in call.spans
+        ):
+            bound = constant_values.get(name, name)
+            edits.append(TextEdit(call.close, call.close, f", bound={bound}"))
             fixes.append(
                 Fix(
                     "VY071",
                     line,
                     "added signed negative range bound",
-                    f"range({raw_args})",
-                    f"range({raw_args}, bound={bound})",
+                    f"range({call.raw_args})",
+                    f"range({call.raw_args}, bound={bound})",
                 )
             )
-        for arg_start, arg in ((first_start, first), (second_start, second)):
-            if not _range_bound_uses_name(arg, name):
-                continue
-            name_match = re.search(rf"\b{re.escape(name)}\b", arg)
-            if name_match is None:
-                continue
-            start = open_index + 1 + arg_start + name_match.start()
-            end = start + len(name)
-            replacement = f"convert({name}, {target_type})"
-            edits.append(TextEdit(start, end, replacement))
+        message = (
+            "folded constant signed range endpoint"
+            if folded is not None
+            else "converted unsigned negative range bound to signed type"
+        )
+        for edit in _signed_range_endpoint_edits(call.args_start, call.spans, name, target_type, folded):
+            edits.append(edit)
             fixes.append(
                 Fix(
                     "VY052",
-                    line_number(source, start),
-                    "converted unsigned negative range bound to signed type",
-                    name,
-                    replacement,
+                    line_number(source, edit.start),
+                    message,
+                    source[edit.start : edit.end],
+                    edit.replacement,
                 )
             )
     return apply_edits(source, edits), fixes, []
+
+
+def _signed_range_endpoint_edits(
+    args_start: int,
+    spans: list[tuple[int, int, str]],
+    name: str,
+    target_type: str,
+    folded: range | None,
+) -> Iterator[TextEdit]:
+    if folded is not None:
+        for (start, end, _arg), endpoint in zip(spans, (folded.start, folded.stop), strict=True):
+            yield TextEdit(args_start + start, args_start + end, str(endpoint))
+        return
+    for start, _end, arg in spans:
+        if not _range_bound_uses_name(arg, name):
+            continue
+        match = re.search(rf"\b{re.escape(name)}\b", arg)
+        if match is not None:
+            offset = args_start + start
+            yield TextEdit(offset + match.start(), offset + match.end(), f"convert({name}, {target_type})")
+
+
+def _fold_signed_range(first: str, second: str, values: dict[str, int], maximum: int) -> range | None:
+    division = re.compile(r"(?<!/)/(?!/)")
+    start = eval_integer_constant_expr(division.sub("//", first), values)
+    stop = eval_integer_constant_expr(division.sub("//", second), values)
+    if start is None or stop is None:
+        return None
+    if not -maximum - 1 <= start < stop <= maximum:
+        return None
+    return range(start, stop)
 
 
 def _integer_assignment_casts(
@@ -278,11 +379,9 @@ def _unsigned_integer_expression(expr: str, vars_for_line: dict[str, str]) -> bo
     return all(_is_unsigned_integer_type(infer_expr_type(name, vars_for_line)) for name in identifiers)
 
 
-def _loop_var_type(
-    iterable: str, vars_for_line: dict[str, str], facts: SourceFacts, qualified_types: dict[str, str]
-) -> str | None:
-    if re.match(r"range\s*\(", iterable):
-        return _range_loop_var_type(iterable, vars_for_line | qualified_types)
+def _loop_var_type(iterable: str, vars_for_line: dict[str, str], facts: SourceFacts) -> str | None:
+    if _RANGE_CALL.match(iterable):
+        return _range_loop_var_type(iterable, vars_for_line, facts)
     literal_type = _literal_list_element_type(iterable, vars_for_line, facts)
     if literal_type is not None:
         return literal_type
@@ -373,7 +472,7 @@ def _flag_or_enum_member_values(source: str) -> dict[str, dict[str, int]]:
     return values
 
 
-def _range_loop_var_type(iterable: str, vars_for_line: dict[str, str]) -> str:
+def _range_loop_var_type(iterable: str, vars_for_line: dict[str, str], facts: SourceFacts) -> str:
     match = re.match(r"range\s*\((.*)\)\s*$", iterable)
     if match is None:
         return "uint256"
@@ -385,11 +484,11 @@ def _range_loop_var_type(iterable: str, vars_for_line: dict[str, str]) -> str:
         return "uint256"
     if _leading_negative_expression(positional[0]):
         return "int256"
-    bound_type = infer_expr_type(_normalize_range_storage_ref(positional[0]), vars_for_line)
+    bound_type = infer_expr_type(_normalize_range_storage_ref(positional[0]), vars_for_line, facts)
     if len(positional) > 1:
         if is_integer_type(bound_type) and not _literal_integer(positional[0]):
             return bound_type
-        bound_type = infer_expr_type(_normalize_range_storage_ref(positional[1]), vars_for_line)
+        bound_type = infer_expr_type(_normalize_range_storage_ref(positional[1]), vars_for_line, facts)
     return bound_type if is_integer_type(bound_type) else "uint256"
 
 
@@ -594,31 +693,20 @@ def _range_bound(
 ) -> tuple[str, list[Fix], list[Diagnostic]]:
     source = rule_context.source
     facts = rule_context.facts
-    qualified_types = _qualified_storage_types(facts)
     fixes: list[Fix] = []
     diagnostics: list[Diagnostic] = []
     edits: list[TextEdit] = []
-    mask = rule_context.code_mask
-    for match in re.finditer(r"\brange\s*\(", source):
-        if not span_is_code(mask, match.start(), match.end()):
+    for call in _range_calls(rule_context):
+        if "bound" in call.raw_args:
             continue
-        open_index = source.find("(", match.start())
-        close = find_matching(source, open_index)
-        if close is None:
-            continue
-        raw_args = source[open_index + 1 : close]
-        if "bound" in raw_args:
-            continue
-        arg_spans = split_top_level_arg_spans(raw_args)
-        if arg_spans is None:
-            continue
-        args = [arg for _start, _end, arg in arg_spans]
+        line = line_number(source, call.start)
+        args = [arg for _start, _end, arg in call.spans]
         if len(args) == 1:
             if not _literal_integer(args[0]) and rule_context.is_enabled("VYD014"):
                 diagnostics.append(
                     Diagnostic(
                         "VYD014",
-                        line_number(source, match.start()),
+                        line,
                         "range(stop) has a runtime bound; add bound=... manually",
                     )
                 )
@@ -635,16 +723,16 @@ def _range_bound(
                 diagnostics.append(
                     Diagnostic(
                         "VYD011",
-                        line_number(source, match.start()),
+                        line,
                         "range(start, stop) has runtime bounds; add bound=... manually",
                     )
                 )
             continue
         if not rule_context.is_enabled("VY071"):
             continue
-        vars_for_line = facts.vars_at_line(line_number(source, match.start()))
+        vars_for_line = facts.vars_at_line(line)
         for cast_edit, before, after in _range_stop_max_value_cast_edits(
-            args[0], arg_spans[1], open_index + 1, vars_for_line | qualified_types
+            args[0], call.spans[1], call.args_start, vars_for_line, facts
         ):
             edits.append(cast_edit)
             fixes.append(
@@ -656,14 +744,14 @@ def _range_bound(
                     after,
                 )
             )
-        edits.append(TextEdit(close, close, f", bound={bound}"))
+        edits.append(TextEdit(call.close, call.close, f", bound={bound}"))
         fixes.append(
             Fix(
                 "VY071",
-                line_number(source, match.start()),
+                line,
                 "added range bound keyword",
-                f"range({raw_args})",
-                f"range({raw_args}, bound={bound})",
+                f"range({call.raw_args})",
+                f"range({call.raw_args}, bound={bound})",
             )
         )
     return apply_edits(source, edits), fixes, diagnostics
@@ -674,9 +762,10 @@ def _range_stop_max_value_cast_edits(
     stop_span: tuple[int, int, str],
     args_offset: int,
     vars_for_line: dict[str, str],
+    facts: SourceFacts,
 ) -> list[tuple[TextEdit, str, str]]:
     start_type = normalize_type(
-        infer_expr_type(_normalize_range_storage_ref(start), vars_for_line) or ""
+        infer_expr_type(_normalize_range_storage_ref(start), vars_for_line, facts) or ""
     )
     if not start_type.startswith("uint"):
         return []
@@ -807,7 +896,7 @@ def _loop_peer_types(
     body_start: int,
     loop_var: str,
     operators: set[str],
-    inferred_loop_types: dict[int, str] | None,
+    inferred_loop_types: dict[int, str],
 ) -> Iterator[str]:
     facts = context.facts
     for statement in _loop_body_statements(context, line, body_start):
@@ -858,7 +947,7 @@ def _negative_range_loop_operand_type(
     line: int,
     body_start: int,
     loop_var: str,
-    inferred_loop_types: dict[int, str] | None = None,
+    inferred_loop_types: dict[int, str],
 ) -> str | None:
     for type_name in _loop_peer_types(context, line, body_start, loop_var, {"*"}, inferred_loop_types):
         if _is_signed_integer_type(type_name):
