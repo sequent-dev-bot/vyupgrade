@@ -4,6 +4,7 @@ import ast
 import re
 
 from ..analysis import (
+    ATTRIBUTE_SEPARATOR_PATTERN,
     SourceFacts,
     dynamic_array_element_type,
     infer_expr_type,
@@ -75,16 +76,10 @@ def external_call_expression_end(source: str, start: int) -> int | None:
             if chained_end is not None:
                 return chained_end
 
-    cast_match = re.match(r"[A-Za-z_][A-Za-z0-9_]*\s*\(", source[start:])
-    if cast_match is not None:
-        target_open = start + cast_match.end() - 1
-        target_close = find_matching(source, target_open)
-        if target_close is not None:
-            chained_end = _chained_call_end(source, target_close)
-            if chained_end is not None:
-                return chained_end
-
-    call_match = re.match(r"self\.[A-Za-z_][A-Za-z0-9_]*\s*\(", source[start:])
+    call_match = re.match(
+        rf"(?:self{ATTRIBUTE_SEPARATOR_PATTERN})?[A-Za-z_][A-Za-z0-9_]*\s*\(",
+        source[start:],
+    )
     if call_match is not None:
         target_open = start + call_match.end() - 1
         target_close = find_matching(source, target_open)
@@ -101,7 +96,10 @@ def external_call_expression_end(source: str, start: int) -> int | None:
 
 
 def _chained_call_end(source: str, target_close: int) -> int | None:
-    method_match = re.match(r"\.([A-Za-z_][A-Za-z0-9_]*)\s*\(", source[target_close + 1 :])
+    method_match = re.match(
+        rf"{ATTRIBUTE_SEPARATOR_PATTERN}[A-Za-z_][A-Za-z0-9_]*\s*\(",
+        source[target_close + 1 :],
+    )
     if method_match is None:
         return None
     method_open = target_close + 1 + method_match.end() - 1
@@ -254,7 +252,7 @@ def _external_call_subscripts(
         expression_end = external_call_expression_end(source, match.end())
         if expression_end is None:
             continue
-        if expression_end >= len(source) or source[expression_end] not in "[.":
+        if not re.match(r"[ \t]*[.\[]", source[expression_end:]):
             continue
         before = source[match.start() : expression_end]
         after = f"({before})"

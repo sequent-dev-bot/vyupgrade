@@ -7,6 +7,11 @@ from ..rule_helpers import is_attribute_name
 from ..source import code_mask, find_matching, span_is_code
 
 
+_METHOD_CALL_PATTERN = r"([A-Za-z_][A-Za-z0-9_]*)\s*\("
+_METHOD_CALL_TAIL = re.compile(rf"{ATTRIBUTE_SEPARATOR_PATTERN}{_METHOD_CALL_PATTERN}")
+_INTERFACE_CAST_TAIL = re.compile(rf"(?:\s|\\)*{_METHOD_CALL_TAIL.pattern}")
+
+
 def external_call_matches(
     source: str, facts: SourceFacts
 ) -> list[tuple[int, int, str, str, str | None]]:
@@ -41,18 +46,23 @@ def _internal_call_result_matches(
     for name, return_type in sorted(
         facts.function_return_names.items(), key=lambda item: len(item[0]), reverse=True
     ):
-        for match in re.finditer(rf"(?<![\w.])(?:self\.)?{re.escape(name)}\s*\(", source):
+        for match in re.finditer(
+            rf"(?<![\w.])(?:self{ATTRIBUTE_SEPARATOR_PATTERN})?{re.escape(name)}\s*\(",
+            source,
+        ):
+            if is_attribute_name(source, match.start()):
+                continue
             open_index = source.find("(", match.start())
             close = find_matching(source, open_index)
             if close is None or not span_is_code(mask, match.start(), min(close + 1, len(source))):
                 continue
-            tail = re.match(r"\.([A-Za-z_][A-Za-z0-9_]*)\s*\(", source[close + 1 :])
+            tail = _METHOD_CALL_TAIL.match(source, close + 1)
             if tail is None:
                 continue
             matches.append(
                 (
                     match.start(),
-                    close + 1 + tail.end(),
+                    tail.end(),
                     source[match.start() : close + 1],
                     tail.group(1),
                     return_type,
@@ -73,13 +83,13 @@ def _parenthesized_target_call_matches(
         inner = source[match.start() + 1 : close].strip()
         if inner.startswith(("staticcall ", "extcall ")):
             continue
-        tail = re.match(r"\.([A-Za-z_][A-Za-z0-9_]*)\s*\(", source[close + 1 :])
+        tail = _METHOD_CALL_TAIL.match(source, close + 1)
         if tail is None:
             continue
         matches.append(
             (
                 match.start(),
-                close + 1 + tail.end(),
+                tail.end(),
                 source[match.start() : close + 1],
                 tail.group(1),
                 None,
@@ -95,14 +105,16 @@ def _interface_cast_call_matches(
     mask = code_mask(source)
     for interface_name in sorted(interfaces, key=len, reverse=True):
         for match in re.finditer(rf"(?<![\w.]){re.escape(interface_name)}\s*\(", source):
+            if is_attribute_name(source, match.start()):
+                continue
             open_index = source.find("(", match.start())
             close = find_matching(source, open_index)
             if close is None or not span_is_code(mask, match.start(), match.end()):
                 continue
-            tail = re.match(r"(?:\s|\\)*\.([A-Za-z_][A-Za-z0-9_]*)\s*\(", source[close + 1 :])
+            tail = _INTERFACE_CAST_TAIL.match(source, close + 1)
             if tail is None:
                 continue
-            end = close + 1 + tail.end()
+            end = tail.end()
             matches.append(
                 (
                     match.start(),
@@ -127,13 +139,13 @@ def _parenthesized_external_call_matches(
         close = find_matching(source, match.start())
         if close is None:
             continue
-        tail = re.match(r"\.([A-Za-z_][A-Za-z0-9_]*)\s*\(", source[close + 1 :])
+        tail = _METHOD_CALL_TAIL.match(source, close + 1)
         if tail is None:
             continue
         matches.append(
             (
                 match.start(),
-                close + 1 + tail.end(),
+                tail.end(),
                 source[match.start() : close + 1],
                 tail.group(1),
                 None,

@@ -21,6 +21,7 @@ from ..rule_helpers import (
     is_attribute_name,
     lhs_assigned_type as _lhs_assigned_type,
     lhs_declared_type as _lhs_declared_type,
+    strip_arg_comments,
 )
 from ..rule_registry import Rule, RuleContext, crossing
 from ..source import (
@@ -433,14 +434,10 @@ def _mixed_signed_unsigned_arithmetic(
         expr = source[bracket.end() : close]
         line_no = line_number(source, bracket.start())
         vars_for_line = facts.vars_at_line(line_no)
-        index_expects_unsigned = _subscript_index_expects_unsigned(
+        index_type = _unsigned_subscript_index_type(
             source, bracket.start(), vars_for_line, facts
         )
-        if (
-            not index_expects_unsigned
-            or _is_signed_compound_index(expr, vars_for_line, facts)
-            or re.match(r"\s*unsafe_sub\s*\(", expr)
-        ):
+        if index_type is None or _preserve_index_operands(expr, vars_for_line, facts):
             continue
         for name, type_name in sorted(
             vars_for_line.items(), key=lambda item: len(item[0]), reverse=True
@@ -451,13 +448,14 @@ def _mixed_signed_unsigned_arithmetic(
                 start = bracket.end() + name_match.start()
                 end = bracket.end() + name_match.end()
                 if (
-                    _inside_attribute_access(source, start, end)
+                    not span_is_code(mask, start, end)
+                    or _inside_attribute_access(source, start, end)
                     or inside_convert_call(source, start)
                     or _inside_type_subscript(source, start)
-                    or not _inside_array_subscript(source, start, vars_for_line, facts)
+                    or source.rfind("[", bracket.start(), start) != bracket.start()
                 ):
                     continue
-                replacement = f"convert({name}, uint256)"
+                replacement = f"convert({name}, {index_type})"
                 edits.append(TextEdit(start, end, replacement))
                 fixes.append(
                     Fix(
@@ -716,15 +714,17 @@ def _unsigned_subscript_signed_convert_casts(
             continue
         line_no = line_number(source, bracket.start())
         vars_for_line = facts.vars_at_line(line_no)
-        if not _subscript_index_expects_unsigned(source, bracket.start(), vars_for_line, facts):
+        if _unsigned_subscript_index_type(source, bracket.start(), vars_for_line, facts) is None:
             continue
         expr_start = bracket.end()
         expr = source[expr_start:close]
-        if _is_signed_compound_index(expr, vars_for_line, facts):
+        if _preserve_index_operands(expr, vars_for_line, facts):
             continue
         for match in re.finditer(r"\bconvert\s*\(", expr):
             absolute_start = expr_start + match.start()
             absolute_open = expr_start + match.end() - 1
+            if not span_is_code(mask, absolute_start, absolute_open + 1):
+                continue
             absolute_close = find_matching(source, absolute_open)
             if absolute_close is None or absolute_close > close:
                 continue
@@ -754,9 +754,12 @@ def _unsigned_subscript_signed_convert_casts(
     return edits, fixes
 
 
-def _is_signed_compound_index(
+def _preserve_index_operands(
     expr: str, vars_for_line: dict[str, str], facts: SourceFacts
 ) -> bool:
+    expr = strip_arg_comments(expr)
+    if re.search(r"\b(?!convert\s*\()[A-Za-z_][A-Za-z0-9_]*\s*\(", expr):
+        return True
     if re.fullmatch(NAME_REFERENCE_PATTERN, expr.strip()):
         return False
     return _is_signed_integer_type(integer_expression_type(expr, vars_for_line, facts))
@@ -1409,19 +1412,6 @@ def _local_expression(source: str, index: int) -> str:
     return expr[:comment_start] if comment_start is not None else expr
 
 
-def _inside_array_subscript(
-    source: str, index: int, vars_for_line: dict[str, str], facts: SourceFacts
-) -> bool:
-    line_start = source.rfind("\n", 0, index) + 1
-    open_index = source.rfind("[", line_start, index)
-    if open_index == -1:
-        return False
-    close_index = find_matching(source, open_index, "[", "]")
-    if close_index is None or not (open_index < index < close_index):
-        return False
-    return _subscript_index_expects_unsigned(source, open_index, vars_for_line, facts)
-
-
 def _inside_subscript(source: str, index: int) -> bool:
     line_start = source.rfind("\n", 0, index) + 1
     open_index = source.rfind("[", line_start, index)
@@ -1438,17 +1428,17 @@ def _inside_named_subscript(source: str, index: int) -> bool:
     return subscript_receiver(source, open_index) is not None
 
 
-def _subscript_index_expects_unsigned(
+def _unsigned_subscript_index_type(
     source: str, open_index: int, vars_for_line: dict[str, str], facts: SourceFacts
-) -> bool:
+) -> str | None:
     root = subscript_receiver(source, open_index)
     if root is None:
-        return False
+        return None
     root_type = infer_expr_type(root, vars_for_line, facts, preserve_shape=True)
     key_type = indexed_key_type(root_type)
     if key_type is not None:
-        return _is_unsigned_integer_type(key_type)
-    return indexed_value_type(root_type) is not None
+        return normalize_type(key_type) if _is_unsigned_integer_type(key_type) else None
+    return "uint256" if indexed_value_type(root_type) is not None else None
 
 
 def _inside_any_convert_call(source: str, index: int) -> bool:

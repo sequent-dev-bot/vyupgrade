@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from vyupgrade.rules import apply_rules
 
 
@@ -39,6 +41,21 @@ def f(i: int256) -> uint256:
 """
     result = apply_rules(source, config())
     assert "return self . values[i] // self . values[i]" in result.source
+
+
+@pytest.mark.parametrize("comment", ["", "        # division\n"])
+def test_lone_division_operator_reads_operands_across_grouping(config, comment: str) -> None:
+    source = f"""# @version 0.3.10
+@external
+def f(x: uint256, y: uint256, z: uint256) -> uint256:
+    value: uint256 = 0
+    value = (x * z
+{comment}        /
+{comment}        y)
+    return value
+"""
+    result = apply_rules(source, config())
+    assert "        //\n" in result.source
 
 
 

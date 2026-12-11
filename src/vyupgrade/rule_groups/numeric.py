@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 
 from ..analysis import (
     ATTRIBUTE_SEPARATOR_PATTERN,
@@ -18,6 +19,7 @@ from ..rule_helpers import (
     insert_import as _insert_import,
     line_match_starts_outside_string as _line_match_starts_outside_string,
     operator_operand,
+    strip_arg_comments,
 )
 from ..rule_registry import Rule, RuleContext, crossing
 from ..source import (
@@ -90,11 +92,10 @@ def _is_integer_division(
     vars_for_line: dict[str, str], facts: SourceFacts,
 ) -> bool:
     if line.split("#", 1)[0].strip() == "/":
-        left = source[:line_start].rstrip().rsplit("\n", 1)[-1].split("#", 1)[0].strip()
-        right = source[line_start + len(line):].lstrip().split("\n", 1)[0].split("#", 1)[0]
+        left, right = _standalone_division_operands(source, line_start, line_start + len(line))
         return all(
             integer_expression_type(operand, vars_for_line, facts) is not None
-            for operand in (left, right.strip().rstrip(","))
+            for operand in (left, right)
         )
 
     left = _read_left_operand(source, slash)
@@ -113,6 +114,29 @@ def _is_integer_division(
         or _multiline_integer_division_context(source, line_start)
         or (line.lstrip().startswith("assert ") and "decimal" not in line)
     )
+
+
+def _standalone_division_operands(source: str, line_start: int, line_end: int) -> tuple[str, str]:
+    left = _first_code_line(reversed(source[:line_start].splitlines()))
+    right = _first_code_line(source[line_end:].splitlines()).rstrip(", \t")
+    grouping = {"(": ")", "[": "]"}
+    mask = code_mask(left)
+    for match in reversed(list(re.finditer(r"[\[(]", left))):
+        start, opening = match.start(), match.group()
+        if mask[start] and find_matching(left, start, opening, grouping[opening]) is None:
+            left = left[match.end():].lstrip()
+            break
+    closing_groups = {")": "(", "]": "["}
+    while right and right[-1] in closing_groups:
+        closing = right[-1]
+        if _find_matching_open(right, len(right) - 1, closing_groups[closing], closing) is not None:
+            break
+        right = right[:-1].rstrip(", \t")
+    return left, right
+
+
+def _first_code_line(lines: Iterable[str]) -> str:
+    return next((code for line in lines if (code := strip_arg_comments(line).strip())), "")
 
 
 def _sqrt(rule_context: RuleContext) -> tuple[str, list[Fix], list[Diagnostic]]:

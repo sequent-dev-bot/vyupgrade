@@ -1,6 +1,28 @@
 from __future__ import annotations
 
+import pytest
+
 from vyupgrade.rules import apply_rules
+
+
+@pytest.mark.parametrize(
+    "receiver", ["Counter(target) . ", "self . get_counter().", "(self.get_counter()) . "]
+)
+def test_external_call_keyword_precedes_complete_spaced_receiver(config, receiver: str) -> None:
+    source = f"""# @version 0.3.10
+interface Counter:
+    def read() -> uint256: view
+
+@internal
+def get_counter() -> Counter:
+    return Counter(self)
+
+@external
+def f(target: address) -> uint256:
+    return {receiver}read()
+"""
+    result = apply_rules(source, config())
+    assert f"return staticcall {receiver}read()" in result.source
 
 
 def test_ignored_external_call_result_is_assigned(config) -> None:

@@ -5,18 +5,32 @@ import pytest
 from vyupgrade.rules import apply_rules
 
 
-def test_signed_storage_array_index_keeps_signed_arithmetic(config) -> None:
-    source = """# @version 0.3.10
+@pytest.mark.parametrize("index", ["x - y", "(unsafe_sub(x, y))", "1 + unsafe_sub(x, y)"])
+def test_signed_storage_array_index_keeps_signed_arithmetic(config, index: str) -> None:
+    source = f"""# @version 0.3.10
 values: uint256[4]
 
 @external
 def f(values: int256) -> uint256:
     x: int256 = -1
     y: int256 = -2
-    return self.values[x - y]
+    return self.values[{index}]
 """
     result = apply_rules(source, config())
-    assert "return self.values[x - y]" in result.source
+    assert f"return self.values[{index}]" in result.source
+
+
+def test_bare_signed_key_uses_storage_map_width_and_keeps_comment(config) -> None:
+    source = """# @version 0.3.10
+values: HashMap[uint8, uint256]
+
+@external
+def f(key: int128) -> uint256:
+    return self.values[key  # lookup(key) selects an entry
+    ]
+"""
+    result = apply_rules(source, config())
+    assert "self.values[convert(key, uint8)  # lookup(key) selects an entry" in result.source
 
 
 def test_array_argument_is_not_unsigned_scalar_evidence(config) -> None:
