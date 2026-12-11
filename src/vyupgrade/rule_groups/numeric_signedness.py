@@ -182,6 +182,11 @@ def _mixed_signed_unsigned_arithmetic(
                             lhs_matches_storage=lhs_matches_storage,
                         )
                     )
+                    or _is_signed_integer_type(
+                        _external_call_arg_expected_type(
+                            source, start, name, facts, vars_for_line, lexical_receiver=True
+                        )
+                    )
                 ):
                     continue
                 replacement = f"convert({name}, {comparison_target or 'uint256'})"
@@ -1405,12 +1410,14 @@ def _external_call_arg_expected_type(
     raw_args = source[open_index + 1 : close]
     arg_index = _top_level_arg_index(raw_args, index - open_index - 1)
     args = split_top_level_args(raw_args)
-    if (
-        arg_index is None
-        or args is None
-        or arg_index >= len(args)
-        or re.search(rf"\b{re.escape(arg)}\b", args[arg_index]) is None
-    ):
+    if arg_index is None or args is None or arg_index >= len(args):
+        return None
+    argument = args[arg_index].strip()
+    if lexical_receiver:
+        # A parameter type describes the argument as a whole.
+        if argument != arg:
+            return None
+    elif re.search(rf"\b{re.escape(arg)}\b", argument) is None:
         return None
     prefix = source[line_start:open_index]
     call_match = re.search(

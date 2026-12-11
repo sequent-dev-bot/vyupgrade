@@ -1381,6 +1381,51 @@ def g(counter: Counter, x: int256) -> int128:
     assert "return convert(extcall counter.set_value(VALUE) + x, int128)" in result.source
 
 
+def test_external_call_preserves_signed_map_key_inside_argument(config) -> None:
+    source = """# @version 0.3.10
+interface SignedReceiver:
+    def write(amount: int256): nonpayable
+
+interface Receiver:
+    def write(amount: uint256): nonpayable
+
+receiver: SignedReceiver
+entries: HashMap[int256, uint256]
+
+@external
+def f(receiver: Receiver):
+    for i in range(3):
+        receiver.write(self.entries[i])
+"""
+
+    result = apply_rules(source, config())
+
+    assert "extcall receiver.write(self.entries[convert(i, int256)])" in result.source
+
+
+def test_external_call_preserves_signed_constant_for_shadowing_parameter(config) -> None:
+    source = """# @version 0.3.10
+interface UnsignedReceiver:
+    def get(amount: uint256) -> uint256: view
+
+interface Receiver:
+    def get(amount: int256) -> uint256: view
+
+receiver: UnsignedReceiver
+NEG: constant(int256) = -2
+
+@external
+@view
+def f(receiver: Receiver) -> uint256:
+    result: uint256 = receiver.get(NEG)
+    return result
+"""
+
+    result = apply_rules(source, config())
+
+    assert "result: uint256 = staticcall receiver.get(NEG)" in result.source
+
+
 def test_shadowed_storage_array_does_not_gain_index_operand_casts(config) -> None:
     source = """# @version 0.3.10
 values: uint256[4]
