@@ -47,6 +47,9 @@
   upgrading across Vyper `0.4.1b1` (`VY128`).
 - Make compiler-confirmed file-relative imports explicit for Vyper 0.4.1 and
   later (`VY132`), including dotted paths and imports in migrated dependencies.
+  Pre-0.4 contracts block rewrites in their own file and possible direct imports
+  when the source imports and compile command are available. Otherwise, they
+  can block rewrites in all staged files.
 
 ## 0.11.0 - 2026-11-18
 
