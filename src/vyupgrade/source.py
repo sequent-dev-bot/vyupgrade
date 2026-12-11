@@ -11,6 +11,11 @@ from functools import lru_cache
 IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 DECLARATION_NAME_PATTERN = rf"(?P<grouped>\([ \t]*)?(?P<name>{IDENT_RE.pattern})(?(grouped)[ \t]*\))"
 _LONE_CR = re.compile(r"\r(?!\n)")
+_PLAIN_IMPORT = re.compile(
+    rf"(?P<indent>[ \t]*)import[ \t]+"
+    rf"(?P<module>{IDENT_RE.pattern}(?:[ \t]*\.[ \t]*{IDENT_RE.pattern})*)"
+    rf"(?P<alias>[ \t]+as[ \t]+(?P<alias_name>{IDENT_RE.pattern}))?",
+)
 
 
 @dataclass(frozen=True)
@@ -18,6 +23,16 @@ class TextEdit:
     start: int
     end: int
     replacement: str
+
+
+@dataclass(frozen=True)
+class PlainImport:
+    start: int
+    end: int
+    module: str
+    indent: str
+    alias: str
+    alias_name: str | None
 
 
 def line_number(source: str, offset: int) -> int:
@@ -116,6 +131,26 @@ def _scan_source(source: str) -> tuple[list[bool], bool]:
 
 def span_is_code(mask: list[bool], start: int, end: int) -> bool:
     return start >= 0 and end <= len(mask) and all(mask[start:end])
+
+
+def plain_imports(source: str) -> Iterator[PlainImport]:
+    """Find single-line standalone imports in the original text."""
+    offsets = line_offsets(source)
+    for first, last in logical_statements(source):
+        line = first.start[0]
+        if first.string != "import" or last.end[0] != line:
+            continue
+        start = offsets[line - 1]
+        end = start + last.end[1]
+        if match := _PLAIN_IMPORT.fullmatch(source, start, end):
+            yield PlainImport(
+                start=start,
+                end=end,
+                module="".join(match["module"].split()),
+                indent=match["indent"],
+                alias=match["alias"] or "",
+                alias_name=match["alias_name"],
+            )
 
 
 def line_starts_in_code(source: str, mask: list[bool], offset: int) -> bool:

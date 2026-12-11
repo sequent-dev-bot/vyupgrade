@@ -45,6 +45,8 @@
   when ABI and method identifiers were compared.
 - Rewrite legacy `return ...` bodies in `.vyi` interface functions when
   upgrading across Vyper `0.4.1b1` (`VY128`).
+- Make compiler-confirmed file-relative imports explicit for Vyper 0.4.1 and
+  later (`VY132`), including dotted paths and imports in migrated dependencies.
 
 ## 0.11.0 - 2026-11-18
 
