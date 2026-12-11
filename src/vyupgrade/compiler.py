@@ -1406,7 +1406,7 @@ def _source_evidence_formats(config: Config) -> tuple[str, ...]:
     if target is None:
         return ()
     formats = []
-    call_codes = {"VY040", "VY041", "VYD003", "VY057"}
+    call_codes = {"VY040", "VY041", "VYD003", "VY050", "VYD004", "VY057"}
     selected = (call_codes & config.select) if config.select else call_codes
     shift_codes = {"VY111", "VYD012"}
     selected_shifts = shift_codes & config.select if config.select else shift_codes

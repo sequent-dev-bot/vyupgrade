@@ -87,11 +87,17 @@ shift, and numeric conversion rules use the same lookup. A rule can consult
 | Source compiler | Evidence | Use |
 | --- | --- | --- |
 | Managed Vyper 0.2.15 | Folded, type-checked constant-range loops and shift calls | Bounded shift products with an originally unsigned loop index |
-| Managed Vyper 0.3.10 | Folded, type-checked call sites joined to the original syntax tree by node ID, span and callee | Call mode, discarded return type, native array members, and runtime shift operand types |
+| Managed Vyper 0.3.10 | Folded, type-checked calls and integer divisions joined to the original syntax tree by node ID and span | Call mode, discarded return type, native array members, runtime shift operand types, and integer division |
 | Managed Vyper 0.3.7–0.3.9 | Folded, type-checked shift calls matched to the original syntax tree | Runtime shift operand types |
 | Managed Vyper 0.4.3 | Annotated syntax trees for the compiled roots and imported modules, matched to the captured files by overlay path and source digest | Exceeded interface return bounds and call sites in the captured closure |
 | Vyper 0.5.0a3 and 0.5.0b1 | Public annotated syntax tree, including imported Vyper declarations | Ordered field names for a positional custom error when targeting 0.5.0b2 or later |
 | Other source versions, explicit 0.2.15 or 0.3.7–0.3.10 executables, or missing optional evidence | Current-source bindings and existing migration rules | Local rewrites and diagnostics for unresolved cases |
+
+VY050 uses integer types and integer fold results from Vyper 0.3.10.
+It can replay ordinary folding to observe an integer quotient before a later
+fold erases the result. If the compiler drops a quotient without typing or
+evaluating it, VYD004 reports its line and leaves the slash for review. The
+source-only rules still run when matching compiler evidence is unavailable.
 
 The managed worker obtains optional metadata from the same compiler object
 used for the required source compile. It records the required result first.
