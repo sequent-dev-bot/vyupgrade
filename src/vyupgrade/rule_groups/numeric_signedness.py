@@ -465,6 +465,11 @@ def _mixed_signed_unsigned_arithmetic(
                         replacement,
                     )
                 )
+    vetoed_edit_ids = {
+        id(edit)
+        for edit in edits[index_cast_start:]
+        if _unsigned_index_edit_conflicts_with_storage(source, edit, facts)
+    }
     # The unsafe_sub index rule converts these calls' results or keeps them signed,
     # so keep index-context edits out of them: the subscript convert removals and
     # index casts above, and casts of a whole operand.
@@ -482,7 +487,17 @@ def _mixed_signed_unsigned_arithmetic(
         source, facts, [edit for edit, _ in kept], [fix for _, fix in kept]
     )
     selected_edits, selected_fixes = _innermost_non_overlapping(edits, fixes)
-    current = apply_edits(source, selected_edits)
+    # A rejected key edit still blocks an overlapping edit.
+    if vetoed_edit_ids:
+        accepted_edits: list[TextEdit] = []
+        accepted_fixes: list[Fix] = []
+        for edit, fix in zip(selected_edits, selected_fixes, strict=True):
+            if id(edit) not in vetoed_edit_ids:
+                accepted_edits.append(edit)
+                accepted_fixes.append(fix)
+    else:
+        accepted_edits, accepted_fixes = selected_edits, selected_fixes
+    current = apply_edits(source, accepted_edits)
     cleanup_edits, cleanup_fixes = _signed_loop_comparison_convert_cleanup(
         current, parse_source_facts(current), code_mask(current)
     )
@@ -490,7 +505,7 @@ def _mixed_signed_unsigned_arithmetic(
     return_edits, return_fixes = _signed_return_unsigned_unsafe_shift_casts(
         current, parse_source_facts(current), code_mask(current)
     )
-    return apply_edits(current, return_edits), selected_fixes + cleanup_fixes + return_fixes, []
+    return apply_edits(current, return_edits), accepted_fixes + cleanup_fixes + return_fixes, []
 
 
 def _max_value_comparison_casts(
@@ -1625,6 +1640,25 @@ def _subscript_expects_unsigned(root: str, vars_for_line: dict[str, str]) -> boo
     if key_type is not None:
         return _is_unsigned_integer_type(key_type)
     return indexed_value_type(root_type) is not None
+
+
+def _unsigned_index_edit_conflicts_with_storage(
+    source: str, edit: TextEdit, facts: SourceFacts
+) -> bool:
+    opening = source.rfind("[", 0, edit.start)
+    if opening == -1 or source[opening + 1 : edit.start].strip():
+        return False
+    closing = find_matching(source, opening, "[", "]")
+    if closing is None or closing < edit.end or source[edit.end : closing].strip():
+        return False
+    line_start = source.rfind("\n", 0, opening) + 1
+    root = _subscript_root(source, line_start, opening)
+    if root is None or not root.startswith("self."):
+        return False
+    storage_key = indexed_key_type(facts.storage_vars.get(_strip_self(root)))
+    return _is_signed_integer_type(storage_key) and _subscript_expects_unsigned(
+        root, facts.vars_at_line(line_number(source, opening))
+    )
 
 
 def _root_type(
