@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from vyupgrade.rules import apply_rules
 
 
@@ -762,3 +764,29 @@ def f(limit: uint8):
 
     assert "for i: uint256 in range(300):" in result.source
     assert "assert i < self.limit" in result.source
+
+
+@pytest.mark.parametrize(
+    ("body", "other_function"),
+    [
+        ("        # i < self.limit", ""),
+        ('        assert i < 300, "i < self.limit"', ""),
+        ("", "\n@external\ndef g(i: uint8):\n    assert i < self.limit\n"),
+    ],
+    ids=["comment", "string", "later-function"],
+)
+def test_literal_range_uses_only_code_in_its_own_suite(config, body, other_function) -> None:
+    source = f"""# @version 0.3.10
+limit: uint8
+total: uint256
+
+@external
+def f(limit: uint256):
+    for i in range(300):
+        self.total += i
+{body}
+{other_function}"""
+
+    result = apply_rules(source, config())
+
+    assert "for i: uint256 in range(300):" in result.source

@@ -667,8 +667,8 @@ def _indexed_value_type_at(
 def _raw_index_base_type(
     expr: str, vars_for_line: dict[str, str], facts: SourceFacts | None
 ) -> str | None:
-    if expr.startswith("self.") and facts is not None:
-        return facts.storage_vars.get(expr[5:])
+    if facts is not None:
+        return facts.declared_reference_type(expr, vars_for_line)
     if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", expr):
         return vars_for_line.get(expr)
     return None

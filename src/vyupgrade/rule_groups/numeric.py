@@ -80,8 +80,12 @@ def _integer_division(
                 )
                 and _multiline_integer_division_context(source, line_start)
             )
-            or _multiline_integer_division_assignment_context(
-                source, line_start, vars_for_line, facts
+            or (
+                (left_is_integer or right_is_integer)
+                and all(typ is None or is_integer_type(typ) for typ in (left_type, right_type))
+                and _multiline_integer_division_assignment_context(
+                    source, line_start, vars_for_line, facts
+                )
             )
             or (
                 _integerish_expression(

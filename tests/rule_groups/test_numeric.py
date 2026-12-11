@@ -1336,3 +1336,27 @@ def f(amount: uint256, numerator: uint256, divisor: uint256):
 
     assert "self.amount = self.numerator / self.divisor" in result.source
     assert "        /\n" in result.source
+
+
+def test_multiline_decimal_division_inside_integer_conversion(config) -> None:
+    source = """# @version 0.3.10
+numerator: decimal
+denominator: decimal
+total: uint256
+
+@external
+def f(total: bool):
+    assert total
+    self.total = (
+        convert(
+            self.numerator
+            /
+            self.denominator,
+            uint256
+        )
+    )
+"""
+
+    result = apply_rules(source, config())
+
+    assert "            /\n" in result.source

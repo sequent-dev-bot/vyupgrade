@@ -22,6 +22,8 @@ from ..source import (
     apply_edits,
     find_matching,
     line_number,
+    line_offsets,
+    logical_statements,
     split_top_level_arg_spans,
     split_top_level_args,
     span_is_code,
@@ -49,6 +51,8 @@ def _typed_range_loops(rule_context: RuleContext) -> tuple[str, list[Fix], list[
         r"^([ \t]*)for[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+in[ \t]+(.+?):", re.MULTILINE
     )
     inferred_loop_types: dict[int, str] = {}
+    offsets = line_offsets(source)
+    statement_starts = [first.start for first, _last in logical_statements(source)]
 
     for match in pattern.finditer(source):
         if not _line_match_starts_outside_string(source, mask, match.start()):
@@ -68,8 +72,18 @@ def _typed_range_loops(rule_context: RuleContext) -> tuple[str, list[Fix], list[
         if var_type is None:
             continue
         if var_type == "uint256" and _range_iterable_has_literal_bounds(iterable):
+            indent = len(match.group(1))
+            end = next(
+                (offsets[row - 1] for row, col in statement_starts if row > line and col <= indent),
+                len(source),
+            )
+            start = match.end()
+            body = "".join(
+                char if is_code or char in "\r\n" else " "
+                for char, is_code in zip(source[start:end], mask[start:end], strict=True)
+            )
             var_type = _narrow_unsigned_range_loop_operand_type(
-                source[match.end() :], match.group(2), vars_for_line, facts
+                body, match.group(2), vars_for_line, facts
             ) or var_type
         if var_type == "int256" and _range_iterable_has_leading_negative_start(iterable):
             var_type = _negative_range_loop_operand_type(
@@ -740,13 +754,13 @@ def _range_iterable_has_literal_bounds(iterable: str) -> bool:
 
 
 def _narrow_unsigned_range_loop_operand_type(
-    following_source: str, loop_var: str, vars_for_line: dict[str, str], facts: SourceFacts
+    body: str, loop_var: str, vars_for_line: dict[str, str], facts: SourceFacts
 ) -> str | None:
     loop = re.escape(loop_var)
     name = r"(?:self\.)?[A-Za-z_][A-Za-z0-9_]*"
     operator = r"\s*(?:[<>]=?|==|!=|[-+])\s*"
-    peers = re.findall(rf"(?<![\w.]){loop}{operator}({name})(?![\w.])", following_source)
-    peers += re.findall(rf"(?<![\w.])({name}){operator}{loop}(?![\w.])", following_source)
+    peers = re.findall(rf"(?<![\w.]){loop}{operator}({name})(?![\w.])", body)
+    peers += re.findall(rf"(?<![\w.])({name}){operator}{loop}(?![\w.])", body)
     candidate_types = set()
     for peer in peers:
         type_name = normalize_type(facts.declared_reference_type(peer, vars_for_line) or "")
