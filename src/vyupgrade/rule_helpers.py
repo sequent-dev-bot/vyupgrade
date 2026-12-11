@@ -267,13 +267,13 @@ def lhs_declared_type(line: str) -> str | None:
     return match.group(1).strip() if match else None
 
 
-def lhs_assigned_type(line: str, vars_for_line: dict[str, str]) -> str | None:
+def lhs_assigned_type(line: str, vars_for_line: dict[str, str], facts: SourceFacts) -> str | None:
     match = re.match(
-        r"\s*(?:self\.)?([A-Za-z_][A-Za-z0-9_]*)(\s*\[[^=]+\])?\s*(?://=|[-+*/%]?=)", line
+        r"\s*((?:self\.)?[A-Za-z_][A-Za-z0-9_]*)(\s*\[[^=]+\])?\s*(?://=|[-+*/%]?=)", line
     )
     if not match:
         return None
-    type_name = vars_for_line.get(match.group(1))
+    type_name = facts.declared_reference_type(match.group(1), vars_for_line)
     if match.group(2):
         return indexed_value_type(type_name)
     return type_name

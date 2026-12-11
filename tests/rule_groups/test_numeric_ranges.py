@@ -716,3 +716,49 @@ def f(stop: uint256):
 
     assert "range(stop, bound=" not in result.source
     assert any(diag.rule == "VYD014" for diag in result.diagnostics)
+
+
+def test_range_bound_uses_storage_type(config) -> None:
+    source = """# @version 0.3.10
+start: int128
+total: int128
+
+@external
+def f(start: uint256):
+    for i in range(self.start, self.start + 3):
+        self.total += i
+"""
+    result = apply_rules(source, config())
+    assert "for i: int128 in range(self.start, self.start + 3, bound=3):" in result.source
+    assert "self.total += i" in result.source
+
+
+def test_range_max_value_uses_storage_start_type(config) -> None:
+    source = """# @version 0.3.10
+start: uint8
+
+@external
+def f(start: uint256):
+    for i in range(self.start, self.start + max_value(uint8)):
+        pass
+"""
+
+    result = apply_rules(source, config())
+
+    assert "for i: uint8 in range(self.start, self.start + max_value(uint8), bound=255):" in result.source
+
+
+def test_literal_range_uses_storage_peer_type(config) -> None:
+    source = """# @version 0.3.10
+limit: uint256
+
+@external
+def f(limit: uint8):
+    for i in range(300):
+        assert i < self.limit
+"""
+
+    result = apply_rules(source, config())
+
+    assert "for i: uint256 in range(300):" in result.source
+    assert "assert i < self.limit" in result.source

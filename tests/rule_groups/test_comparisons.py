@@ -107,3 +107,20 @@ def f() -> bool:
     assert result.source.count("self._vyupgrade_compare_empty_(self.items[self.idx()])") == 2
     assert result.source.count("def _vyupgrade_compare_empty_(_item_: uint256[2])") == 1
     assert apply_rules(result.source, selected).source == result.source
+
+
+def test_fixed_array_empty_comparison_uses_storage_type(config) -> None:
+    source = """# @version 0.3.10
+values: address[2]
+
+@external
+def f(values: uint256[2]) -> bool:
+    return self.values == empty(address[2])
+"""
+
+    result = apply_rules(source, config())
+
+    assert (
+        "return (self.values[0] == empty(address) and self.values[1] == empty(address))"
+        in result.source
+    )

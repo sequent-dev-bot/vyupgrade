@@ -69,7 +69,7 @@ def _typed_range_loops(rule_context: RuleContext) -> tuple[str, list[Fix], list[
             continue
         if var_type == "uint256" and _range_iterable_has_literal_bounds(iterable):
             var_type = _narrow_unsigned_range_loop_operand_type(
-                source[match.end() :], match.group(2), vars_for_line
+                source[match.end() :], match.group(2), vars_for_line, facts
             ) or var_type
         if var_type == "int256" and _range_iterable_has_leading_negative_start(iterable):
             var_type = _negative_range_loop_operand_type(
@@ -269,7 +269,7 @@ def _unsigned_integer_expression(expr: str, vars_for_line: dict[str, str]) -> bo
 
 def _loop_var_type(iterable: str, vars_for_line: dict[str, str], facts: SourceFacts) -> str | None:
     if re.match(r"range\s*\(", iterable):
-        return _range_loop_var_type(iterable, vars_for_line)
+        return _range_loop_var_type(iterable, vars_for_line, facts)
     literal_type = _literal_list_element_type(iterable, vars_for_line, facts)
     if literal_type is not None:
         return literal_type
@@ -360,7 +360,7 @@ def _flag_or_enum_member_values(source: str) -> dict[str, dict[str, int]]:
     return values
 
 
-def _range_loop_var_type(iterable: str, vars_for_line: dict[str, str]) -> str:
+def _range_loop_var_type(iterable: str, vars_for_line: dict[str, str], facts: SourceFacts) -> str:
     match = re.match(r"range\s*\((.*)\)\s*$", iterable)
     if match is None:
         return "uint256"
@@ -372,11 +372,11 @@ def _range_loop_var_type(iterable: str, vars_for_line: dict[str, str]) -> str:
         return "uint256"
     if _leading_negative_expression(positional[0]):
         return "int256"
-    start_type = infer_expr_type(positional[0], vars_for_line)
+    start_type = infer_expr_type(positional[0], vars_for_line, facts)
     if len(positional) > 1 and is_integer_type(start_type) and not _literal_integer(positional[0]):
         return start_type
     bound = positional[1] if len(positional) > 1 else positional[0]
-    bound_type = infer_expr_type(bound, vars_for_line)
+    bound_type = infer_expr_type(bound, vars_for_line, facts)
     return bound_type if is_integer_type(bound_type) else "uint256"
 
 
@@ -630,7 +630,7 @@ def _range_bound(
             continue
         vars_for_line = facts.vars_at_line(line_number(source, match.start()))
         for cast_edit, before, after in _range_stop_max_value_cast_edits(
-            args[0], arg_spans[1], open_index + 1, vars_for_line
+            args[0], arg_spans[1], open_index + 1, vars_for_line, facts
         ):
             edits.append(cast_edit)
             fixes.append(
@@ -660,8 +660,9 @@ def _range_stop_max_value_cast_edits(
     stop_span: tuple[int, int, str],
     args_offset: int,
     vars_for_line: dict[str, str],
+    facts: SourceFacts,
 ) -> list[tuple[TextEdit, str, str]]:
-    start_type = normalize_type(infer_expr_type(start, vars_for_line) or "")
+    start_type = normalize_type(infer_expr_type(start, vars_for_line, facts) or "")
     if not start_type.startswith("uint"):
         return []
     stop_start, _stop_end, stop = stop_span
@@ -739,19 +740,18 @@ def _range_iterable_has_literal_bounds(iterable: str) -> bool:
 
 
 def _narrow_unsigned_range_loop_operand_type(
-    following_source: str, loop_var: str, vars_for_line: dict[str, str]
+    following_source: str, loop_var: str, vars_for_line: dict[str, str], facts: SourceFacts
 ) -> str | None:
-    candidate_types: set[str] = set()
-    for name, type_name in vars_for_line.items():
-        normalized = normalize_type(type_name)
-        if not _is_narrow_unsigned_integer_type(normalized):
-            continue
-        name_ref = rf"(?:self\.)?{re.escape(name)}"
-        if re.search(
-            rf"\b(?:{re.escape(loop_var)}\s*(?:[<>]=?|==|!=)\s*{name_ref}|{name_ref}\s*(?:[<>]=?|==|!=)\s*{re.escape(loop_var)}|{name_ref}\s*[-+]\s*{re.escape(loop_var)}|{re.escape(loop_var)}\s*[-+]\s*{name_ref})\b",
-            following_source,
-        ):
-            candidate_types.add(normalized)
+    loop = re.escape(loop_var)
+    name = r"(?:self\.)?[A-Za-z_][A-Za-z0-9_]*"
+    operator = r"\s*(?:[<>]=?|==|!=|[-+])\s*"
+    peers = re.findall(rf"(?<![\w.]){loop}{operator}({name})(?![\w.])", following_source)
+    peers += re.findall(rf"(?<![\w.])({name}){operator}{loop}(?![\w.])", following_source)
+    candidate_types = set()
+    for peer in peers:
+        type_name = normalize_type(facts.declared_reference_type(peer, vars_for_line) or "")
+        if _is_narrow_unsigned_integer_type(type_name):
+            candidate_types.add(type_name)
     return next(iter(candidate_types)) if len(candidate_types) == 1 else None
 
 

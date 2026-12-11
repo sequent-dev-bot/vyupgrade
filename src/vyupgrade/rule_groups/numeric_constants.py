@@ -258,7 +258,7 @@ def _signed_boundary_context_type(
         line_start = source.rfind("\n", 0, index) + 1
         line_end = source.find("\n", index)
         line = source[line_start : len(source) if line_end == -1 else line_end]
-        expected = _lhs_assigned_type(line, facts.vars_at_line(line_no)) or ""
+        expected = _lhs_assigned_type(line, facts.vars_at_line(line_no), facts) or ""
     expected = normalize_type(expected)
     return expected if re.fullmatch(_SIGNED_INTEGER_TYPE, expected) else None
 

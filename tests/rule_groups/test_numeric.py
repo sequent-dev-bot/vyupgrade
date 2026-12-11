@@ -1314,3 +1314,25 @@ def check(items: uint256[2][2], accounts: address[2], first: bool):
     assert "for item: uint256 in batch:" in result.source
     assert "for item: address in batch:" in result.source
     assert apply_rules(result.source, settings).source == result.source
+
+
+def test_division_uses_storage_type(config) -> None:
+    source = """# @version 0.3.10
+amount: decimal
+numerator: decimal
+divisor: decimal
+
+@external
+def f(amount: uint256, numerator: uint256, divisor: uint256):
+    self.amount = self.numerator / self.divisor
+    self.amount = (
+        self.numerator
+        /
+        self.divisor
+    )
+"""
+
+    result = apply_rules(source, config())
+
+    assert "self.amount = self.numerator / self.divisor" in result.source
+    assert "        /\n" in result.source

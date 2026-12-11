@@ -32,6 +32,7 @@ INTERFACE_RE = re.compile(r"^interface\s+([A-Za-z_][A-Za-z0-9_]*)(?:\([^)]*\))?[
 STRUCT_RE = re.compile(r"^struct\s+([A-Za-z_][A-Za-z0-9_]*):\s*$")
 FLAG_RE = re.compile(r"^(?:enum|flag)\s+([A-Za-z_][A-Za-z0-9_]*):\s*$")
 TYPE_WRAPPER_RE = re.compile(r"(?:public|constant|immutable)\((.+)\)$")
+NAME_REFERENCE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +123,11 @@ class SourceFacts:
             else:
                 variables[binding.name] = typ
         return variables
+
+    def declared_reference_type(self, reference: str, vars_for_line: dict[str, str]) -> str | None:
+        if reference.startswith("self."):
+            return self.storage_vars.get(reference[5:])
+        return vars_for_line.get(reference)
 
     def return_type_at_line(self, line_number: int) -> str | None:
         for start, return_type in sorted(self.function_returns.items()):

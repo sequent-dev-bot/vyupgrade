@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from vyupgrade.rules import apply_rules
 
 
@@ -1247,3 +1249,100 @@ def f(x: int256) -> int256:
 
     assert "for i: uint256 in range(1, 50):" in result.source
     assert "term //= (convert(i, int256) + 1)" in result.source
+
+
+@pytest.mark.parametrize(
+    ("params", "setup", "indent"),
+    [
+        ("entries: DynArray[uint256, 2]", "", "    "),
+        ("", "    entries: uint256[2] = [1, 2]\n", "    "),
+        ("rows: uint256[2][1]", "    for entries in rows:\n", "        "),
+    ],
+    ids=["parameter", "local", "loop-target"],
+)
+def test_storage_map_and_shadowing_array_keep_distinct_types(
+    config, params: str, setup: str, indent: str
+) -> None:
+    source = f"""# @version 0.3.10
+entries: public(HashMap[int256, int256])
+
+@external
+def f(i: int256{', ' + params if params else ''}):
+{setup}{indent}value: uint256 = entries[i]
+{indent}previous: int256 = self.entries[i]
+{indent}self.entries[i] = -previous
+"""
+
+    result = apply_rules(source, config())
+
+    assert "value: uint256 = entries[convert(i, uint256)]" in result.source
+    assert "previous: int256 = self.entries[i]" in result.source
+    assert "self.entries[i] = -previous" in result.source
+
+
+def test_comparison_peer_uses_storage_type(config) -> None:
+    source = """# @version 0.3.10
+counter: uint256
+
+@external
+def f(counter: int256, values: uint256[2]):
+    for i in values:
+        assert i == self.counter
+"""
+
+    result = apply_rules(source, config())
+
+    assert "assert i == self.counter" in result.source
+
+
+def test_signed_arithmetic_uses_storage_type(config) -> None:
+    source = """# @version 0.3.10
+counter: int256
+VALUE: constant(int256) = -2
+
+@external
+def f(counter: uint256) -> uint256:
+    assert self.counter + VALUE == -1
+    return convert(self.counter + 2, uint256)
+"""
+
+    result = apply_rules(source, config())
+
+    assert "assert self.counter + VALUE == -1" in result.source
+    assert "return convert(self.counter + 2, uint256)" in result.source
+
+
+def test_external_call_argument_uses_shadowing_parameter_type(config) -> None:
+    source = """# @version 0.3.10
+interface SignedCounter:
+    def set_value(amount: int256): nonpayable
+
+interface Counter:
+    def set_value(amount: uint256): nonpayable
+
+counter: SignedCounter
+VALUE: constant(uint256) = 1
+
+@external
+def f(counter: Counter):
+    counter.set_value(VALUE)
+    self.counter.set_value(-1)
+"""
+
+    result = apply_rules(source, config())
+
+    assert "extcall counter.set_value(VALUE)" in result.source
+    assert "extcall self.counter.set_value(-1)" in result.source
+
+
+def test_receiver_resolution_does_not_add_casts_inside_existing_array_index(config) -> None:
+    source = """# @version 0.3.10
+values: uint256[4]
+
+@external
+@view
+def lookup(values: int256, x: int256, y: int256) -> uint256:
+    return self.values[x - y]
+"""
+    result = apply_rules(source, config())
+    assert "return self.values[x - y]" in result.source

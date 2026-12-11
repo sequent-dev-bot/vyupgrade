@@ -25,3 +25,21 @@ def g(items: RLPList(uint256)):
     assert {"VYD210", "VYD212", "VYD213", "VYD214", "VYD215"} <= rules
     assert "VYD211" not in rules
     assert "def f(_value: int128" in result.source
+
+
+def test_legacy_argument_types_use_storage(config) -> None:
+    source = """# @version 0.3.10
+interface Callee:
+    def foo(): nonpayable
+
+limit: uint256
+
+@external
+def f(limit: int128, target: Callee, data: Bytes[32]) -> Bytes[32]:
+    target.foo(gas=self.limit)
+    return slice(data, 0, self.limit)
+"""
+
+    result = apply_rules(source, config(target_version="0.5.0b1"))
+
+    assert not {diag.rule for diag in result.diagnostics} & {"VYD212", "VYD214"}
