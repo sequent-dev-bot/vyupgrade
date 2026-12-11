@@ -69,18 +69,28 @@ def _mixed_signed_unsigned_arithmetic(
         vars_for_line = facts.vars_at_line(line_no)
         rhs_offset = facts.assignment_rhs_columns.get(line_no, 0)
         lhs_type = None
+        storage_lhs_type = None
         if rhs_offset:
+            if code_line.lstrip().startswith("self."):
+                storage_lhs_type = _lhs_assigned_expr_type(code_line, vars_for_line, facts)
             lhs_type = (
                 _lhs_declared_type(code_line)
                 or _lhs_assigned_type(code_line, vars_for_line)
+                or storage_lhs_type
                 or _lhs_assigned_expr_type(code_line, vars_for_line, facts)
             )
+        lhs_matches_storage = storage_lhs_type is None or (
+            normalize_type(lhs_type or "") == normalize_type(storage_lhs_type)
+        )
         rhs_start = offset + rhs_offset
         rhs = code_line[rhs_offset:]
         signed_max_assignment = re.fullmatch(
             r"(?P<prefix>\s*)max_value\s*\(\s*(?P<type>int\d+)\s*\)(?P<suffix>\s*)", rhs
         )
         if signed_max_assignment is not None and _is_unsigned_integer_type(lhs_type):
+            if not lhs_matches_storage:
+                offset += len(raw_line)
+                continue
             replacement = (
                 f"{signed_max_assignment.group('prefix')}"
                 f"convert(max_value({signed_max_assignment.group('type')}), "
@@ -105,6 +115,9 @@ def _mixed_signed_unsigned_arithmetic(
         if negative_assignment is not None and _is_unsigned_integer_type(lhs_type):
             name = negative_assignment.group("name")
             if _is_signed_integer_type(vars_for_line.get(name)):
+                if not lhs_matches_storage:
+                    offset += len(raw_line)
+                    continue
                 replacement = f"{negative_assignment.group('prefix')}convert(-{name}, {normalize_type(lhs_type or 'uint256')}){negative_assignment.group('suffix')}"
                 edits.append(TextEdit(rhs_start, rhs_start + len(rhs), replacement))
                 fixes.append(
@@ -165,7 +178,8 @@ def _mixed_signed_unsigned_arithmetic(
                     or (
                         comparison_target is None
                         and not _signed_name_has_unsigned_context(
-                            rhs, match.start(), name, lhs_type, vars_for_line, facts
+                            rhs, match.start(), name, lhs_type, vars_for_line, facts,
+                            lhs_matches_storage=lhs_matches_storage,
                         )
                     )
                 ):
@@ -235,21 +249,37 @@ def _mixed_signed_unsigned_arithmetic(
                         local_expr, name, lhs_type, vars_for_line, facts
                     )
                 )
+                direct_peer = _direct_comparison_peer(comparison_expr, name)
+                comparison_target = _signed_peer_type(direct_peer, vars_for_line)
+                if comparison_target is None:
+                    direct_peer = comparison_peer
+                    comparison_target = _signed_peer_type(direct_peer, vars_for_line)
+                if comparison_target is not None and not _comparison_type_matches_storage(
+                    direct_peer, comparison_target, facts
+                ):
+                    continue
+                if (
+                    comparison_target is None
+                    and unsigned_comparison_target is None
+                    and arithmetic_target is not None
+                    and _is_signed_integer_type(lhs_type)
+                    and not lhs_matches_storage
+                ):
+                    continue
                 target_type = (
-                    _signed_comparison_target_type(
-                        comparison_expr, name, vars_for_line
-                    )
-                    or _signed_comparison_target_type_at(
-                        source, start, name, vars_for_line
-                    )
-                    or unsigned_comparison_target
-                    or arithmetic_target
+                    comparison_target or unsigned_comparison_target or arithmetic_target
                     or _signed_internal_call_arg_target_type(source, start, name, facts)
-                    or _signed_external_call_arg_target_type(
+                )
+                call_target = None
+                if target_type is None:
+                    call_target = _signed_external_call_arg_target_type(
                         source, start, name, facts, vars_for_line
                     )
-                    or subscript_target
-                )
+                if call_target is not None and not _external_call_type_matches_binding(
+                    source, start, name, call_target, facts, vars_for_line
+                ):
+                    continue
+                target_type = target_type or call_target or subscript_target
                 if target_type is None:
                     continue
                 literal = _signed_division_unsigned_constant_literal(
@@ -292,10 +322,7 @@ def _mixed_signed_unsigned_arithmetic(
                     or _inside_type_subscript(source, start)
                     or (_is_unsigned_integer_type(lhs_type) and call_target is None)
                     or (_unsigned_internal_call_arg_context(source, start, facts) and call_target is None)
-                    or (
-                        _unsigned_external_call_arg_context(source, start, name, facts, vars_for_line)
-                        and call_target is None
-                    )
+                    or _unsigned_external_call_arg_context(source, start, name, facts, vars_for_line)
                 ):
                     continue
                 local_expr = _local_expression(source, start)
@@ -313,6 +340,26 @@ def _mixed_signed_unsigned_arithmetic(
                 division_target = _unsigned_name_signed_division_target_type(
                     local_expr, name, vars_for_line, facts
                 )
+                if comparison_target is not None and not _comparison_type_matches_storage(
+                    _comparison_peer(comparison_expr, name), comparison_target, facts
+                ):
+                    continue
+                if (
+                    comparison_target is None
+                    and call_target is not None
+                    and not _external_call_type_matches_binding(
+                        source, start, name, call_target, facts, vars_for_line
+                    )
+                ):
+                    continue
+                if (
+                    comparison_target is None
+                    and call_target is None
+                    and arithmetic_target is not None
+                    and _is_signed_integer_type(lhs_type)
+                    and not lhs_matches_storage
+                ):
+                    continue
                 target_type = comparison_target or call_target or arithmetic_target or division_target
                 if target_type is None:
                     continue
@@ -372,7 +419,7 @@ def _mixed_signed_unsigned_arithmetic(
         )
         edits.extend(unsafe_edits)
         fixes.extend(unsafe_fixes)
-        if not _has_unsigned_context(expr, vars_for_line):
+        if not _has_unsigned_context(expr, vars_for_line, facts):
             continue
         absolute_expr_start = match.end() + expr_start
         for name, type_name in sorted(
@@ -429,9 +476,9 @@ def _mixed_signed_unsigned_arithmetic(
         line_no = line_number(source, bracket.start())
         vars_for_line = facts.vars_at_line(line_no)
         index_expects_unsigned = _subscript_index_expects_unsigned(
-            source, bracket.start(), vars_for_line
+            source, bracket.start(), vars_for_line, facts
         )
-        if not (_has_unsigned_context(expr, vars_for_line) or index_expects_unsigned):
+        if not (_has_unsigned_context(expr, vars_for_line, facts) or index_expects_unsigned):
             continue
         for name, type_name in sorted(
             vars_for_line.items(), key=lambda item: len(item[0]), reverse=True
@@ -445,7 +492,9 @@ def _mixed_signed_unsigned_arithmetic(
                     _inside_attribute_access(source, start, end)
                     or inside_convert_call(source, start)
                     or _inside_type_subscript(source, start)
-                    or not _inside_array_subscript(source, start, vars_for_line)
+                    or not _subscript_expects_unsigned(
+                        _enclosing_subscript_root(source, start), vars_for_line, facts
+                    )
                 ):
                     continue
                 replacement = f"convert({name}, uint256)"
@@ -707,7 +756,7 @@ def _unsigned_subscript_signed_convert_casts(
             continue
         line_no = line_number(source, bracket.start())
         vars_for_line = facts.vars_at_line(line_no)
-        if not _subscript_index_expects_unsigned(source, bracket.start(), vars_for_line):
+        if not _subscript_index_expects_unsigned(source, bracket.start(), vars_for_line, facts):
             continue
         expr_start = bracket.end()
         expr = source[expr_start:close]
@@ -983,6 +1032,8 @@ def _signed_name_has_unsigned_context(
     lhs_type: str | None,
     vars_for_line: dict[str, str],
     facts: SourceFacts,
+    *,
+    lhs_matches_storage: bool,
 ) -> bool:
     if _is_signed_integer_type(lhs_type):
         return False
@@ -995,15 +1046,16 @@ def _signed_name_has_unsigned_context(
     ):
         return False
     if _is_unsigned_integer_type(lhs_type):
-        return True
-    if _inside_array_subscript(source, index, vars_for_line):
-        return True
+        return lhs_matches_storage
+    root = _enclosing_subscript_root(source, index)
+    if _subscript_expects_unsigned(root, vars_for_line):
+        return _subscript_expects_unsigned(root, vars_for_line, facts)
     return _has_unsigned_context(
-        _local_expression(source, index), vars_for_line
-    ) or _enclosing_argument_has_unsigned_context(source, index, vars_for_line)
+        _local_expression(source, index), vars_for_line, facts
+    ) or _enclosing_argument_has_unsigned_context(source, index, vars_for_line, facts)
 
 
-def _has_unsigned_context(line: str, vars_for_line: dict[str, str]) -> bool:
+def _has_unsigned_context(line: str, vars_for_line: dict[str, str], facts: SourceFacts) -> bool:
     if re.search(r"\bconvert\s*\([^,\n]+,\s*uint(?:\d+)?\s*\)", line):
         return True
     if re.search(
@@ -1012,15 +1064,19 @@ def _has_unsigned_context(line: str, vars_for_line: dict[str, str]) -> bool:
     ):
         return True
     for name, type_name in vars_for_line.items():
-        if _is_unsigned_integer_type(type_name) and re.search(
-            rf"\b(?:self\.)?{re.escape(name)}\b", line
-        ):
-            return True
+        if not _is_unsigned_integer_type(type_name):
+            continue
+        storage_type = facts.storage_vars.get(name)
+        for match in re.finditer(rf"\b(?:self\.)?{re.escape(name)}\b", line):
+            if not match.group().startswith("self.") or storage_type is None or (
+                _is_unsigned_integer_type(storage_type)
+            ):
+                return True
     return False
 
 
 def _enclosing_argument_has_unsigned_context(
-    source: str, index: int, vars_for_line: dict[str, str]
+    source: str, index: int, vars_for_line: dict[str, str], facts: SourceFacts
 ) -> bool:
     line_start = source.rfind("\n", 0, index) + 1
     line_end = source.find("\n", index)
@@ -1038,14 +1094,12 @@ def _enclosing_argument_has_unsigned_context(
         if spans is None:
             continue
         for start, end, arg in spans:
-            if start <= offset <= end and _has_unsigned_context(arg, vars_for_line):
+            if start <= offset <= end and _has_unsigned_context(arg, vars_for_line, facts):
                 return True
     return False
 
 
-def _signed_comparison_target_type(
-    expr: str, name: str, vars_for_line: dict[str, str]
-) -> str | None:
+def _direct_comparison_peer(expr: str, name: str) -> str | None:
     expr = expr.strip().removesuffix(":").strip()
     expr = re.sub(r"^(?:if|elif|assert|return)\s+", "", expr)
     match = re.match(r"(.+?)\s*(==|!=|<=|>=|<|>)\s*(.+)\Z", expr)
@@ -1053,12 +1107,25 @@ def _signed_comparison_target_type(
         return None
     left, _op, right = (part.strip() for part in match.groups())
     if left == name:
-        other_type = infer_expr_type(right, vars_for_line)
-    elif right == name:
-        other_type = infer_expr_type(left, vars_for_line)
-    else:
+        return right
+    if right == name:
+        return left
+    return None
+
+
+def _signed_peer_type(peer: str | None, vars_for_line: dict[str, str]) -> str | None:
+    if peer is None:
         return None
-    return normalize_type(other_type) if _is_signed_integer_type(other_type) else None
+    peer_type = infer_expr_type(peer, vars_for_line)
+    return normalize_type(peer_type) if _is_signed_integer_type(peer_type) else None
+
+
+def _comparison_type_matches_storage(peer: str | None, type_name: str, facts: SourceFacts) -> bool:
+    if peer is None:
+        return True
+    reference = _strip_comparison_wrappers(peer)
+    storage_type = facts.storage_vars.get(reference[5:]) if reference.startswith("self.") else None
+    return storage_type is None or normalize_type(storage_type) == type_name
 
 
 def _lhs_assigned_expr_type(
@@ -1167,10 +1234,7 @@ def _signed_comparison_target_type_at(
     source: str, index: int, name: str, vars_for_line: dict[str, str]
 ) -> str | None:
     other = _comparison_peer(_comparison_expression_at(source, index), name)
-    if other is None:
-        return None
-    other_type = infer_expr_type(other, vars_for_line)
-    return normalize_type(other_type) if _is_signed_integer_type(other_type) else None
+    return _signed_peer_type(other, vars_for_line)
 
 
 def _unsigned_comparison_target_type_at(
@@ -1294,7 +1358,11 @@ def _unsigned_external_call_arg_context(
     source: str, index: int, name: str, facts: SourceFacts, vars_for_line: dict[str, str]
 ) -> bool:
     target_type = _external_call_arg_expected_type(source, index, name, facts, vars_for_line)
-    return _is_unsigned_integer_type(target_type)
+    return _is_unsigned_integer_type(target_type) or _is_unsigned_integer_type(
+        _external_call_arg_expected_type(
+            source, index, name, facts, vars_for_line, lexical_receiver=True
+        )
+    )
 
 
 def _signed_external_call_arg_target_type(
@@ -1304,8 +1372,28 @@ def _signed_external_call_arg_target_type(
     return normalize_type(target_type) if _is_signed_integer_type(target_type) else None
 
 
+def _external_call_type_matches_binding(
+    source: str,
+    index: int,
+    name: str,
+    target_type: str,
+    facts: SourceFacts,
+    vars_for_line: dict[str, str],
+) -> bool:
+    bound_type = _external_call_arg_expected_type(
+        source, index, name, facts, vars_for_line, lexical_receiver=True
+    )
+    return bound_type is None or normalize_type(bound_type) == target_type
+
+
 def _external_call_arg_expected_type(
-    source: str, index: int, arg: str, facts: SourceFacts, vars_for_line: dict[str, str]
+    source: str,
+    index: int,
+    arg: str,
+    facts: SourceFacts,
+    vars_for_line: dict[str, str],
+    *,
+    lexical_receiver: bool = False,
 ) -> str | None:
     line_start = source.rfind("\n", 0, index) + 1
     open_index = source.rfind("(", line_start, index)
@@ -1335,9 +1423,12 @@ def _external_call_arg_expected_type(
         target_type = call_match.group("cast")
     else:
         target = call_match.group("target") or ""
-        target_type = facts.storage_vars.get(target.removeprefix("self.")) or infer_expr_type(
-            target, vars_for_line, facts
-        )
+        if lexical_receiver and target.isidentifier() and target in vars_for_line:
+            target_type = vars_for_line[target]
+        else:
+            target_type = facts.storage_vars.get(target.removeprefix("self.")) or infer_expr_type(
+                target, vars_for_line, facts
+            )
     params = facts.interface_params.get(normalize_type(target_type or ""), {}).get(
         call_match.group("method")
     )
@@ -1404,18 +1495,15 @@ def _local_expression(source: str, index: int) -> str:
     return expr[:comment_start] if comment_start is not None else expr
 
 
-def _inside_array_subscript(source: str, index: int, vars_for_line: dict[str, str]) -> bool:
+def _enclosing_subscript_root(source: str, index: int) -> str | None:
     line_start = source.rfind("\n", 0, index) + 1
     open_index = source.rfind("[", line_start, index)
     if open_index == -1:
-        return False
+        return None
     close_index = find_matching(source, open_index, "[", "]")
     if close_index is None or not (open_index < index < close_index):
-        return False
-    root = _subscript_root(source, line_start, open_index)
-    if root is None:
-        return False
-    return _subscript_expects_unsigned(root, vars_for_line)
+        return None
+    return _subscript_root(source, line_start, open_index)
 
 
 def _inside_subscript(source: str, index: int) -> bool:
@@ -1428,13 +1516,11 @@ def _inside_subscript(source: str, index: int) -> bool:
 
 
 def _subscript_index_expects_unsigned(
-    source: str, open_index: int, vars_for_line: dict[str, str]
+    source: str, open_index: int, vars_for_line: dict[str, str], facts: SourceFacts
 ) -> bool:
     line_start = source.rfind("\n", 0, open_index) + 1
     root = _subscript_root(source, line_start, open_index)
-    if root is None:
-        return False
-    return _subscript_expects_unsigned(root, vars_for_line)
+    return _subscript_expects_unsigned(root, vars_for_line, facts)
 
 
 def _subscript_root(source: str, line_start: int, open_index: int) -> str | None:
@@ -1445,12 +1531,22 @@ def _subscript_root(source: str, line_start: int, open_index: int) -> str | None
     return root_match.group(1) if root_match is not None else None
 
 
-def _subscript_expects_unsigned(root: str, vars_for_line: dict[str, str]) -> bool:
-    root_type = _root_type(root, vars_for_line)
-    key_type = indexed_key_type(root_type)
+def _subscript_expects_unsigned(
+    root: str | None, vars_for_line: dict[str, str], facts: SourceFacts | None = None
+) -> bool:
+    if root is None or not _has_unsigned_index_type(_root_type(root, vars_for_line)):
+        return False
+    if facts is None or not root.startswith("self."):
+        return True
+    storage_type = facts.storage_vars.get(root[5:])
+    return storage_type is None or _has_unsigned_index_type(storage_type)
+
+
+def _has_unsigned_index_type(type_name: str | None) -> bool:
+    key_type = indexed_key_type(type_name)
     if key_type is not None:
         return _is_unsigned_integer_type(key_type)
-    return indexed_value_type(root_type) is not None
+    return indexed_value_type(type_name) is not None
 
 
 def _root_type(

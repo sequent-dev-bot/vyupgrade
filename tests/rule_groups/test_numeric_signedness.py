@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from vyupgrade.rules import apply_rules
 
 
@@ -1247,3 +1249,146 @@ def f(x: int256) -> int256:
 
     assert "for i: uint256 in range(1, 50):" in result.source
     assert "term //= (convert(i, int256) + 1)" in result.source
+
+
+@pytest.mark.parametrize(
+    ("params", "setup", "indent"),
+    [
+        (", entries: DynArray[uint256, 2]", "", "    "),
+        ("", "    entries: uint256[2] = [1, 2]\n", "    "),
+        (", rows: uint256[2][1]", "    for entries in rows:\n", "        "),
+    ],
+    ids=["parameter", "local", "loop-target"],
+)
+def test_storage_map_and_shadowing_array_keep_distinct_types(
+    config, params: str, setup: str, indent: str
+) -> None:
+    source = f"""# @version 0.3.10
+entries: public(HashMap[int256, int256])
+
+@external
+def f(i: int256, u: uint256{params}):
+{setup}{indent}value: uint256 = entries[i]
+{indent}previous: int256 = self.entries[i]
+{indent}self.entries[convert(u, int256)] = -previous
+"""
+
+    result = apply_rules(source, config())
+
+    assert "value: uint256 = entries[convert(i, uint256)]" in result.source
+    assert "previous: int256 = self.entries[i]" in result.source
+    assert "self.entries[convert(u, int256)] = -previous" in result.source
+
+
+def test_signedness_rewrites_use_storage_destination_type(config) -> None:
+    source = """# @version 0.3.10
+signed: int256
+unsigned: uint256
+NEG: constant(int256) = -2
+POS: constant(uint256) = 2
+
+@external
+def write(signed: uint256, unsigned: int256, xs: int256[2], ys: uint256[2]):
+    self.signed = max_value(int256)
+    self.signed = NEG + 1
+    self.unsigned = POS + 1
+    for i in xs:
+        self.signed = i + 1
+    for j in ys:
+        self.unsigned = j + 1
+"""
+
+    result = apply_rules(source, config())
+
+    for assignment in (
+        "signed = max_value(int256)", "signed = NEG + 1", "signed = i + 1",
+        "unsigned = POS + 1", "unsigned = j + 1",
+    ):
+        assert f"self.{assignment}" in result.source
+
+
+def test_signedness_rewrites_use_storage_comparison_peer(config) -> None:
+    source = """# @version 0.3.10
+counter: uint256
+LIMIT: constant(uint256) = 2
+
+@external
+@view
+def f(counter: int256, values: uint256[2]):
+    for i in values:
+        assert i == self.counter
+    assert LIMIT == self.counter
+"""
+
+    result = apply_rules(source, config())
+
+    assert "assert i == self.counter" in result.source
+    assert "assert LIMIT == self.counter" in result.source
+
+
+def test_signedness_rewrites_distinguish_qualified_and_bare_arithmetic_peers(config) -> None:
+    source = """# @version 0.3.10
+counter: int256
+NEG: constant(int256) = -2
+POS: constant(int256) = 2
+
+@external
+@view
+def f(counter: uint256):
+    assert self.counter + NEG == -1
+
+@external
+@view
+def g():
+    for counter in range(3):
+        assert counter + POS == 3 or self.counter == 0
+"""
+
+    result = apply_rules(source, config())
+
+    assert "assert self.counter + NEG == -1" in result.source
+    assert "assert counter + convert(POS, uint256) == 3 or self.counter == 0" in result.source
+
+
+def test_external_call_argument_uses_shadowing_parameter_type(config) -> None:
+    source = """# @version 0.3.10
+interface SignedCounter:
+    def set_value(amount: int256) -> int256: nonpayable
+
+interface Counter:
+    def set_value(amount: uint256) -> int256: nonpayable
+
+counter: SignedCounter
+VALUE: constant(uint256) = 1
+
+@external
+def f(counter: Counter) -> int256:
+    self.counter.set_value(-1)
+    counter.set_value(VALUE)
+    result: int256 = counter.set_value(VALUE)
+    return result
+
+@external
+def g(counter: Counter, x: int256) -> int128:
+    return convert(counter.set_value(VALUE) + x, int128)
+"""
+
+    result = apply_rules(source, config())
+
+    assert "extcall self.counter.set_value(-1)" in result.source
+    assert "    extcall counter.set_value(VALUE)" in result.source
+    assert "result: int256 = extcall counter.set_value(VALUE)" in result.source
+    assert "return convert(extcall counter.set_value(VALUE) + x, int128)" in result.source
+
+
+def test_shadowed_storage_array_does_not_gain_index_operand_casts(config) -> None:
+    source = """# @version 0.3.10
+values: uint256[4]
+
+@external
+@view
+def lookup(values: int256, x: int256, y: int256) -> uint256:
+    return self.values[x - y]
+"""
+
+    assert "return self.values[x - y]" in apply_rules(source, config()).source
