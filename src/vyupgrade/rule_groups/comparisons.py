@@ -97,7 +97,8 @@ def fixed_array_empty_comparisons(
         line_no = line_number(source, match.start())
         expr = match.group("expr")
         expected_type = f"{match.group('element')}[{size}]"
-        actual_type = rule_context.facts.vars_at_line(line_no).get(expr.removeprefix("self."))
+        facts = rule_context.facts
+        actual_type = infer_expr_type(expr, facts.vars_at_line(line_no), facts, preserve_shape=True)
         if (
             actual_type is not None
             and normalize_type(actual_type) != match.group("element")

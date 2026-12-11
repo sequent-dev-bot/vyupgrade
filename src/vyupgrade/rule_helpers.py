@@ -4,7 +4,7 @@ import ast
 import re
 from pathlib import Path
 
-from .analysis import SourceFacts, indexed_value_type
+from .analysis import SourceFacts, infer_expr_type
 from .models import Config, Fix
 from .source import (
     TextEdit,
@@ -267,13 +267,10 @@ def lhs_declared_type(line: str) -> str | None:
     return match.group(1).strip() if match else None
 
 
-def lhs_assigned_type(line: str, vars_for_line: dict[str, str]) -> str | None:
+def lhs_assigned_type(line: str, vars_for_line: dict[str, str], facts: SourceFacts) -> str | None:
     match = re.match(
-        r"\s*(?:self\.)?([A-Za-z_][A-Za-z0-9_]*)(\s*\[[^=]+\])?\s*(?://=|[-+*/%]?=)", line
+        r"\s*((?:self\.)?[A-Za-z_][A-Za-z0-9_]*(?:\s*\[[^=]+\])?"
+        r"(?:\.[A-Za-z_][A-Za-z0-9_]*(?:\s*\[[^=]+\])?)*)\s*(?://=|[-+*/%]?=)",
+        line,
     )
-    if not match:
-        return None
-    type_name = vars_for_line.get(match.group(1))
-    if match.group(2):
-        return indexed_value_type(type_name)
-    return type_name
+    return infer_expr_type(match.group(1), vars_for_line, facts) if match else None

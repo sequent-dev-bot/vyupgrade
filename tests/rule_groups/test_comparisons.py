@@ -46,6 +46,23 @@ def f(values: address[2]) -> bool:
     )
 
 
+def test_fixed_array_empty_comparison_uses_storage_type(config) -> None:
+    source = """# @version 0.3.10
+values: address[2]
+
+@external
+def f(values: uint256[2]) -> bool:
+    return self.values == empty(address[2])
+"""
+
+    result = apply_rules(source, config())
+
+    assert (
+        "return (self.values[0] == empty(address) and self.values[1] == empty(address))"
+        in result.source
+    )
+
+
 def test_struct_empty_equality_expands_to_field_checks(config) -> None:
     source = """# @version 0.2.15
 struct Claim:

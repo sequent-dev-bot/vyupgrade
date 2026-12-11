@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from vyupgrade.rules import apply_rules
 
 
@@ -1069,6 +1071,71 @@ def f(addr: address, gauge_type: int128):
 
     assert "self.gauge_types_[addr] = gauge_type + 1" in result.source
     assert "convert(gauge_type, uint256)" not in result.source
+
+
+@pytest.mark.parametrize(
+    ("params", "setup", "indent"),
+    [
+        ("entries: DynArray[uint256, 2]", "", "    "),
+        ("", "    entries: uint256[2] = [1, 2]\n", "    "),
+        ("rows: uint256[2][1]", "    for entries in rows:\n", "        "),
+    ],
+    ids=["parameter", "local", "loop-target"],
+)
+def test_storage_map_and_shadowing_array_keep_distinct_types(
+    config, params: str, setup: str, indent: str
+) -> None:
+    source = f"""# @version 0.3.10
+entries: public(HashMap[int256, int256])
+
+@external
+def f(i: int256{', ' + params if params else ''}):
+{setup}{indent}value: uint256 = entries[i]
+{indent}previous: int256 = self.entries[i]
+{indent}self.entries[i] = -previous
+"""
+
+    result = apply_rules(source, config())
+
+    assert "value: uint256 = entries[convert(i, uint256)]" in result.source
+    assert "previous: int256 = self.entries[i]" in result.source
+    assert "self.entries[i] = -previous" in result.source
+
+
+def test_signed_arithmetic_uses_storage_type(config) -> None:
+    source = """# @version 0.3.10
+counter: int256
+VALUE: constant(int256) = -2
+
+@external
+def f(counter: uint256):
+    assert self.counter + VALUE == -1
+"""
+
+    result = apply_rules(source, config())
+
+    assert "assert self.counter + VALUE == -1" in result.source
+
+
+def test_external_call_argument_uses_shadowing_parameter_type(config) -> None:
+    source = """# @version 0.3.10
+interface SignedCounter:
+    def set_value(value: int256): nonpayable
+
+interface Counter:
+    def set_value(value: uint256): nonpayable
+
+counter: SignedCounter
+VALUE: constant(uint256) = 1
+
+@external
+def f(counter: Counter):
+    counter.set_value(VALUE)
+"""
+
+    result = apply_rules(source, config())
+
+    assert "extcall counter.set_value(VALUE)" in result.source
 
 
 def test_signed_negation_assigned_to_uint_is_converted(config) -> None:
