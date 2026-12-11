@@ -72,6 +72,15 @@ every other one in its uv workspace, allows it, else the oldest Python from ther
 releases crash on Python 3.14. A pragma that names no known release, or an explicit `--source-vyper`, still
 fails when the resolved compiler doesn't satisfy the pragma.
 
+For a file without a version pragma or an explicit source version,
+`[tool.poetry.dependencies]` can supply the source compiler when the project
+has no Vyper requirement in its uv-readable dependency tables. Declarations
+in those tables take precedence even when their environment markers are
+inactive. Exact pins select that compiler. Ranges support wildcards, PEP 440,
+caret and tilde constraints combined with commas. They select the newest
+known match, preferring final releases unless the range asks for a prerelease.
+A requirement that cannot be parsed or matched fails source validation.
+
 ### How it validates
 
 For each file, `vyupgrade` compiles the original under its source compiler and
