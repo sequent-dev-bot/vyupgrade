@@ -15,6 +15,7 @@ from ..analysis import (
 from ..constant_evaluation import integer_constant_values
 from ..models import Diagnostic, Fix
 from ..rule_helpers import innermost_non_overlapping as _innermost_non_overlapping
+from ..rule_helpers import literal_integer
 from ..rule_registry import Rule, RuleContext, crossing
 from ..source import (
     TextEdit,
@@ -347,20 +348,40 @@ def _unsafe_subscript_index_arguments(
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
     mask = rule_context.code_mask
-    for _match, open_index, _close, raw_args in iter_calls(source, "unsafe_sub", mask):
+    for match, open_index, close, raw_args in iter_calls(source, "unsafe_sub", mask):
         line_no = line_number(source, open_index)
         vars_for_line = facts.vars_at_line(line_no)
-        target_type = _unsigned_subscript_index_type(source, open_index, vars_for_line, facts)
-        if target_type is None:
+        container_type = _subscript_container_type(
+            source, match.start(), close + 1, vars_for_line, facts
+        )
+        key_type = indexed_key_type(container_type)
+        if key_type is None and indexed_value_type(container_type) is None:
+            continue
+        if key_type is not None and not _is_unsigned_integer_type(key_type):
             continue
         arg_spans = split_top_level_arg_spans(raw_args)
         if arg_spans is None or len(arg_spans) != 2:
             continue
-        for start, end, arg in arg_spans:
-            arg_type = infer_expr_type(arg, vars_for_line, facts)
-            if not _is_signed_integer_type(arg_type) or inside_convert_call(
-                source, open_index + 1 + start
+        arg_types = [
+            infer_expr_type(arg, vars_for_line, facts, preserve_shape=True) if not literal_integer(arg) else None
+            for _, _, arg in arg_spans
+        ]
+        unsigned_types = {typ for typ in arg_types if _is_unsigned_integer_type(typ)}
+        if not unsigned_types:
+            signed_types = {typ for typ in arg_types if _is_signed_integer_type(typ)}
+            if key_type is None or len(signed_types) != 1 or any(
+                not _is_signed_integer_type(typ) and not literal_integer(arg)
+                for (_, _, arg), typ in zip(arg_spans, arg_types, strict=True)
             ):
+                continue
+            before = source[match.start():close + 1]
+            replacement = f"convert({before}, {key_type})"
+            edits.append(TextEdit(match.start(), close + 1, replacement))
+            fixes.append(Fix("VY052", line_no, "converted signed map key", before, replacement))
+            continue
+        target_type = key_type or unsigned_types.pop()
+        for (start, end, arg), arg_type in zip(arg_spans, arg_types, strict=True):
+            if not _is_signed_integer_type(arg_type):
                 continue
             replacement = f"convert({arg.strip()}, {target_type})"
             edits.append(TextEdit(open_index + 1 + start, open_index + 1 + end, replacement))
@@ -377,26 +398,22 @@ def _unsafe_subscript_index_arguments(
     return apply_edits(source, selected_edits), selected_fixes, []
 
 
-def _unsigned_subscript_index_type(
-    source: str, index: int, vars_for_line: dict[str, str], facts: SourceFacts
+def _subscript_container_type(
+    source: str, start: int, end: int, vars_for_line: dict[str, str], facts: SourceFacts
 ) -> str | None:
-    line_start = source.rfind("\n", 0, index) + 1
-    open_index = source.rfind("[", line_start, index)
+    line_start = source.rfind("\n", 0, start) + 1
+    open_index = source.rfind("[", line_start, start)
     if open_index == -1:
         return None
     close_index = find_matching(source, open_index, "[", "]")
-    if close_index is None or not (open_index < index < close_index):
+    if close_index is None or end > close_index:
+        return None
+    if source[open_index + 1:start].strip() or source[end:close_index].strip():
         return None
     root = subscript_receiver(source, open_index)
     if root is None:
         return None
-    root_type = infer_expr_type(root, vars_for_line, facts)
-    key_type = indexed_key_type(root_type)
-    if key_type is not None:
-        return normalize_type(key_type) if _is_unsigned_integer_type(key_type) else None
-    if indexed_value_type(root_type) is not None:
-        return "uint256"
-    return None
+    return infer_expr_type(root, vars_for_line, facts, preserve_shape=True)
 
 
 RULES = (

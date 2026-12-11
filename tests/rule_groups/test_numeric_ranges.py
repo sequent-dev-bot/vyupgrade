@@ -3,6 +3,25 @@ from __future__ import annotations
 from vyupgrade.rules import apply_rules
 
 
+def test_literal_range_does_not_infer_type_from_outside_loop_code(config) -> None:
+    source = """# @version 0.3.10
+limit: uint8
+
+@external
+def f():
+    for i in range(300):
+        # assert i == self.limit
+        pass
+
+@external
+def g(i: uint8):
+    assert i == self.limit
+"""
+    result = apply_rules(source, config())
+    assert "for i: uint256 in range(300):" in result.source
+
+
+
 def test_array_loop_type_inference(config) -> None:
     source = """# @version 0.3.10
 @external

@@ -98,7 +98,7 @@ def integer_expression_type(
     literals adapt), so arithmetic has the type its typed operands agree on.
     """
     expr = _strip_parens(expr.strip())
-    inferred = infer_expr_type(expr, vars_for_line, facts)
+    inferred = infer_expr_type(expr, vars_for_line, facts, preserve_shape=True)
     if is_integer_type(inferred):
         return normalize_type(inferred)
     operands = _arithmetic_operands(expr)

@@ -32,7 +32,11 @@ INTERFACE_RE = re.compile(r"^interface\s+([A-Za-z_][A-Za-z0-9_]*)(?:\([^)]*\))?[
 STRUCT_RE = re.compile(r"^struct\s+([A-Za-z_][A-Za-z0-9_]*):\s*$")
 FLAG_RE = re.compile(r"^(?:enum|flag)\s+([A-Za-z_][A-Za-z0-9_]*):\s*$")
 TYPE_WRAPPER_RE = re.compile(r"(?:public|constant|immutable)\((.+)\)$")
-NAME_REFERENCE_PATTERN = r"[A-Za-z_][A-Za-z0-9_]*(?:[ \t]*\.[ \t]*[A-Za-z_][A-Za-z0-9_]*)*"
+_IDENTIFIER_PATTERN = r"[A-Za-z_][A-Za-z0-9_]*"
+ATTRIBUTE_SEPARATOR_PATTERN = r"[ \t]*\.[ \t]*"
+NAME_REFERENCE_PATTERN = rf"{_IDENTIFIER_PATTERN}(?:{ATTRIBUTE_SEPARATOR_PATTERN}{_IDENTIFIER_PATTERN})*"
+_INDEXED_NAME_PATTERN = rf"{_IDENTIFIER_PATTERN}(?:\s*\[[^\]\n]+\])*"
+INDEXED_REFERENCE_PATTERN = rf"{_INDEXED_NAME_PATTERN}(?:{ATTRIBUTE_SEPARATOR_PATTERN}{_INDEXED_NAME_PATTERN})*"
 
 
 @dataclass(frozen=True, slots=True)
@@ -561,7 +565,9 @@ def _infer_external_call_type(
 ) -> str | None:
     expr = re.sub(r"^(?:staticcall|extcall)\s+", "", expr.strip())
     match = re.fullmatch(
-        r"(?:(?P<cast>[A-Za-z_][A-Za-z0-9_]*)\s*\(.+\)|(?P<target>(?:self\.)?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])*(?:\.[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])*)*))\.(?P<method>[A-Za-z_][A-Za-z0-9_]*)\s*\(.*\)",
+        rf"(?:(?P<cast>{_IDENTIFIER_PATTERN})\s*\(.+\)|"
+        rf"(?P<target>{INDEXED_REFERENCE_PATTERN})){ATTRIBUTE_SEPARATOR_PATTERN}"
+        rf"(?P<method>{_IDENTIFIER_PATTERN})\s*\(.*\)",
         expr,
         re.DOTALL,
     )
@@ -577,7 +583,11 @@ def _infer_external_call_type(
 
 
 def _infer_internal_call_type(expr: str, facts: SourceFacts) -> str | None:
-    match = re.fullmatch(r"(?:self\.)?([A-Za-z_][A-Za-z0-9_]*)\s*\(.*\)", expr, re.DOTALL)
+    match = re.fullmatch(
+        rf"(?:self{ATTRIBUTE_SEPARATOR_PATTERN})?({_IDENTIFIER_PATTERN})\s*\(.*\)",
+        expr,
+        re.DOTALL,
+    )
     if not match:
         return None
     return facts.function_return_names.get(match.group(1))
@@ -596,6 +606,7 @@ def _infer_attribute_type(
     if "." not in expr:
         return None
     base, field_name = expr.rsplit(".", 1)
+    field_name = field_name.lstrip(" \t")
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", field_name):
         return None
     base_type = infer_expr_type(base, vars_for_line, facts)

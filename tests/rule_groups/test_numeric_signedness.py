@@ -5,6 +5,68 @@ import pytest
 from vyupgrade.rules import apply_rules
 
 
+def test_signed_storage_array_index_keeps_signed_arithmetic(config) -> None:
+    source = """# @version 0.3.10
+values: uint256[4]
+
+@external
+def f(values: int256) -> uint256:
+    x: int256 = -1
+    y: int256 = -2
+    return self.values[x - y]
+"""
+    result = apply_rules(source, config())
+    assert "return self.values[x - y]" in result.source
+
+
+def test_array_argument_is_not_unsigned_scalar_evidence(config) -> None:
+    source = """# @version 0.3.10
+C: constant(int256) = -2
+
+@internal
+def signed(values: uint256[2]) -> int256:
+    return convert(values[0], int256)
+
+@external
+def f(values: uint256[2]) -> int128:
+    return convert(C + self.signed(values), int128)
+"""
+    result = apply_rules(source, config())
+    assert "return convert(C + self.signed(values), int128)" in result.source
+
+
+def test_external_call_argument_uses_spaced_storage_receiver(config) -> None:
+    source = """# @version 0.3.10
+interface SignedCounter:
+    def set_value(value: int256): nonpayable
+
+interface Counter:
+    def set_value(value: uint256): nonpayable
+
+counter: Counter
+VALUE: constant(uint256) = 1
+
+@external
+def f(counter: SignedCounter):
+    self . counter.set_value(VALUE)
+"""
+    result = apply_rules(source, config(select=frozenset({"VY052"})))
+    assert "self . counter.set_value(VALUE)" in result.source
+
+
+def test_unsafe_sub_uses_narrow_storage_map_key_type(config) -> None:
+    source = """# @version 0.3.10
+values: HashMap[uint8, uint256]
+
+@external
+def f(i: int8) -> uint256:
+    return self.values[unsafe_sub(i, 1)]
+"""
+    result = apply_rules(source, config())
+    assert "self.values[convert(unsafe_sub(i, 1), uint8)]" in result.source
+
+
+
 def test_mixed_signedness_rewrite_ignores_docstrings(config) -> None:
     source = '''# @version 0.3.10
 SIGNED: constant(int128) = 1
@@ -135,7 +197,7 @@ def f(flag: int128, end: uint256) -> bool:
     assert "convert(PROXY_SLASH, uint256)" not in result.source
 
 
-def test_signed_loop_index_converted_in_uint_index_arithmetic(config) -> None:
+def test_signed_loop_index_converted_only_when_used_as_a_bare_index(config) -> None:
     source = """# @version 0.2.8
 MAX_COIN: constant(int128) = 1
 BASE_N_COINS: constant(int128) = 3
@@ -152,7 +214,7 @@ def f(amounts: uint256[4]) -> uint256[3]:
 
     assert (
         "base_amounts[convert(i, uint256)] = "
-        "amounts[convert(i, uint256) + convert(MAX_COIN, uint256)]"
+        "amounts[i + MAX_COIN]"
     ) in result.source
 
 
@@ -852,7 +914,7 @@ def f(pool: address, amount: uint256, i: uint256) -> uint256:
     ) in result.source
 
 
-def test_signed_cast_removed_from_unsigned_subscript_arithmetic(config) -> None:
+def test_signed_cast_kept_in_signed_subscript_arithmetic(config) -> None:
     source = """# @version 0.2.16
 MAX_COIN: constant(uint256) = 1
 BASE_N_COINS: constant(uint256) = 2
@@ -865,10 +927,10 @@ def f(i: int128) -> address:
 
     result = apply_rules(source, config())
 
-    assert "base_coins[convert(i, uint256) - MAX_COIN]" in result.source
+    assert "base_coins[i - convert(MAX_COIN, int128)]" in result.source
 
 
-def test_signed_literal_cast_removed_from_unsigned_subscript_arithmetic(config) -> None:
+def test_signed_literal_cast_kept_in_signed_subscript_arithmetic(config) -> None:
     source = """# @version 0.2.16
 MAX_DISCOUNTS: constant(int8) = 10
 
@@ -885,10 +947,10 @@ def f():
 
     result = apply_rules(source, config())
 
-    assert "self.discounts[convert(i, uint256) - 1]" in result.source
+    assert "self.discounts[i - convert(1, int8)]" in result.source
 
 
-def test_unsigned_expression_cast_removed_from_unsigned_subscript_arithmetic(config) -> None:
+def test_signed_cast_of_unsigned_arithmetic_kept_in_signed_index(config) -> None:
     source = """# @version 0.3.10
 META_N_COINS: constant(uint256) = 2
 MAX_COINS: constant(uint256) = 8
@@ -901,7 +963,7 @@ def f(i: int128) -> address:
 
     result = apply_rules(source, config())
 
-    assert "base_coins[convert(i, uint256) - (META_N_COINS - 1)]" in result.source
+    assert "base_coins[i - convert(META_N_COINS - 1, int128)]" in result.source
 
 
 def test_signed_constant_casted_in_unsigned_subscript_arithmetic(config) -> None:
@@ -1041,7 +1103,7 @@ def wad_exp(r: int256, k: int256) -> int256:
     ) in result.source
 
 
-def test_signed_loop_index_casted_in_unsigned_subscript_arithmetic(config) -> None:
+def test_signed_loop_index_keeps_signed_subscript_arithmetic(config) -> None:
     source = """# @version 0.2.16
 N_COINS: constant(int128) = 2
 
@@ -1055,7 +1117,7 @@ def f(dx: uint256) -> uint256[N_COINS]:
 
     result = apply_rules(source, config())
 
-    assert "amounts[convert(i, uint256) - (convert(N_COINS, uint256) - 1)] = dx" in result.source
+    assert "amounts[i - (N_COINS - 1)] = dx" in result.source
 
 
 def test_signed_assignment_after_subscript_is_not_treated_as_index_context(config) -> None:
@@ -1230,7 +1292,7 @@ def f(amounts: uint256[N_COINS], deposit: bool):
     assert "for k: uint256 in range(convert(N_COINS, uint256)-1, bound=2):" in result.source
 
 
-def test_unsafe_sub_array_index_operands_cast_to_unsigned_context(config) -> None:
+def test_unsafe_sub_array_index_keeps_signed_operands(config) -> None:
     source = """# @version 0.3.10
 MAX_TICKS: constant(int256) = 5
 MAX_TICKS_UINT: constant(uint256) = 5
@@ -1249,7 +1311,7 @@ def f(n_diff: int256) -> uint256:
 
     result = apply_rules(source, config())
 
-    assert "out.ticks_in[unsafe_sub(convert(n_diff, uint256), convert(k, uint256))]" in result.source
+    assert "out.ticks_in[unsafe_sub(n_diff, k)]" in result.source
 
 
 def test_signed_loop_type_is_not_overwritten_by_later_loop_same_name(config) -> None:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 
 from ..analysis import (
+    ATTRIBUTE_SEPARATOR_PATTERN,
     NAME_REFERENCE_PATTERN,
     SourceFacts,
     infer_expr_type,
@@ -29,7 +30,11 @@ from ..source import (
     split_top_level_args,
     span_is_code,
 )
-from .numeric_shift import constant_shift_replacement, runtime_shift_replacement
+from .numeric_shift import (
+    constant_shift_replacement,
+    integer_expression_type,
+    runtime_shift_replacement,
+)
 from .numeric_types import (
     is_signed_integer_type as _is_signed_integer_type,
 )
@@ -54,35 +59,8 @@ def _integer_division(
         line = source[line_start:line_end]
         if re.match(r"\s*(?:from|import)\b", line):
             continue
-        left = _read_left_operand(source, match.start())
-        right = _read_right_operand(source, match.end())
         vars_for_line = facts.vars_at_line(line_number(source, match.start()))
-        left_type = infer_expr_type(left, vars_for_line, facts)
-        right_type = infer_expr_type(right, vars_for_line, facts)
-        slash_col = match.start() - line_start
-        left_is_integer = is_integer_type(left_type) or _integerish_expression(
-            left, vars_for_line, facts
-        )
-        right_is_integer = is_integer_type(right_type) or _integerish_expression(
-            right, vars_for_line, facts
-        )
-        if (
-            (left_is_integer and right_is_integer)
-            or (
-                _integerish_expression(line[:slash_col], vars_for_line, facts)
-                and _integerish_expression(line[slash_col + 1 :], vars_for_line, facts)
-            )
-            or (
-                _integerish_expression(line[slash_col + 1 :], vars_for_line, facts)
-                and _multiline_integer_division_context(source, line_start)
-            )
-            or _multiline_integer_division_assignment_context(source, line_start, vars_for_line, facts)
-            or (
-                _integerish_expression(line[slash_col + 1 :], vars_for_line, facts)
-                and line.lstrip().startswith("assert ")
-                and "decimal" not in line
-            )
-        ):
+        if _is_integer_division(source, line, line_start, match.start(), vars_for_line, facts):
             if not rule_context.is_enabled("VY050"):
                 continue
             edits.append(TextEdit(match.start(), match.end(), "//"))
@@ -105,6 +83,36 @@ def _integer_division(
                     )
                 )
     return apply_edits(source, edits), fixes, diagnostics
+
+
+def _is_integer_division(
+    source: str, line: str, line_start: int, slash: int,
+    vars_for_line: dict[str, str], facts: SourceFacts,
+) -> bool:
+    if line.split("#", 1)[0].strip() == "/":
+        left = source[:line_start].rstrip().rsplit("\n", 1)[-1].split("#", 1)[0].strip()
+        right = source[line_start + len(line):].lstrip().split("\n", 1)[0].split("#", 1)[0]
+        return all(
+            integer_expression_type(operand, vars_for_line, facts) is not None
+            for operand in (left, right.strip().rstrip(","))
+        )
+
+    left = _read_left_operand(source, slash)
+    right = _read_right_operand(source, slash + 1)
+    left_type = infer_expr_type(left, vars_for_line, facts, preserve_shape=True)
+    right_type = infer_expr_type(right, vars_for_line, facts, preserve_shape=True)
+    if left_type == "decimal" or right_type == "decimal":
+        return False
+    left_is_integer = is_integer_type(left_type) or _integerish_expression(left, vars_for_line, facts)
+    right_is_integer = is_integer_type(right_type) or _integerish_expression(right, vars_for_line, facts)
+    if left_is_integer and right_is_integer:
+        return True
+    slash_col = slash - line_start
+    return _integerish_expression(line[slash_col + 1:], vars_for_line, facts) and (
+        _integerish_expression(line[:slash_col], vars_for_line, facts)
+        or _multiline_integer_division_context(source, line_start)
+        or (line.lstrip().startswith("assert ") and "decimal" not in line)
+    )
 
 
 def _sqrt(rule_context: RuleContext) -> tuple[str, list[Fix], list[Diagnostic]]:
@@ -217,7 +225,7 @@ def _read_left_operand(source: str, index: int) -> str:
         open_index = _find_matching_open(source, i)
         if open_index is not None:
             start = _read_indexed_expression_start(source, open_index)
-            if start < open_index and source[start] == ".":
+            if source[start:open_index].lstrip().startswith("."):
                 target = _read_left_operand(source, start)
                 return f"{target}{source[start : i + 1]}"
             if start < open_index:
@@ -228,17 +236,21 @@ def _read_left_operand(source: str, index: int) -> str:
         if open_index is not None:
             start = _read_indexed_expression_start(source, open_index)
             return source[start : i + 1]
-    end = i + 1
-    while i >= 0 and re.match(r"[A-Za-z0-9_.$]", source[i]):
-        i -= 1
-    return source[i + 1 : end]
+    return source[_read_indexed_expression_start(source, i + 1) : i + 1]
+
+
+_OPERAND_SEGMENT = re.compile(r"[A-Za-z0-9_$]+")
+_ATTRIBUTE_SEPARATOR = re.compile(ATTRIBUTE_SEPARATOR_PATTERN)
 
 
 def _read_indexed_expression_start(source: str, open_index: int) -> int:
-    i = open_index - 1
-    while i >= 0 and re.match(r"[A-Za-z0-9_.$]", source[i]):
-        i -= 1
-    return i + 1
+    line_start = source.rfind("\n", 0, open_index) + 1
+    match = re.search(
+        rf"(?:{ATTRIBUTE_SEPARATOR_PATTERN})?{_OPERAND_SEGMENT.pattern}"
+        rf"(?:{ATTRIBUTE_SEPARATOR_PATTERN}{_OPERAND_SEGMENT.pattern})*$",
+        source[line_start:open_index],
+    )
+    return line_start + match.start() if match is not None else open_index
 
 
 def _read_right_operand(source: str, index: int) -> str:
@@ -257,10 +269,9 @@ def _read_right_operand(source: str, index: int) -> str:
 def _read_chained_expression_end(source: str, index: int) -> int:
     i = index
     while i < len(source):
-        start = i
-        continue_chain = False
-        while i < len(source) and re.match(r"[A-Za-z0-9_.$]", source[i]):
-            i += 1
+        name = _OPERAND_SEGMENT.match(source, i)
+        if name is not None:
+            i = name.end()
         while i < len(source) and source[i] in "([":
             close = (
                 find_matching(source, i)
@@ -270,14 +281,10 @@ def _read_chained_expression_end(source: str, index: int) -> int:
             if close is None:
                 return i
             i = close + 1
-            if i < len(source) and source[i] == ".":
-                i += 1
-                continue_chain = True
-                break
-        if continue_chain:
-            continue
-        if i == start or (i < len(source) and source[i] not in "([."):
+        dot = _ATTRIBUTE_SEPARATOR.match(source, i)
+        if dot is None:
             return i
+        i = dot.end()
     return i
 
 
@@ -374,29 +381,6 @@ def _multiline_integer_division_context(source: str, line_start: int) -> bool:
     if re.search(r"\bdecimal\b|\d+\.\d+", block):
         return False
     return bool(re.search(r"return\s*\($|:\s*u?int(?:\d+)?\s*=\s*\($", block, re.MULTILINE))
-
-
-def _multiline_integer_division_assignment_context(
-    source: str, line_start: int, vars_for_line: dict[str, str], facts: SourceFacts
-) -> bool:
-    line_end = source.find("\n", line_start)
-    if line_end == -1:
-        line_end = len(source)
-    if source[line_start:line_end].strip() != "/":
-        return False
-    prefix = source[:line_start].splitlines()[-8:]
-    block = "\n".join(prefix)
-    if re.search(r"\bdecimal\b|\d+\.\d+", block):
-        return False
-    for line in reversed(prefix):
-        match = re.match(
-            rf"\s*({NAME_REFERENCE_PATTERN}(?:\s*\[[^\]]+\])?)\s*=\s*\(\s*$", line
-        )
-        if match is None:
-            continue
-        target_type = infer_expr_type(match.group(1), vars_for_line, facts)
-        return is_integer_type(target_type)
-    return False
 
 
 def _replace_builtin_call(

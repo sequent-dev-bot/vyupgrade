@@ -3,6 +3,25 @@ from __future__ import annotations
 from vyupgrade.rules import apply_rules
 
 
+def test_empty_comparisons_do_not_rewrite_a_field_suffix(config) -> None:
+    source = """# @version 0.3.10
+struct Claim:
+    claim_address: address
+
+struct Row:
+    values: address[2]
+    claim: Claim
+
+@external
+def f(rows: Row[2], claim: Claim, i: uint256) -> bool:
+    return rows[i] . values == empty(address[2]) and rows[i] . claim == empty(Claim)
+"""
+    result = apply_rules(source, config())
+    assert "rows[i] . values == empty(address[2])" in result.source
+    assert "rows[i] . claim == empty(Claim)" in result.source
+
+
+
 def test_not_in_comparator_rewrites_when_crossing_0_2_8(config) -> None:
     source = """# @version 0.2.7
 @external

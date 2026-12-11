@@ -4,6 +4,7 @@ import re
 
 from ..analysis import NAME_REFERENCE_PATTERN, infer_expr_type, normalize_type
 from ..models import Diagnostic, Fix
+from ..rule_helpers import is_attribute_name
 from ..rule_registry import Rule, RuleContext, crossing
 from ..source import TextEdit, apply_edits, code_identifiers, line_number, span_is_code
 
@@ -91,6 +92,8 @@ def fixed_array_empty_comparisons(
     for match in pattern.finditer(source):
         if not span_is_code(mask, match.start(), match.end()):
             continue
+        if is_attribute_name(source, match.start()):
+            continue
         size = int(match.group("size"))
         if not (0 < size <= 16):
             continue
@@ -136,6 +139,8 @@ def struct_empty_comparisons(
     )
     for match in pattern.finditer(source):
         if not span_is_code(mask, match.start(), match.end()):
+            continue
+        if is_attribute_name(source, match.start()):
             continue
         struct_name = match.group("struct")
         struct_fields = rule_context.facts.struct_fields.get(struct_name)

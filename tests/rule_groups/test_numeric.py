@@ -3,6 +3,45 @@ from __future__ import annotations
 from vyupgrade.rules import apply_rules
 
 
+def test_lone_division_operator_uses_operands_inside_convert(config) -> None:
+    source = """# @version 0.3.10
+amount: uint256
+numerator: decimal
+divisor: decimal
+
+@external
+def f(amount: decimal):
+
+
+
+
+
+    self.amount = (
+        convert(
+            self.numerator
+            /
+            self.divisor,
+            uint256
+        )
+    )
+"""
+    result = apply_rules(source, config())
+    assert "            /\n" in result.source
+
+
+def test_division_uses_spaced_indexed_storage_operands(config) -> None:
+    source = """# @version 0.3.10
+values: HashMap[int256, uint256]
+
+@external
+def f(i: int256) -> uint256:
+    return self . values[i] / self . values[i]
+"""
+    result = apply_rules(source, config())
+    assert "return self . values[i] // self . values[i]" in result.source
+
+
+
 def test_isqrt_moves_to_math_for_0_5_alpha_target(config) -> None:
     source = """#pragma version 0.4.3
 @external

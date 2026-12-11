@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 
 from ..analysis import (
+    ATTRIBUTE_SEPARATOR_PATTERN,
+    INDEXED_REFERENCE_PATTERN,
     NAME_REFERENCE_PATTERN,
     SourceFacts,
     infer_expr_type,
@@ -16,6 +18,7 @@ from ..constant_evaluation import integer_constant_values
 from ..models import Diagnostic, Fix
 from ..rule_helpers import (
     innermost_non_overlapping as _innermost_non_overlapping,
+    is_attribute_name,
     lhs_assigned_type as _lhs_assigned_type,
     lhs_declared_type as _lhs_declared_type,
 )
@@ -32,6 +35,7 @@ from ..source import (
     span_is_code,
 )
 from .numeric_casts import inside_convert_call
+from .numeric_shift import integer_expression_type
 from .numeric_types import (
     is_signed_integer_type as _is_signed_integer_type,
     is_unsigned_integer_type as _is_unsigned_integer_type,
@@ -143,6 +147,7 @@ def _mixed_signed_unsigned_arithmetic(
                     or inside_convert_call(source, start)
                     or _inside_loop_declaration(source, start, end)
                     or _inside_range_header(source, start)
+                    or _inside_named_subscript(source, start)
                     # VY111 preserves the signed amount expression, including its
                     # checked arithmetic and conversions, before choosing direction.
                     or _inside_shift_amount(source, start)
@@ -160,8 +165,6 @@ def _mixed_signed_unsigned_arithmetic(
                     or _signed_external_call_arg_target_type(
                         source, start, name, facts, vars_for_line
                     )
-                    is not None
-                    or _signed_subscript_key_target_type(source, start, name, vars_for_line, facts)
                     is not None
                     or (
                         comparison_target is None
@@ -291,6 +294,7 @@ def _mixed_signed_unsigned_arithmetic(
                     or _inside_loop_declaration(source, start, end)
                     or _inside_range_header(source, start)
                     or _inside_type_subscript(source, start)
+                    or _inside_named_subscript(source, start)
                     or (_is_unsigned_integer_type(lhs_type) and call_target is None)
                     or (_unsigned_internal_call_arg_context(source, start, facts) and call_target is None)
                     or (
@@ -432,7 +436,11 @@ def _mixed_signed_unsigned_arithmetic(
         index_expects_unsigned = _subscript_index_expects_unsigned(
             source, bracket.start(), vars_for_line, facts
         )
-        if not (_has_unsigned_context(expr, vars_for_line, facts) or index_expects_unsigned):
+        if (
+            not index_expects_unsigned
+            or _is_signed_compound_index(expr, vars_for_line, facts)
+            or re.match(r"\s*unsafe_sub\s*\(", expr)
+        ):
             continue
         for name, type_name in sorted(
             vars_for_line.items(), key=lambda item: len(item[0]), reverse=True
@@ -712,6 +720,8 @@ def _unsigned_subscript_signed_convert_casts(
             continue
         expr_start = bracket.end()
         expr = source[expr_start:close]
+        if _is_signed_compound_index(expr, vars_for_line, facts):
+            continue
         for match in re.finditer(r"\bconvert\s*\(", expr):
             absolute_start = expr_start + match.start()
             absolute_open = expr_start + match.end() - 1
@@ -742,6 +752,14 @@ def _unsigned_subscript_signed_convert_casts(
                 )
             )
     return edits, fixes
+
+
+def _is_signed_compound_index(
+    expr: str, vars_for_line: dict[str, str], facts: SourceFacts
+) -> bool:
+    if re.fullmatch(NAME_REFERENCE_PATTERN, expr.strip()):
+        return False
+    return _is_signed_integer_type(integer_expression_type(expr, vars_for_line, facts))
 
 
 def _nonnegative_integer_literal(expr: str) -> bool:
@@ -997,8 +1015,6 @@ def _signed_name_has_unsigned_context(
         return False
     if _is_unsigned_integer_type(lhs_type):
         return True
-    if _inside_array_subscript(source, index, vars_for_line, facts):
-        return True
     return _has_unsigned_context(
         _local_expression(source, index), vars_for_line, facts
     ) or _enclosing_argument_has_unsigned_context(source, index, vars_for_line, facts)
@@ -1013,7 +1029,9 @@ def _has_unsigned_context(line: str, vars_for_line: dict[str, str], facts: Sourc
     ):
         return True
     for name in re.findall(rf"\b{NAME_REFERENCE_PATTERN}", line):
-        if _is_unsigned_integer_type(infer_expr_type(name, vars_for_line, facts)):
+        if _is_unsigned_integer_type(
+            infer_expr_type(name, vars_for_line, facts, preserve_shape=True)
+        ):
             return True
     return False
 
@@ -1313,10 +1331,12 @@ def _external_call_arg_expected_type(
         return None
     prefix = source[line_start:open_index]
     call_match = re.search(
-        r"(?:\b(?:staticcall|extcall)\s+)?(?:(?P<cast>[A-Za-z_][A-Za-z0-9_]*)\s*\([^()\n]*\)|(?P<target>(?:self\.)?[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?))\.(?P<method>[A-Za-z_][A-Za-z0-9_]*)\s*$",
+        rf"(?<![\w.])(?:(?P<cast>[A-Za-z_][A-Za-z0-9_]*)\s*\([^()\n]*\)|"
+        rf"(?P<target>{INDEXED_REFERENCE_PATTERN})){ATTRIBUTE_SEPARATOR_PATTERN}"
+        r"(?P<method>[A-Za-z_][A-Za-z0-9_]*)\s*$",
         prefix,
     )
-    if call_match is None:
+    if call_match is None or is_attribute_name(prefix, call_match.start()):
         return None
     if call_match.group("cast"):
         target_type = call_match.group("cast")
@@ -1409,6 +1429,13 @@ def _inside_subscript(source: str, index: int) -> bool:
         return False
     close_index = find_matching(source, open_index, "[", "]")
     return close_index is not None and open_index < index < close_index
+
+
+def _inside_named_subscript(source: str, index: int) -> bool:
+    if not _inside_subscript(source, index):
+        return False
+    open_index = source.rfind("[", 0, index)
+    return subscript_receiver(source, open_index) is not None
 
 
 def _subscript_index_expects_unsigned(

@@ -2,20 +2,17 @@ from __future__ import annotations
 
 import re
 
-from ..analysis import SourceFacts
+from ..analysis import ATTRIBUTE_SEPARATOR_PATTERN, INDEXED_REFERENCE_PATTERN, SourceFacts
+from ..rule_helpers import is_attribute_name
 from ..source import code_mask, find_matching, span_is_code
 
 
 def external_call_matches(
     source: str, facts: SourceFacts
 ) -> list[tuple[int, int, str, str, str | None]]:
-    target_expr = (
-        r"(?:self\.)?[A-Za-z_][A-Za-z0-9_]*"
-        r"(?:\[[^\]\n]+\])?"
-        r"(?:\.[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]\n]+\])?)*"
-    )
     variable_call_re = re.compile(
-        rf"(?<![\w.])(?P<target>{target_expr})\.(?P<method>[A-Za-z_][A-Za-z0-9_]*)\s*\("
+        rf"(?<![\w.])(?P<target>{INDEXED_REFERENCE_PATTERN}){ATTRIBUTE_SEPARATOR_PATTERN}"
+        r"(?P<method>[A-Za-z_][A-Za-z0-9_]*)\s*\("
     )
     matches: list[tuple[int, int, str, str, str | None]] = []
     matches.extend(_interface_cast_call_matches(source, facts.interfaces))
@@ -25,6 +22,7 @@ def external_call_matches(
     matches.extend(
         (match.start(), match.end(), match.group("target"), match.group("method"), None)
         for match in variable_call_re.finditer(source)
+        if not is_attribute_name(source, match.start())
     )
     # Matches ending at the same `.method(` describe one call. Keep the widest
     # receiver: in `ERC20(token).decimals()` the cast's argument list

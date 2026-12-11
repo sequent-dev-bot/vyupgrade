@@ -14,12 +14,14 @@ from ..analysis import (
 from ..constant_evaluation import eval_integer_constant_expr, integer_constant_values
 from ..models import Diagnostic, Fix
 from ..rule_helpers import (
+    is_attribute_name,
     line_match_starts_outside_string as _line_match_starts_outside_string,
     literal_integer as _literal_integer,
 )
 from ..rule_registry import Rule, RuleContext, crossing
 from ..source import (
     TextEdit,
+    code_mask,
     apply_edits,
     find_matching,
     line_number,
@@ -70,11 +72,13 @@ def _typed_range_loops(rule_context: RuleContext) -> tuple[str, list[Fix], list[
             continue
         if var_type == "uint256" and _range_iterable_has_literal_bounds(iterable):
             var_type = _narrow_unsigned_range_loop_operand_type(
-                source[match.end() :], match.group(2), vars_for_line, facts
+                _loop_body(source, match.end(), len(match.group(1))),
+                match.group(2), vars_for_line, facts,
             ) or var_type
         if var_type == "int256" and _range_iterable_has_leading_negative_start(iterable):
             var_type = _negative_range_loop_operand_type(
-                source[match.end() :], match.group(2), vars_for_line, facts
+                _loop_body(source, match.end(), len(match.group(1))),
+                match.group(2), vars_for_line, facts,
             ) or var_type
         before = match.group(0)
         after = f"{match.group(1)}for {match.group(2)}: {var_type} in {annotated_iterable}:"
@@ -168,7 +172,8 @@ def _signed_negative_range_bounds(
         )
         target_type = (
             _negative_range_loop_operand_type(
-                source[close:], loop_var_match.group(1), vars_for_line, facts
+                _loop_body(source, close, _line_indent(source[line_start:match.start()])),
+                loop_var_match.group(1), vars_for_line, facts,
             )
             if loop_var_match is not None
             else None
@@ -573,6 +578,14 @@ def _block_end(lines: list[str], start: int, parent_indent: int) -> int:
     return len(lines)
 
 
+def _loop_body(source: str, header_end: int, indent: int) -> str:
+    line_end = source.find("\n", header_end)
+    if line_end == -1:
+        return ""
+    lines = source[line_end + 1:].splitlines(keepends=True)
+    return "".join(lines[:_block_end(lines, 0, indent)])
+
+
 def _block_contains_comment(lines: list[str], start: int, end: int) -> bool:
     return any("#" in lines[index] for index in range(start, min(end, len(lines))))
 
@@ -754,7 +767,7 @@ def _narrow_unsigned_range_loop_operand_type(
 
 
 def _is_narrow_unsigned_integer_type(type_name: str) -> bool:
-    match = re.fullmatch(r"uint(\d+)", normalize_type(type_name))
+    match = re.fullmatch(r"uint(\d+)", type_name)
     return match is not None and int(match.group(1)) < 256
 
 
@@ -777,12 +790,14 @@ def _range_loop_peer_types(
     variable = re.escape(loop_var)
     peer = NAME_REFERENCE_PATTERN
     separator = rf"[ \t]*(?:{operator})[ \t]*"
+    mask = code_mask(source)
     return {
-        normalize_type(infer_expr_type(left or right, vars_for_line, facts) or "")
-        for left, right in re.findall(
-            rf"(?<![\w.])(?:{variable}{separator}({peer})|({peer}){separator}{variable})(?![\w.])",
+        infer_expr_type(match.group(1) or match.group(2), vars_for_line, facts, preserve_shape=True) or ""
+        for match in re.finditer(
+            rf"(?<![\w.])(?:{variable}{separator}({peer})|({peer}){separator}{variable})(?![\w.]|[ \t]*\.)",
             source,
         )
+        if span_is_code(mask, match.start(), match.end()) and not is_attribute_name(source, match.start())
     }
 
 
