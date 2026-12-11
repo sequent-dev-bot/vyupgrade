@@ -285,7 +285,9 @@ def _mixed_signed_unsigned_arithmetic(
                 replacement = literal or f"convert({name}, {target_type})"
                 edits.append(TextEdit(start, end, replacement))
                 if (
-                    not _comparison_type_matches_storage(direct_peer, comparison_target, facts)
+                    not _comparison_type_matches_storage(
+                        direct_peer, comparison_target, vars_for_line, facts
+                    )
                     or (
                         comparison_target is None
                         and unsigned_comparison_target is None
@@ -369,7 +371,8 @@ def _mixed_signed_unsigned_arithmetic(
                 edits.append(TextEdit(start, end, replacement))
                 if (
                     not _comparison_type_matches_storage(
-                        _comparison_peer(comparison_expr, name), comparison_target, facts
+                        _comparison_peer(comparison_expr, name), comparison_target,
+                        vars_for_line, facts,
                     )
                     or (
                         comparison_target is None
@@ -1174,12 +1177,19 @@ def _signed_peer_type(peer: str | None, vars_for_line: dict[str, str]) -> str | 
 
 
 def _comparison_type_matches_storage(
-    peer: str | None, type_name: str | None, facts: SourceFacts
+    peer: str | None,
+    type_name: str | None,
+    vars_for_line: dict[str, str],
+    facts: SourceFacts,
 ) -> bool:
     if peer is None or type_name is None:
         return True
-    reference = _strip_comparison_wrappers(peer)
-    storage_type = facts.storage_vars.get(reference[5:]) if reference.startswith("self.") else None
+    if not any(
+        name in facts.storage_vars and facts.storage_vars[name] != vars_for_line.get(name)
+        for name in re.findall(r"\bself\.([A-Za-z_][A-Za-z0-9_]*)\b", peer)
+    ):
+        return True
+    storage_type = infer_expr_type(peer, vars_for_line, facts)
     return storage_type is None or normalize_type(storage_type) == type_name
 
 

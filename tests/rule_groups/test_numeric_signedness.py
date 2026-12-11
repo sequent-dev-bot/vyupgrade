@@ -1321,12 +1321,16 @@ LIMIT: constant(uint256) = 2
 def f(counter: int256, values: uint256[2]):
     for i in values:
         assert i == self.counter
+        assert i == min(self.counter, 1)
+        assert i == max(self.counter, self.counter)
     assert LIMIT == self.counter
 """
 
     result = apply_rules(source, config())
 
     assert "assert i == self.counter" in result.source
+    assert "assert i == min(self.counter, 1)" in result.source
+    assert "assert i == max(self.counter, self.counter)" in result.source
     assert "assert LIMIT == self.counter" in result.source
 
 
