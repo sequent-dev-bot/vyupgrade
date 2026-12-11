@@ -38,11 +38,16 @@ class _FlagMemberList:
     replacement: str
 
 
+def _qualified_storage_types(facts: SourceFacts) -> dict[str, str]:
+    return {f"self.{name}": type_name for name, type_name in facts.storage_vars.items()}
+
+
 def _typed_range_loops(rule_context: RuleContext) -> tuple[str, list[Fix], list[Diagnostic]]:
     source = rule_context.source
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
     facts = rule_context.facts
+    qualified_types = _qualified_storage_types(facts)
     mask = rule_context.code_mask
     flag_member_values = _flag_or_enum_member_values(source)
     pattern = re.compile(
@@ -63,17 +68,17 @@ def _typed_range_loops(rule_context: RuleContext) -> tuple[str, list[Fix], list[
             var_type = "uint256"
             annotated_iterable = flag_member_list.replacement
         else:
-            var_type = _loop_var_type(iterable, vars_for_line, facts)
+            var_type = _loop_var_type(iterable, vars_for_line, facts, qualified_types)
             annotated_iterable = iterable
         if var_type is None:
             continue
         if var_type == "uint256" and _range_iterable_has_literal_bounds(iterable):
             var_type = _narrow_unsigned_range_loop_operand_type(
-                source[match.end() :], match.group(2), vars_for_line
+                source[match.end() :], match.group(2), vars_for_line | qualified_types
             ) or var_type
         if var_type == "int256" and _range_iterable_has_leading_negative_start(iterable):
             var_type = _negative_range_loop_operand_type(
-                source[match.end() :], match.group(2), vars_for_line
+                source[match.end() :], match.group(2), vars_for_line, facts.storage_vars
             ) or var_type
         before = match.group(0)
         after = f"{match.group(1)}for {match.group(2)}: {var_type} in {annotated_iterable}:"
@@ -167,7 +172,7 @@ def _signed_negative_range_bounds(
         )
         target_type = (
             _negative_range_loop_operand_type(
-                source[close:], loop_var_match.group(1), vars_for_line
+                source[close:], loop_var_match.group(1), vars_for_line, facts.storage_vars
             )
             if loop_var_match is not None
             else None
@@ -267,9 +272,11 @@ def _unsigned_integer_expression(expr: str, vars_for_line: dict[str, str]) -> bo
     return all(_is_unsigned_integer_type(infer_expr_type(name, vars_for_line)) for name in identifiers)
 
 
-def _loop_var_type(iterable: str, vars_for_line: dict[str, str], facts: SourceFacts) -> str | None:
+def _loop_var_type(
+    iterable: str, vars_for_line: dict[str, str], facts: SourceFacts, qualified_types: dict[str, str]
+) -> str | None:
     if re.match(r"range\s*\(", iterable):
-        return _range_loop_var_type(iterable, vars_for_line)
+        return _range_loop_var_type(iterable, vars_for_line | qualified_types)
     literal_type = _literal_list_element_type(iterable, vars_for_line, facts)
     if literal_type is not None:
         return literal_type
@@ -581,6 +588,7 @@ def _range_bound(
 ) -> tuple[str, list[Fix], list[Diagnostic]]:
     source = rule_context.source
     facts = rule_context.facts
+    qualified_types = _qualified_storage_types(facts)
     fixes: list[Fix] = []
     diagnostics: list[Diagnostic] = []
     edits: list[TextEdit] = []
@@ -630,7 +638,7 @@ def _range_bound(
             continue
         vars_for_line = facts.vars_at_line(line_number(source, match.start()))
         for cast_edit, before, after in _range_stop_max_value_cast_edits(
-            args[0], arg_spans[1], open_index + 1, vars_for_line
+            args[0], arg_spans[1], open_index + 1, vars_for_line | qualified_types
         ):
             edits.append(cast_edit)
             fixes.append(
@@ -746,7 +754,9 @@ def _narrow_unsigned_range_loop_operand_type(
         normalized = normalize_type(type_name)
         if not _is_narrow_unsigned_integer_type(normalized):
             continue
-        name_ref = rf"(?:self\.)?{re.escape(name)}"
+        name_ref = re.escape(name)
+        if not name.startswith("self."):
+            name_ref = rf"(?<!self\.){name_ref}"
         if re.search(
             rf"\b(?:{re.escape(loop_var)}\s*(?:[<>]=?|==|!=)\s*{name_ref}|{name_ref}\s*(?:[<>]=?|==|!=)\s*{re.escape(loop_var)}|{name_ref}\s*[-+]\s*{re.escape(loop_var)}|{re.escape(loop_var)}\s*[-+]\s*{name_ref})\b",
             following_source,
@@ -761,17 +771,25 @@ def _is_narrow_unsigned_integer_type(type_name: str) -> bool:
 
 
 def _negative_range_loop_operand_type(
-    following_source: str, loop_var: str, vars_for_line: dict[str, str]
+    following_source: str,
+    loop_var: str,
+    vars_for_line: dict[str, str],
+    storage_vars: dict[str, str],
 ) -> str | None:
-    for name, type_name in vars_for_line.items():
-        normalized = normalize_type(type_name)
-        if not _is_signed_integer_type(normalized):
+    loop_ref = re.escape(loop_var)
+    for name in vars_for_line | storage_vars:
+        bare_type = normalize_type(vars_for_line.get(name, ""))
+        storage_type = normalize_type(storage_vars.get(name, ""))
+        if not (_is_signed_integer_type(bare_type) or _is_signed_integer_type(storage_type)):
             continue
-        if re.search(
-            rf"\b(?:{re.escape(loop_var)}\s*\*\s*{re.escape(name)}|{re.escape(name)}\s*\*\s*{re.escape(loop_var)})\b",
+        name_ref = re.escape(name)
+        for match in re.finditer(
+            rf"\b(?:{loop_ref}\s*\*\s*{name_ref}|(?P<storage>self\.)?{name_ref}\s*\*\s*{loop_ref})\b",
             following_source,
         ):
-            return normalized
+            type_name = storage_type if match.group("storage") else bare_type
+            if _is_signed_integer_type(type_name):
+                return type_name
     return None
 
 

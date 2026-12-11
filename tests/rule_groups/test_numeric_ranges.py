@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from vyupgrade.rules import apply_rules
 
 
@@ -57,6 +59,48 @@ def f():
     assert "for i: int128 in range(N_COINS):" in result.source
 
 
+@pytest.mark.parametrize(
+    ("storage_type", "param_type", "loop", "body", "expected_header"),
+    [
+        (
+            "int128",
+            "uint256",
+            "range(self.limit, self.limit + 3)",
+            "pass",
+            "for i: int128 in range(self.limit, self.limit + 3, bound=3):",
+        ),
+        (
+            "uint8",
+            "uint256",
+            "range(self.limit, self.limit + max_value(uint8))",
+            "pass",
+            "for i: uint8 in range(self.limit, self.limit + max_value(uint8), bound=255):",
+        ),
+        ("uint256", "uint8", "range(300)", "assert i < self.limit", "for i: uint256 in range(300):"),
+        ("uint256", "uint8", "range(300)", "assert self.limit > i", "for i: uint256 in range(300):"),
+        ("uint8", "uint256", "range(3)", "assert self.limit > i", "for i: uint8 in range(3):"),
+    ],
+)
+def test_range_uses_storage_type_when_parameter_shadows_it(
+    config, storage_type: str, param_type: str, loop: str, body: str, expected_header: str
+) -> None:
+    source = f"""# @version 0.3.10
+limit: {storage_type}
+
+@external
+def f(limit: {param_type}):
+    for i in {loop}:
+        {body}
+"""
+    renamed = source.replace("def f(limit:", "def f(arg:")
+
+    result = apply_rules(source, config()).source
+    control = apply_rules(renamed, config()).source
+
+    assert expected_header in control
+    assert result.replace("def f(limit:", "def f(arg:") == control
+
+
 def test_negative_range_bound_converts_unsigned_constant_to_signed(config) -> None:
     source = """# @version 0.3.6
 MAX_PRICES: constant(uint256) = 20
@@ -74,6 +118,28 @@ def f():
         "for index: int24 in range((-1 * convert(MAX_PRICES, int24) // 2), "
         "(convert(MAX_PRICES, int24) // 2), bound=20):" in result.source
     )
+
+
+def test_negative_range_bound_uses_shadowed_storage_operand_type(config) -> None:
+    source = """# @version 0.3.10
+tick: int128
+MAX_TICKS: constant(uint256) = 4
+
+@external
+def f(tick: uint256):
+    for i in range((-1 * MAX_TICKS / 2), (MAX_TICKS / 2)):
+        value: int128 = self.tick * i
+"""
+    renamed = source.replace("def f(tick:", "def f(arg:")
+
+    result = apply_rules(source, config()).source
+    control = apply_rules(renamed, config()).source
+
+    assert (
+        "for i: int128 in range((-1 * convert(MAX_TICKS, int128) // 2), "
+        "(convert(MAX_TICKS, int128) // 2), bound=4):" in control
+    )
+    assert result.replace("def f(tick:", "def f(arg:") == control
 
 
 def test_signed_integer_declaration_casts_unsigned_loop_expression(config) -> None:
