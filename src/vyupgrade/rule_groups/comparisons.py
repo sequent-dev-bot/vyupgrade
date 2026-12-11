@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from ..analysis import infer_expr_type, normalize_type
+from ..analysis import NAME_REFERENCE_PATTERN, infer_expr_type, normalize_type
 from ..models import Diagnostic, Fix
 from ..rule_registry import Rule, RuleContext, crossing
 from ..source import TextEdit, apply_edits, code_identifiers, line_number, span_is_code
@@ -84,7 +84,7 @@ def fixed_array_empty_comparisons(
     helpers: dict[tuple[str, str], tuple[str, str]] = {}
     mask = rule_context.code_mask
     pattern = re.compile(
-        r"(?<![\w.])(?P<expr>(?:self\.)?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]\n]+\])*)"
+        rf"(?<![\w.])(?P<expr>{NAME_REFERENCE_PATTERN}(?:\[[^\]\n]+\])*)"
         r"(?P<left_space>\s*)(?P<op>==|!=)(?P<right_space>\s*)"
         r"empty\s*\(\s*(?P<element>[A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(?P<size>[0-9]+)\s*\]\s*\)"
     )
@@ -130,7 +130,7 @@ def struct_empty_comparisons(
     helpers: dict[tuple[str, str], tuple[str, str]] = {}
     mask = rule_context.code_mask
     pattern = re.compile(
-        r"(?<![\w.])(?P<expr>(?:self\.)?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]\n]+\])*)"
+        rf"(?<![\w.])(?P<expr>{NAME_REFERENCE_PATTERN}(?:\[[^\]\n]+\])*)"
         r"(?P<left_space>\s*)(?P<op>==|!=)(?P<right_space>\s*)"
         r"empty\s*\(\s*(?P<struct>[A-Za-z_][A-Za-z0-9_]*)\s*\)"
     )

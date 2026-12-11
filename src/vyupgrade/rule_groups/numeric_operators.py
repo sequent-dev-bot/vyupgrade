@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from ..analysis import infer_expr_type, is_integer_type
+from ..analysis import NAME_REFERENCE_PATTERN, infer_expr_type, is_integer_type
 from ..models import Diagnostic, Fix
 from ..rule_helpers import replace_identifier_expr as _replace_identifier_expr
 from ..rule_registry import Rule, RuleContext, crossing
@@ -81,15 +81,14 @@ def _replace_numeric_not(
     diagnostics: list[Diagnostic] = []
     edits: list[TextEdit] = []
     mask = rule_context.code_mask
-    pattern = re.compile(r"\bnot\s+((?:self\.)?[A-Za-z_][A-Za-z0-9_]*)")
+    pattern = re.compile(rf"\bnot\s+({NAME_REFERENCE_PATTERN})")
     for match in pattern.finditer(source):
         if not span_is_code(mask, match.start(), match.end()):
             continue
         line = line_number(source, match.start())
         vars_for_line = facts.vars_at_line(line)
         expr = match.group(1)
-        expr_type = facts.storage_vars.get(expr[5:]) if expr.startswith("self.") else None
-        expr_type = expr_type or infer_expr_type(expr, vars_for_line)
+        expr_type = infer_expr_type(expr, vars_for_line, facts)
         if expr_type is None:
             if rule_context.is_enabled("VYD013"):
                 diagnostics.append(

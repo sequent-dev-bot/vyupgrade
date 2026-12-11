@@ -3,12 +3,14 @@ from __future__ import annotations
 import re
 
 from ..analysis import (
+    NAME_REFERENCE_PATTERN,
     SourceFacts,
     infer_expr_type,
     indexed_key_type,
     indexed_value_type,
     normalize_type,
     parse_source_facts,
+    subscript_receiver,
 )
 from ..constant_evaluation import integer_constant_values
 from ..models import Diagnostic, Fix
@@ -152,7 +154,7 @@ def _mixed_signed_unsigned_arithmetic(
                             constant_values[name], comparison_target
                         )
                     )
-                    or _signed_comparison_target_type_at(source, start, name, vars_for_line)
+                    or _signed_comparison_target_type_at(source, start, name, vars_for_line, facts)
                     is not None
                     or _signed_internal_call_arg_target_type(source, start, name, facts) is not None
                     or _signed_external_call_arg_target_type(
@@ -236,10 +238,10 @@ def _mixed_signed_unsigned_arithmetic(
                 )
                 target_type = (
                     _signed_comparison_target_type(
-                        comparison_expr, name, vars_for_line
+                        comparison_expr, name, vars_for_line, facts
                     )
                     or _signed_comparison_target_type_at(
-                        source, start, name, vars_for_line
+                        source, start, name, vars_for_line, facts
                     )
                     or unsigned_comparison_target
                     or arithmetic_target
@@ -300,7 +302,7 @@ def _mixed_signed_unsigned_arithmetic(
                 local_expr = _local_expression(source, start)
                 comparison_expr = _comparison_expression_at(source, start)
                 comparison_target = _signed_comparison_target_type_at(
-                    source, start, name, vars_for_line
+                    source, start, name, vars_for_line, facts
                 )
                 arithmetic_target = (
                     None
@@ -1010,10 +1012,8 @@ def _has_unsigned_context(line: str, vars_for_line: dict[str, str], facts: Sourc
         line,
     ):
         return True
-    for name in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", line):
-        if _is_unsigned_integer_type(
-            facts.storage_vars.get(name[5:]) if name.startswith("self.") else vars_for_line.get(name)
-        ):
+    for name in re.findall(rf"\b{NAME_REFERENCE_PATTERN}", line):
+        if _is_unsigned_integer_type(infer_expr_type(name, vars_for_line, facts)):
             return True
     return False
 
@@ -1043,7 +1043,7 @@ def _enclosing_argument_has_unsigned_context(
 
 
 def _signed_comparison_target_type(
-    expr: str, name: str, vars_for_line: dict[str, str]
+    expr: str, name: str, vars_for_line: dict[str, str], facts: SourceFacts
 ) -> str | None:
     expr = expr.strip().removesuffix(":").strip()
     expr = re.sub(r"^(?:if|elif|assert|return)\s+", "", expr)
@@ -1052,9 +1052,9 @@ def _signed_comparison_target_type(
         return None
     left, _op, right = (part.strip() for part in match.groups())
     if left == name:
-        other_type = infer_expr_type(right, vars_for_line)
+        other_type = infer_expr_type(right, vars_for_line, facts)
     elif right == name:
-        other_type = infer_expr_type(left, vars_for_line)
+        other_type = infer_expr_type(left, vars_for_line, facts)
     else:
         return None
     return normalize_type(other_type) if _is_signed_integer_type(other_type) else None
@@ -1151,12 +1151,12 @@ def _unsigned_name_signed_comparison_expression_type(
 
 
 def _signed_comparison_target_type_at(
-    source: str, index: int, name: str, vars_for_line: dict[str, str]
+    source: str, index: int, name: str, vars_for_line: dict[str, str], facts: SourceFacts
 ) -> str | None:
     other = _comparison_peer(_comparison_expression_at(source, index), name)
     if other is None:
         return None
-    other_type = infer_expr_type(other, vars_for_line)
+    other_type = infer_expr_type(other, vars_for_line, facts)
     return normalize_type(other_type) if _is_signed_integer_type(other_type) else None
 
 
@@ -1343,7 +1343,7 @@ def _signed_subscript_key_target_type(
         return None
     if source[open_index + 1 : close_index].strip() != name:
         return None
-    root = _subscript_root(source, line_start, open_index)
+    root = subscript_receiver(source, open_index)
     if root is None:
         return None
     root_type = infer_expr_type(root, vars_for_line, facts, preserve_shape=True)
@@ -1414,8 +1414,7 @@ def _inside_subscript(source: str, index: int) -> bool:
 def _subscript_index_expects_unsigned(
     source: str, open_index: int, vars_for_line: dict[str, str], facts: SourceFacts
 ) -> bool:
-    line_start = source.rfind("\n", 0, open_index) + 1
-    root = _subscript_root(source, line_start, open_index)
+    root = subscript_receiver(source, open_index)
     if root is None:
         return False
     root_type = infer_expr_type(root, vars_for_line, facts, preserve_shape=True)
@@ -1423,14 +1422,6 @@ def _subscript_index_expects_unsigned(
     if key_type is not None:
         return _is_unsigned_integer_type(key_type)
     return indexed_value_type(root_type) is not None
-
-
-def _subscript_root(source: str, line_start: int, open_index: int) -> str | None:
-    root_match = re.search(
-        r"((?:self\.)?[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*$",
-        source[line_start:open_index],
-    )
-    return root_match.group(1) if root_match is not None else None
 
 
 def _inside_any_convert_call(source: str, index: int) -> bool:
@@ -1507,6 +1498,10 @@ def _inside_type_subscript(source: str, index: int) -> bool:
 
 
 def _inside_attribute_access(source: str, start: int, end: int) -> bool:
+    while start > 0 and source[start - 1] in " \t":
+        start -= 1
+    while end < len(source) and source[end] in " \t":
+        end += 1
     return (start > 0 and source[start - 1] == ".") or (end < len(source) and source[end] == ".")
 
 

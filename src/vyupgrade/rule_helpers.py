@@ -269,8 +269,8 @@ def lhs_declared_type(line: str) -> str | None:
 
 def lhs_assigned_type(line: str, vars_for_line: dict[str, str], facts: SourceFacts) -> str | None:
     match = re.match(
-        r"\s*((?:self\.)?[A-Za-z_][A-Za-z0-9_]*(?:\s*\[[^=]+\])?"
-        r"(?:\.[A-Za-z_][A-Za-z0-9_]*(?:\s*\[[^=]+\])?)*)\s*(?://=|[-+*/%]?=)",
+        r"\s*([A-Za-z_][A-Za-z0-9_]*(?:\s*\[[^=]+\])?"
+        r"(?:[ \t]*\.[ \t]*[A-Za-z_][A-Za-z0-9_]*(?:\s*\[[^=]+\])?)*)\s*(?://=|[-+*/%]?=)",
         line,
     )
     return infer_expr_type(match.group(1), vars_for_line, facts) if match else None

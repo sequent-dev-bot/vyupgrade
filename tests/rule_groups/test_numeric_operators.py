@@ -96,15 +96,15 @@ def f(a: uint256) -> uint256:
     assert any(fix.rule == "VY230" for fix in result.fixes)
 
 
-def test_numeric_not_unknown_type_is_diagnostic_only(config) -> None:
+def test_numeric_not_does_not_read_local_type_for_unknown_storage(config) -> None:
     source = """# @version 0.3.7
 @external
-def f():
-    if not amount:
+def f(is_contract: uint256):
+    if not self.is_contract:
         pass
 """
 
     result = apply_rules(source, config(target_version="0.3.8"))
 
-    assert "if not amount:" in result.source
+    assert "if not self.is_contract:" in result.source
     assert any(diag.rule == "VYD013" for diag in result.diagnostics)

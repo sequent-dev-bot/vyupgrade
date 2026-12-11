@@ -32,6 +32,7 @@ INTERFACE_RE = re.compile(r"^interface\s+([A-Za-z_][A-Za-z0-9_]*)(?:\([^)]*\))?[
 STRUCT_RE = re.compile(r"^struct\s+([A-Za-z_][A-Za-z0-9_]*):\s*$")
 FLAG_RE = re.compile(r"^(?:enum|flag)\s+([A-Za-z_][A-Za-z0-9_]*):\s*$")
 TYPE_WRAPPER_RE = re.compile(r"(?:public|constant|immutable)\((.+)\)$")
+NAME_REFERENCE_PATTERN = r"[A-Za-z_][A-Za-z0-9_]*(?:[ \t]*\.[ \t]*[A-Za-z_][A-Za-z0-9_]*)*"
 
 
 @dataclass(frozen=True, slots=True)
@@ -436,13 +437,24 @@ def indexed_key_type(type_name: str | None) -> str | None:
     return parts[0].strip() if parts and len(parts) == 2 else None
 
 
+def subscript_receiver(source: str, open_index: int) -> str | None:
+    line_start = source.rfind("\n", 0, open_index) + 1
+    prefix = source[line_start:open_index]
+    match = re.search(rf"\b({NAME_REFERENCE_PATTERN})\s*$", prefix)
+    if match is None or prefix[:match.start()].rstrip(" \t").endswith("."):
+        return None
+    return match.group(1)
+
+
 def infer_expr_type(
-    expr: str, vars_for_line: dict[str, str], facts: SourceFacts | None = None,
+    expr: str, vars_for_line: dict[str, str], facts: SourceFacts | None,
     *, preserve_shape: bool = False,
 ) -> str | None:
     """Infer an expression's type, optionally retaining container bounds and subscripts."""
     expr = expr.strip()
     expr = _strip_outer_parens(expr)
+    if "." in expr and re.fullmatch(NAME_REFERENCE_PATTERN, expr):
+        expr = re.sub(r"[ \t]+", "", expr)
     if re.fullmatch(r"\d(?:_?\d)*", expr):
         return "uint256"
     minmax_type = _infer_minmax_type(expr, vars_for_line, facts)
@@ -593,47 +605,24 @@ def _infer_attribute_type(
 
 
 def _infer_indexed_type(
-    expr: str, vars_for_line: dict[str, str], facts: SourceFacts | None = None
+    expr: str, vars_for_line: dict[str, str], facts: SourceFacts | None
 ) -> str | None:
     open_index = _first_top_level_index(expr)
-    if open_index is not None:
-        base = expr[:open_index].strip()
-        base_type = _raw_index_base_type(base, vars_for_line, facts) or infer_expr_type(
-            base, vars_for_line, facts
-        )
+    if open_index is None:
+        return None
+    base_type = infer_expr_type(expr[:open_index], vars_for_line, facts, preserve_shape=True)
+    if base_type is None:
+        return None
+    rest = expr[open_index:]
+    while rest.startswith("["):
+        close = _matching_local_bracket(rest, 0)
+        if close is None:
+            return None
+        base_type = _indexed_value_type_at(base_type, rest[1:close].strip(), facts)
         if base_type is None:
             return None
-        rest = expr[open_index:]
-        while rest.startswith("["):
-            close = _matching_local_bracket(rest, 0)
-            if close is None:
-                return None
-            base_type = _indexed_value_type_at(base_type, rest[1:close].strip(), facts)
-            if base_type is None:
-                return None
-            rest = rest[close + 1 :]
-        return base_type if rest == "" else None
-
-    if expr.startswith("self.") and facts is not None:
-        # A local of the same name supplies no evidence about contract storage.
-        return facts.storage_vars.get(expr[5:])
-    expr = expr.removeprefix("self.")
-    root_match = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", expr)
-    if root_match is None:
-        return None
-    type_name = vars_for_line.get(root_match.group(1))
-    if type_name is None:
-        return None
-    rest = expr[root_match.end() :]
-    while rest.startswith("["):
-        close = rest.find("]")
-        if close == -1:
-            return None
-        type_name = _indexed_value_type_at(type_name, rest[1:close].strip(), facts)
-        if type_name is None:
-            return None
-        rest = rest[close + 1 :]
-    return type_name if rest == "" else None
+        rest = rest[close + 1 :].lstrip()
+    return base_type if rest == "" else None
 
 
 def _indexed_value_type_at(
@@ -656,16 +645,6 @@ def _indexed_value_type_at(
             index = None
         return parts[index].strip() if index is not None and 0 <= index < len(parts) else None
     return indexed_value_type(type_name)
-
-
-def _raw_index_base_type(
-    expr: str, vars_for_line: dict[str, str], facts: SourceFacts | None
-) -> str | None:
-    if expr.startswith("self.") and facts is not None:
-        return facts.storage_vars.get(expr[5:])
-    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", expr):
-        return vars_for_line.get(expr)
-    return None
 
 
 def _first_top_level_index(expr: str) -> int | None:

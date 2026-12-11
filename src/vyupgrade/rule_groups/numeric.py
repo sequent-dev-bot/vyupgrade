@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 
 from ..analysis import (
+    NAME_REFERENCE_PATTERN,
     SourceFacts,
     infer_expr_type,
     is_integer_type,
@@ -75,7 +76,7 @@ def _integer_division(
                 _integerish_expression(line[slash_col + 1 :], vars_for_line, facts)
                 and _multiline_integer_division_context(source, line_start)
             )
-            or _multiline_integer_division_assignment_context(source, line_start, vars_for_line)
+            or _multiline_integer_division_assignment_context(source, line_start, vars_for_line, facts)
             or (
                 _integerish_expression(line[slash_col + 1 :], vars_for_line, facts)
                 and line.lstrip().startswith("assert ")
@@ -280,23 +281,15 @@ def _read_chained_expression_end(source: str, index: int) -> int:
     return i
 
 
-def _integerish_expression(expr: str, vars_for_line: dict[str, str], facts=None) -> bool:
+def _integerish_expression(expr: str, vars_for_line: dict[str, str], facts: SourceFacts) -> bool:
     expr = expr.split("#", 1)[0]
-    if facts is not None:
-        expr = _replace_integerish_subexpressions(expr, vars_for_line, facts)
-    expr = re.sub(r"\bself\.balance\b", "1", expr)
-    expr = expr.replace("self.", "")
-    expr = re.sub(
-        r"\b(?:block\.(?:timestamp|number|difficulty|basefee|prevhash)|chain\.id|msg\.value)\b",
-        "1",
-        expr,
-    )
+    expr = _replace_integerish_subexpressions(expr, vars_for_line, facts)
     expr = re.sub(r"^\s*(?:return|assert)\s+", "", expr)
     if "=" in expr:
         expr = expr.rsplit("=", 1)[-1]
     if re.search(r"\bdecimal\b|\d+\.\d+", expr):
         return False
-    tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", expr)
+    tokens = re.findall(rf"\b{NAME_REFERENCE_PATTERN}", expr)
     if not tokens:
         return bool(re.search(r"\d", expr))
     typed = False
@@ -319,12 +312,12 @@ def _integerish_expression(expr: str, vars_for_line: dict[str, str], facts=None)
         }:
             typed = True
             continue
-        if facts is not None and is_integer_type(facts.function_return_names.get(token)):
+        if is_integer_type(facts.function_return_names.get(token)):
             typed = True
             continue
-        token_type = vars_for_line.get(token)
+        token_type = infer_expr_type(token, vars_for_line, facts) if "." in token else vars_for_line.get(token)
         if token_type is None:
-            if token.isupper():
+            if "." not in token and token.isupper():
                 typed = True
                 continue
             return False
@@ -334,7 +327,9 @@ def _integerish_expression(expr: str, vars_for_line: dict[str, str], facts=None)
     return typed
 
 
-def _replace_integerish_subexpressions(expr: str, vars_for_line: dict[str, str], facts) -> str:
+def _replace_integerish_subexpressions(
+    expr: str, vars_for_line: dict[str, str], facts: SourceFacts
+) -> str:
     edits: list[TextEdit] = []
     for pattern in [
         r"\bisqrt\s*\(",
@@ -382,7 +377,7 @@ def _multiline_integer_division_context(source: str, line_start: int) -> bool:
 
 
 def _multiline_integer_division_assignment_context(
-    source: str, line_start: int, vars_for_line: dict[str, str]
+    source: str, line_start: int, vars_for_line: dict[str, str], facts: SourceFacts
 ) -> bool:
     line_end = source.find("\n", line_start)
     if line_end == -1:
@@ -395,11 +390,11 @@ def _multiline_integer_division_assignment_context(
         return False
     for line in reversed(prefix):
         match = re.match(
-            r"\s*((?:self\.)?[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?)\s*=\s*\(\s*$", line
+            rf"\s*({NAME_REFERENCE_PATTERN}(?:\s*\[[^\]]+\])?)\s*=\s*\(\s*$", line
         )
         if match is None:
             continue
-        target_type = infer_expr_type(match.group(1), vars_for_line)
+        target_type = infer_expr_type(match.group(1), vars_for_line, facts)
         return is_integer_type(target_type)
     return False
 
@@ -572,8 +567,8 @@ def _redundant_integer_convert(
         if (
             is_integer_type(target)
             and _inside_constant_declaration_line(source, match.start())
-            and _integerish_expression(expr, vars_for_line)
-            and not _expression_has_signed_integer(expr, vars_for_line)
+            and _integerish_expression(expr, vars_for_line, facts)
+            and not _expression_has_signed_integer(expr, vars_for_line, facts)
         ):
             edits.append(TextEdit(match.start(), close + 1, expr))
             fixes.append(
@@ -608,9 +603,9 @@ def _redundant_integer_convert(
         if target != "uint256" or expr.lstrip().startswith("-") or not re.search(r"[-+*/%]", expr):
             continue
         if (
-            _integerish_expression(expr, vars_for_line)
-            and not _expression_has_signed_integer(expr, vars_for_line)
-            and not _expression_has_narrow_unsigned_integer(expr, vars_for_line)
+            _integerish_expression(expr, vars_for_line, facts)
+            and not _expression_has_signed_integer(expr, vars_for_line, facts)
+            and not _expression_has_narrow_unsigned_integer(expr, vars_for_line, facts)
             and not _target_semantic_convert(expr, target)
         ):
             replacement = f"({expr})"
@@ -658,16 +653,20 @@ def _simple_nonliteral_expr(expr: str) -> bool:
     )
 
 
-def _expression_has_signed_integer(expr: str, vars_for_line: dict[str, str]) -> bool:
-    for token in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", expr):
-        if _is_signed_integer_type(vars_for_line.get(token)):
-            return True
-    return False
+def _expression_has_signed_integer(
+    expr: str, vars_for_line: dict[str, str], facts: SourceFacts
+) -> bool:
+    return any(
+        _is_signed_integer_type(infer_expr_type(token, vars_for_line, facts))
+        for token in re.findall(rf"\b{NAME_REFERENCE_PATTERN}", expr)
+    )
 
 
-def _expression_has_narrow_unsigned_integer(expr: str, vars_for_line: dict[str, str]) -> bool:
-    for token in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", expr):
-        type_name = normalize_type(vars_for_line.get(token) or "")
+def _expression_has_narrow_unsigned_integer(
+    expr: str, vars_for_line: dict[str, str], facts: SourceFacts
+) -> bool:
+    for token in re.findall(rf"\b{NAME_REFERENCE_PATTERN}", expr):
+        type_name = normalize_type(infer_expr_type(token, vars_for_line, facts) or "")
         match = re.fullmatch(r"uint(\d+)", type_name)
         if match is not None and int(match.group(1)) < 256:
             return True

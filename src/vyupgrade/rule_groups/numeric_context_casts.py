@@ -10,6 +10,7 @@ from ..analysis import (
     is_integer_type,
     iterable_element_type,
     normalize_type,
+    subscript_receiver,
 )
 from ..constant_evaluation import integer_constant_values
 from ..models import Diagnostic, Fix
@@ -386,17 +387,13 @@ def _unsigned_subscript_index_type(
     close_index = find_matching(source, open_index, "[", "]")
     if close_index is None or not (open_index < index < close_index):
         return None
-    root_match = re.search(
-        r"((?:self\.)?[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*$",
-        source[line_start:open_index],
-    )
-    if root_match is None:
+    root = subscript_receiver(source, open_index)
+    if root is None:
         return None
-    root = root_match.group(1)
     root_type = infer_expr_type(root, vars_for_line, facts)
     key_type = indexed_key_type(root_type)
-    if _is_unsigned_integer_type(key_type):
-        return normalize_type(key_type)
+    if key_type is not None:
+        return normalize_type(key_type) if _is_unsigned_integer_type(key_type) else None
     if indexed_value_type(root_type) is not None:
         return "uint256"
     return None

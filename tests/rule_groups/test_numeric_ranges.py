@@ -646,6 +646,25 @@ def f(i2: uint256):
     assert "bound=convert(MAX_COINS, uint256)" not in result.source
 
 
+def test_range_uses_storage_start_type(config) -> None:
+    source = """# @version 0.3.10
+start: int256
+limit: uint256
+
+@external
+def f(start: uint256, limit: uint8):
+    for i in range(self.start, self.start + 2):
+        pass
+    for i in range(2):
+        assert i == self.limit
+"""
+
+    result = apply_rules(source, config())
+
+    assert "for i: int256 in range(self.start, self.start + 2, bound=2):" in result.source
+    assert "for i: uint256 in range(2):" in result.source
+
+
 def test_range_loop_type_ignores_bound_keyword(config) -> None:
     source = """# @version 0.3.10
 N_COINS: constant(int128) = 2

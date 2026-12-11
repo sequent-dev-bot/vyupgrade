@@ -99,9 +99,7 @@ def _slice_uint256_diagnostics(
         if args is None or len(args) < 3:
             continue
         vars_for_line = facts.vars_at_line(line_number(source, match.start()))
-        if not _is_uint256_expr(args[1], vars_for_line) or not _is_uint256_expr(
-            args[2], vars_for_line
-        ):
+        if not all(_is_uint256_expr(arg, vars_for_line, facts) for arg in args[1:3]):
             diagnostics.append(
                 Diagnostic(
                     "VYD212",
@@ -151,7 +149,7 @@ def _call_kwarg_uint256_diagnostics(
             name, sep, value = arg.partition("=")
             if not sep or name.strip() not in {"gas", "value"}:
                 continue
-            if not _is_uint256_expr(value, vars_for_line):
+            if not _is_uint256_expr(value, vars_for_line, facts):
                 diagnostics.append(
                     Diagnostic(
                         "VYD214",
@@ -162,11 +160,11 @@ def _call_kwarg_uint256_diagnostics(
     return diagnostics
 
 
-def _is_uint256_expr(expr: str, vars_for_line: dict[str, str]) -> bool:
+def _is_uint256_expr(expr: str, vars_for_line: dict[str, str], facts: SourceFacts) -> bool:
     expr = expr.strip()
     if _literal_integer(expr):
         return True
-    expr_type = infer_expr_type(expr, vars_for_line)
+    expr_type = infer_expr_type(expr, vars_for_line, facts)
     return expr_type == "uint256"
 
 

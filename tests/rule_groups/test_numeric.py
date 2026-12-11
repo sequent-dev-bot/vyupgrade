@@ -176,6 +176,27 @@ def f() -> uint256:
     assert "return self._balances[self] // 2" in result.source
 
 
+def test_division_uses_storage_type(config) -> None:
+    source = """# @version 0.3.10
+amount: decimal
+divisor: decimal
+
+@external
+def f(amount: uint256, divisor: uint256):
+    self.amount = self.amount / self.divisor
+    self.amount = (
+        self.amount
+        /
+        self.divisor
+    )
+"""
+
+    result = apply_rules(source, config())
+
+    assert "self.amount = self.amount / self.divisor" in result.source
+    assert "        /\n" in result.source
+
+
 def test_integer_division_inside_storage_subscript(config) -> None:
     source = """# @version 0.3.10
 packed_factory_versions: HashMap[uint256, uint256]
