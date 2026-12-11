@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+import tokenize
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 from ..analysis import (
@@ -22,7 +24,7 @@ from ..source import (
     apply_edits,
     find_matching,
     line_number,
-    logical_statements,
+    logical_statement_tokens,
     split_top_level_arg_spans,
     split_top_level_args,
     span_is_code,
@@ -50,7 +52,6 @@ def _typed_range_loops(rule_context: RuleContext) -> tuple[str, list[Fix], list[
     facts = rule_context.facts
     qualified_types = _qualified_storage_types(facts)
     mask = rule_context.code_mask
-    offsets = rule_context.line_offsets
     flag_member_values = _flag_or_enum_member_values(source)
     pattern = re.compile(
         r"^([ \t]*)for[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+in[ \t]+(.+?):", re.MULTILINE
@@ -76,15 +77,11 @@ def _typed_range_loops(rule_context: RuleContext) -> tuple[str, list[Fix], list[
             continue
         if var_type == "uint256" and _range_iterable_has_literal_bounds(iterable):
             var_type = _narrow_unsigned_range_loop_operand_type(
-                _masked_loop_body(source, mask, offsets, line, match.end()),
-                match.group(2),
-                vars_for_line | qualified_types,
+                rule_context, line, match.end(), match.group(2), inferred_loop_types
             ) or var_type
         elif var_type == "int256" and _range_iterable_has_leading_negative_start(iterable):
             var_type = _negative_range_loop_operand_type(
-                _masked_loop_body(source, mask, offsets, line, match.end()),
-                match.group(2),
-                vars_for_line | qualified_types,
+                rule_context, line, match.end(), match.group(2), inferred_loop_types
             ) or var_type
         before = match.group(0)
         after = f"{match.group(1)}for {match.group(2)}: {var_type} in {annotated_iterable}:"
@@ -148,7 +145,6 @@ def _signed_negative_range_bounds(
 ) -> tuple[str, list[Fix], list[Diagnostic]]:
     source = rule_context.source
     facts = rule_context.facts
-    qualified_types = _qualified_storage_types(facts)
     constant_values = integer_constant_values(source, rule_context.compiler_facts.ast)
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
@@ -181,9 +177,7 @@ def _signed_negative_range_bounds(
         )
         target_type = (
             _negative_range_loop_operand_type(
-                _masked_loop_body(source, mask, offsets, line, close + 1),
-                loop_var_match.group(1),
-                vars_for_line | qualified_types,
+                rule_context, line, close + 1, loop_var_match.group(1)
             )
             if loop_var_match is not None
             else None
@@ -757,52 +751,87 @@ def _range_iterable_has_literal_bounds(iterable: str) -> bool:
     return bool(args) and all(_literal_integer(arg.strip()) for arg in args)
 
 
-def _masked_loop_body(
-    source: str, mask: list[bool], offsets: list[int], line: int, body_start: int
-) -> str:
-    statements = logical_statements(source[offsets[line - 1] :])
+def _loop_body_statements(
+    context: RuleContext, line: int, body_start: int
+) -> Iterator[list[tokenize.TokenInfo]]:
+    offsets = context.line_offsets
+    statements = logical_statement_tokens(context.source[offsets[line - 1] :])
     header = next(statements, None)
     if header is None:
-        return ""
-    first, last = header
-    body_end = last.end
-    if last.string == ":":
-        indent = _line_indent(first.line.expandtabs())
-        for first, last in statements:
-            if _line_indent(first.line.expandtabs()) <= indent:
-                break
-            body_end = last.end
-    row, column = body_end
-    end = offsets[line + row - 2] + column
-    return "".join(
-        char if is_code else " "
-        for char, is_code in zip(source[body_start:end], mask[body_start:end], strict=True)
-    )
+        return
+    if header[-1].string != ":":
+        yield [
+            token
+            for token in header
+            if offsets[line + token.start[0] - 2] + token.start[1] >= body_start
+        ]
+        return
+    indent = _line_indent(header[0].line.expandtabs())
+    for statement in statements:
+        if _line_indent(statement[0].line.expandtabs()) <= indent:
+            break
+        yield statement
 
 
-def _loop_has_peer(body: str, iterator: str, peer: str, operator: str) -> bool:
-    if peer == iterator:
-        return False
-    iterator_ref = re.escape(iterator)
-    peer_ref = re.escape(peer)
-    # Start before any whitespace so a spaced dot also blocks an attribute suffix.
-    return re.search(
-        rf"(?<![.\s])\s*\b(?:{iterator_ref}\s*{operator}\s*{peer_ref}|"
-        rf"{peer_ref}\s*{operator}\s*{iterator_ref})\b(?!\s*\.)",
-        body,
-    ) is not None
+def _adjacent_operand_name(
+    tokens: list[tokenize.TokenInfo], *, reverse: bool = False
+) -> str | None:
+    if not tokens or tokens[0].type != tokenize.NAME:
+        return None
+    if len(tokens) < 2 or tokens[1].string != ".":
+        return tokens[0].string
+    if len(tokens) < 3 or tokens[2].type != tokenize.NAME:
+        return None
+    if len(tokens) > 3 and tokens[3].string == ".":
+        return None
+    receiver, field = (tokens[2], tokens[0]) if reverse else (tokens[0], tokens[2])
+    return f"self.{field.string}" if receiver.string == "self" else None
+
+
+def _loop_peer_types(
+    context: RuleContext,
+    line: int,
+    body_start: int,
+    loop_var: str,
+    operators: set[str],
+    inferred_loop_types: dict[int, str] | None,
+) -> Iterator[str]:
+    facts = context.facts
+    for statement in _loop_body_statements(context, line, body_start):
+        for index, operator in enumerate(statement):
+            if operator.type != tokenize.OP or operator.string not in operators:
+                continue
+            left = _adjacent_operand_name(statement[max(0, index - 4) : index][::-1], reverse=True)
+            right = _adjacent_operand_name(statement[index + 1 : index + 5])
+            if left != loop_var and right != loop_var:
+                continue
+            peer = right if left == loop_var else left
+            if peer is None or peer == loop_var:
+                continue
+            if peer.startswith("self."):
+                type_name = facts.storage_vars.get(peer.removeprefix("self."))
+            else:
+                statement_line = line + operator.start[0] - 1
+                type_name = facts.vars_at_line(statement_line, inferred_loop_types).get(peer)
+            if type_name is not None:
+                yield normalize_type(type_name)
 
 
 def _narrow_unsigned_range_loop_operand_type(
-    body: str, loop_var: str, vars_for_line: dict[str, str]
+    context: RuleContext,
+    line: int,
+    body_start: int,
+    loop_var: str,
+    inferred_loop_types: dict[int, str],
 ) -> str | None:
-    candidate_types: set[str] = set()
-    for name, type_name in vars_for_line.items():
-        normalized = normalize_type(type_name)
-        if _is_narrow_unsigned_integer_type(normalized) and _loop_has_peer(
-            body, loop_var, name, r"(?:[<>]=?|==|!=|[-+])"
-        ):
-            candidate_types.add(normalized)
+    operators = {"<", "<=", ">", ">=", "==", "!=", "-", "+"}
+    candidate_types = {
+        type_name
+        for type_name in _loop_peer_types(
+            context, line, body_start, loop_var, operators, inferred_loop_types
+        )
+        if _is_narrow_unsigned_integer_type(type_name)
+    }
     return next(iter(candidate_types)) if len(candidate_types) == 1 else None
 
 
@@ -812,12 +841,15 @@ def _is_narrow_unsigned_integer_type(type_name: str) -> bool:
 
 
 def _negative_range_loop_operand_type(
-    body: str, loop_var: str, vars_for_line: dict[str, str]
+    context: RuleContext,
+    line: int,
+    body_start: int,
+    loop_var: str,
+    inferred_loop_types: dict[int, str] | None = None,
 ) -> str | None:
-    for name, type_name in vars_for_line.items():
-        normalized = normalize_type(type_name)
-        if _is_signed_integer_type(normalized) and _loop_has_peer(body, loop_var, name, r"\*"):
-            return normalized
+    for type_name in _loop_peer_types(context, line, body_start, loop_var, {"*"}, inferred_loop_types):
+        if _is_signed_integer_type(type_name):
+            return type_name
     return None
 
 
