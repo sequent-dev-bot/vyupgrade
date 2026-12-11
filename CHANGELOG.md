@@ -35,6 +35,8 @@
   contract among the inputs, or with `--source-vyper`, it still fails.
 - Parenthesize legacy `flag` declarations when crossing Vyper 0.4.0 (`VY093`),
   preserving storage names and compiler-generated getters.
+- Add Python hooks for provisioning compiler environments from a typed request
+  and wrapping compiler adapter launches.
 
 ## 0.11.0 - 2026-11-18
 
