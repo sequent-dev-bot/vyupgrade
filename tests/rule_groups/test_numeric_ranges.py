@@ -76,6 +76,20 @@ def f():
             "pass",
             "for i: uint8 in range(self.limit, self.limit + max_value(uint8), bound=255):",
         ),
+        (
+            "int128",
+            "uint256",
+            "range(self . limit, self.limit + 3)",
+            "pass",
+            "for i: int128 in range(self . limit, self.limit + 3, bound=3):",
+        ),
+        (
+            "uint8",
+            "uint256",
+            "range(self . limit, self . limit + max_value(uint8))",
+            "pass",
+            "for i: uint8 in range(self . limit, self . limit + max_value(uint8), bound=255):",
+        ),
         ("uint256", "uint8", "range(300)", "assert i < self.limit", "for i: uint256 in range(300):"),
         ("uint256", "uint8", "range(300)", "assert self.limit > i", "for i: uint256 in range(300):"),
         ("uint8", "uint256", "range(3)", "assert self.limit > i", "for i: uint8 in range(3):"),
@@ -112,6 +126,7 @@ def f(limit: {param_type}):
         "        assert self . i < self.limit",
         "        value: uint8 = self.\\\n            i + self.limit",
         "        width: uint256 = 5\n        assert i < width",
+        "        (width): uint256 = 5\n        assert i < width",
         "        assert i == i",
     ],
 )
@@ -185,6 +200,29 @@ def f(tick: uint256):
         f"(convert(MAX_TICKS, {expected_type}) // 2), bound=4):" in control
     )
     assert result.replace("def f(tick:", "def f(arg:") == control
+
+
+def test_nested_negative_range_bound_uses_outer_iterator_type(config) -> None:
+    source = """# @version 0.3.10
+N: constant(uint256) = 6
+
+@external
+def f(xs: DynArray[int128, 3]) -> int128:
+    s: int128 = 0
+    for x in xs:
+        for i in range(-1 * N / 2, N / 2):
+            s += i * x
+    return s
+"""
+
+    result = apply_rules(source, config())
+
+    assert "for x: int128 in xs:" in result.source
+    assert (
+        "for i: int128 in range(-1 * convert(N, int128) // 2, "
+        "convert(N, int128) // 2, bound=6):" in result.source
+    )
+    assert not any(diagnostic.rule == "VYD011" for diagnostic in result.diagnostics)
 
 
 def test_signed_integer_declaration_casts_unsigned_loop_expression(config) -> None:

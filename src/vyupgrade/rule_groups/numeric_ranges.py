@@ -22,6 +22,7 @@ from ..rule_registry import Rule, RuleContext, crossing
 from ..source import (
     TextEdit,
     apply_edits,
+    code_mask,
     find_matching,
     line_number,
     logical_statement_tokens,
@@ -384,11 +385,11 @@ def _range_loop_var_type(iterable: str, vars_for_line: dict[str, str]) -> str:
         return "uint256"
     if _leading_negative_expression(positional[0]):
         return "int256"
-    start_type = infer_expr_type(positional[0], vars_for_line)
+    start_type = infer_expr_type(_normalize_range_storage_ref(positional[0]), vars_for_line)
     if len(positional) > 1 and is_integer_type(start_type) and not _literal_integer(positional[0]):
         return start_type
     bound = positional[1] if len(positional) > 1 else positional[0]
-    bound_type = infer_expr_type(bound, vars_for_line)
+    bound_type = infer_expr_type(_normalize_range_storage_ref(bound), vars_for_line)
     return bound_type if is_integer_type(bound_type) else "uint256"
 
 
@@ -674,7 +675,9 @@ def _range_stop_max_value_cast_edits(
     args_offset: int,
     vars_for_line: dict[str, str],
 ) -> list[tuple[TextEdit, str, str]]:
-    start_type = normalize_type(infer_expr_type(start, vars_for_line) or "")
+    start_type = normalize_type(
+        infer_expr_type(_normalize_range_storage_ref(start), vars_for_line) or ""
+    )
     if not start_type.startswith("uint"):
         return []
     stop_start, _stop_end, stop = stop_span
@@ -691,8 +694,8 @@ def _range_stop_max_value_cast_edits(
 
 
 def _infer_range_bound(start: str, stop: str, values: dict[str, int] | None = None) -> str | None:
-    start = start.strip()
-    stop = stop.strip()
+    start = _normalize_range_storage_ref(start.strip())
+    stop = _normalize_range_storage_ref(stop.strip())
     values = values or {}
     escaped = re.escape(start)
     plus_match = re.fullmatch(rf"{escaped}\s*\+\s*(.+)", stop)
@@ -702,6 +705,17 @@ def _infer_range_bound(start: str, stop: str, values: dict[str, int] | None = No
     if minus_match:
         return _range_bound_literal(minus_match.group(1), values)
     return None
+
+
+def _normalize_range_storage_ref(expr: str) -> str:
+    if "self" not in expr or "." not in expr:
+        return expr
+    mask = code_mask(expr)
+    return re.sub(
+        r"\bself[ \t]*\.[ \t]*",
+        lambda match: "self." if span_is_code(mask, match.start(), match.end()) else match[0],
+        expr,
+    )
 
 
 def _range_bound_literal(value: str, values: dict[str, int]) -> str | None:
@@ -855,14 +869,15 @@ def _negative_range_loop_operand_type(
 
 RULES = (
     Rule(
-        "signed_negative_range_bounds",
-        runner=_signed_negative_range_bounds,
-        changes=(crossing("VY052", (0, 4, 0)),),
-    ),
-    Rule(
         "sentinel_range_bound",
         runner=_sentinel_range_bound,
         changes=(crossing("VY071", (0, 4, 0)), crossing("VYD017", (0, 4, 0))),
+    ),
+    Rule("typed_range_loops", runner=_typed_range_loops, changes=(crossing("VY070", (0, 4, 0)),)),
+    Rule(
+        "signed_negative_range_bounds",
+        runner=_signed_negative_range_bounds,
+        changes=(crossing("VY052", (0, 4, 0)),),
     ),
     Rule(
         "range_bound",
@@ -873,7 +888,6 @@ RULES = (
             crossing("VYD014", (0, 3, 10)),
         ),
     ),
-    Rule("typed_range_loops", runner=_typed_range_loops, changes=(crossing("VY070", (0, 4, 0)),)),
     Rule(
         "flag_or_enum_return_casts",
         runner=_flag_or_enum_return_casts,

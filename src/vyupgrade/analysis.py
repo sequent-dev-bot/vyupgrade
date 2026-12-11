@@ -8,6 +8,7 @@ from functools import cached_property
 
 from .constant_evaluation import integer_constant_values
 from .source import (
+    IDENT_RE,
     code_mask,
     find_matching,
     logical_statement_tokens,
@@ -250,7 +251,7 @@ def parse_source_facts(source: str) -> SourceFacts:
                     if last.string != ":":
                         # A single-line suite shares its row with the header.
                         visible = pending
-            elif len(tokens) > 1 and tokens[1].string == ":":
+            elif first.string == "(" or (len(tokens) > 1 and tokens[1].string == ":"):
                 if decl := _parse_var_decl(_statement_text(tokens), _known_type_names(facts)):
                     name, typ = decl
                     facts.local_declarations[row] = decl
@@ -712,15 +713,16 @@ def _parse_params(params: str) -> dict[str, str]:
 
 
 def _parse_var_decl(line: str, known_types: set[str] | None = None) -> tuple[str, str] | None:
-    if line.startswith(("event ", "struct ", "interface ", "flag ", "enum ", "implements:")):
+    target, colon, annotation = line.partition(":")
+    if not colon:
         return None
-    match = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^=#]+)", line)
-    if not match:
+    name = _strip_outer_parens(target.strip())
+    if name == "implements" or IDENT_RE.fullmatch(name) is None:
         return None
-    type_name = _strip_default(match.group(2).strip().rstrip(","))
+    type_name = _strip_default(annotation.split("#", 1)[0]).rstrip(",")
     if not _looks_like_type(type_name, known_types or set()):
         return None
-    return match.group(1), type_name
+    return name, type_name
 
 
 def _strip_default(type_part: str) -> str:
