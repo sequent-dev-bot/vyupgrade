@@ -1050,7 +1050,9 @@ def _enclosing_argument_has_unsigned_context(
         if spans is None:
             continue
         for start, end, arg in spans:
-            if start <= offset <= end and _has_unsigned_context(arg, vars_for_line, facts):
+            if start <= offset <= end and _has_unsigned_context(
+                _boolean_arm(arg, offset - start), vars_for_line, facts
+            ):
                 return True
     return False
 
@@ -1411,7 +1413,21 @@ def _local_expression(source: str, index: int) -> str:
         (pos for pos, char in enumerate(expr) if char == "#" and (pos == 0 or mask[pos - 1])),
         None,
     )
-    return expr[:comment_start] if comment_start is not None else expr
+    if comment_start is not None:
+        expr = expr[:comment_start]
+    return _boolean_arm(expr, index - start)
+
+
+def _boolean_arm(expr: str, offset: int) -> str:
+    start = 0
+    mask = code_mask(expr)
+    for match in re.finditer(r"\b(?:and|or)\b", expr):
+        if not span_is_code(mask, match.start(), match.end()):
+            continue
+        if match.start() > offset:
+            return expr[start:match.start()]
+        start = match.end()
+    return expr[start:]
 
 
 def _inside_array_subscript(
@@ -1424,12 +1440,12 @@ def _inside_array_subscript(
 def _enclosing_subscript_root(source: str, index: int) -> str | None:
     line_start = source.rfind("\n", 0, index) + 1
     open_index = source.rfind("[", line_start, index)
-    if open_index == -1:
-        return None
-    close_index = find_matching(source, open_index, "[", "]")
-    if close_index is None or not (open_index < index < close_index):
-        return None
-    return _subscript_root(source, line_start, open_index)
+    while open_index != -1:
+        close_index = find_matching(source, open_index, "[", "]")
+        if close_index is not None and index < close_index:
+            return _subscript_root(source, line_start, open_index)
+        open_index = source.rfind("[", line_start, open_index)
+    return None
 
 
 def _inside_subscript(source: str, index: int) -> bool:

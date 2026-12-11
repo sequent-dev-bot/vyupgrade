@@ -1386,3 +1386,41 @@ def g(total: bool, values: bool, offset: int256) -> uint256:
 
     assert "return convert(self.values[NEG + offset] + self.total, int256)" in result.source
     assert "return self.values[NEG + offset] + self.total" in result.source
+
+
+def test_signed_arithmetic_does_not_use_unsigned_peers_in_other_boolean_arms(config) -> None:
+    source = """# @version 0.3.10
+total: uint256
+NEG: constant(int256) = -1
+
+@external
+@view
+def f(total: bool, x: int256) -> bool:
+    return NEG * x < 0 and self.total > 0
+
+@external
+@view
+def g(total: bool, x: int256) -> bool:
+    return self.total > 0 or NEG * x < 0
+"""
+
+    result = apply_rules(source, config())
+
+    assert "return NEG * x < 0 and self.total > 0" in result.source
+    assert "return self.total > 0 or NEG * x < 0" in result.source
+
+
+def test_signed_map_key_keeps_signed_constant_after_nested_subscript(config) -> None:
+    source = """# @version 0.3.10
+values: HashMap[int256, uint256]
+NEG: constant(int256) = -1
+
+@external
+@view
+def f(x: uint256, a: int256[2]) -> uint256:
+    return x + self.values[a[0] + NEG]
+"""
+
+    result = apply_rules(source, config())
+
+    assert "return x + self.values[a[0] + NEG]" in result.source

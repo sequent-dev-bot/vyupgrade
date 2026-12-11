@@ -451,6 +451,8 @@ def infer_expr_type(
     expr = _strip_outer_parens(expr)
     if re.fullmatch(r"\d(?:_?\d)*", expr):
         return "uint256"
+    if re.fullmatch(r"[+-]?(?:\d(?:_?\d)*\.(?:\d(?:_?\d)*)?|\.\d(?:_?\d)*)", expr):
+        return "decimal"
     minmax_type = _infer_minmax_type(expr, vars_for_line, facts)
     if minmax_type is not None:
         return minmax_type

@@ -83,11 +83,8 @@ def _integer_division(
                 )
                 and _multiline_integer_division_context(source, line_start)
             )
-            or (
-                (left_is_integer or right_is_integer)
-                and _multiline_integer_division_assignment_context(
-                    source, line_start, vars_for_line, facts
-                )
+            or _multiline_integer_division_assignment_context(
+                source, line_start, vars_for_line, facts
             )
             or (
                 _integerish_expression(
@@ -415,8 +412,10 @@ def _multiline_integer_division_assignment_context(
         )
         if match is None:
             continue
-        target_type = infer_expr_type(match.group(1), vars_for_line, facts)
-        return is_integer_type(target_type)
+        target = match.group(1)
+        return is_integer_type(infer_expr_type(target, vars_for_line, facts)) and is_integer_type(
+            infer_expr_type(target, vars_for_line)
+        )
     return False
 
 

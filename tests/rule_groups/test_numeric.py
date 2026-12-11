@@ -1371,11 +1371,13 @@ denominator: decimal
 @view
 def f():
     assert convert(self.numerator / self.denominator, uint256) == 1
+    assert convert((3.0) / 2.0, uint256) == 1
 """
 
     result = apply_rules(source, config())
 
     assert "assert convert(self.numerator / self.denominator, uint256) == 1" in result.source
+    assert "assert convert((3.0) / 2.0, uint256) == 1" in result.source
 
 
 def test_standalone_integer_division_across_comments(config) -> None:
@@ -1395,3 +1397,35 @@ def f(x: uint256, y: uint256) -> uint256:
     result = apply_rules(source, config())
 
     assert "        //\n" in result.source
+
+
+def test_standalone_integer_division_uses_destination_for_untyped_operands(config) -> None:
+    source = """# @version 0.3.10
+
+
+
+@external
+@view
+def f(x: int256, y: int256) -> int256:
+    z: int256 = 0
+    z = (
+        abs(x)
+        /
+        abs(y)
+    )
+    return z
+
+@external
+def g(x: uint256, y: uint256, c: bool) -> uint256:
+    z: uint256 = 0
+    z = (
+        (x if c else y)
+        /
+        (y if c else x)
+    )
+    return z
+"""
+
+    result = apply_rules(source, config())
+
+    assert result.source.count("        //\n") == 2
