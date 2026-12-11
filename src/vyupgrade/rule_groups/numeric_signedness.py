@@ -72,8 +72,11 @@ def _mixed_signed_unsigned_arithmetic(
         lhs_type = None
         storage_lhs_type = None
         if rhs_offset:
-            if code_line.lstrip().startswith("self."):
-                storage_lhs_type = _lhs_assigned_type(code_line, facts.storage_vars)
+            lhs = code_line[:rhs_offset].lstrip()
+            if lhs.startswith("self."):
+                storage_lhs_type = infer_expr_type(
+                    lhs.rstrip("=+-*/%&|^<>"), vars_for_line, facts
+                )
             lhs_type = (
                 _lhs_declared_type(code_line)
                 or _lhs_assigned_type(code_line, vars_for_line)
@@ -189,7 +192,7 @@ def _mixed_signed_unsigned_arithmetic(
                         and not _signed_name_has_unsigned_context(
                             rhs, match.start(), name, lhs_type, vars_for_line, facts,
                             check_storage=True,
-                            lhs_matches_storage=lhs_matches_storage,
+                            storage_lhs_type=storage_lhs_type,
                         )
                     )
                     or _is_signed_integer_type(
@@ -1086,7 +1089,7 @@ def _signed_name_has_unsigned_context(
     facts: SourceFacts,
     *,
     check_storage: bool = False,
-    lhs_matches_storage: bool = True,
+    storage_lhs_type: str | None = None,
 ) -> bool:
     if _is_signed_integer_type(lhs_type):
         return False
@@ -1099,7 +1102,7 @@ def _signed_name_has_unsigned_context(
     ):
         return False
     if _is_unsigned_integer_type(lhs_type):
-        return lhs_matches_storage
+        return storage_lhs_type is None or _is_unsigned_integer_type(storage_lhs_type)
     root = _enclosing_subscript_root(source, index)
     storage_facts = facts if check_storage else None
     if _subscript_expects_unsigned(root, vars_for_line):

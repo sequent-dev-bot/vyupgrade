@@ -1311,6 +1311,38 @@ def write(signed: uint256, unsigned: int256, xs: int256[2], ys: uint256[2], entr
         assert f"self.{assignment}" in result.source
 
 
+def test_signedness_rewrites_preserve_casts_in_nested_storage_assignments(config) -> None:
+    source = """# @version 0.3.10
+entries: HashMap[int256, HashMap[int256, int256]]
+
+@external
+def write(entries: int256[2]):
+    for i in range(3):
+        self.entries[0][0] = i
+        self.entries [0][0] = i
+"""
+
+    result = apply_rules(source, config())
+
+    assert "self.entries[0][0] = convert(i, int256)" in result.source
+    assert "self.entries [0][0] = convert(i, int256)" in result.source
+
+
+def test_signedness_rewrites_preserve_cast_for_same_signedness_assignment_shadow(config) -> None:
+    source = """# @version 0.3.10
+out: uint256
+POS: constant(int256) = 2
+
+@external
+def write(out: uint128):
+    self.out = POS + 1
+"""
+
+    result = apply_rules(source, config())
+
+    assert "self.out = convert(POS, uint256) + 1" in result.source
+
+
 def test_signedness_rewrites_use_storage_comparison_peer(config) -> None:
     source = """# @version 0.3.10
 counter: uint256
