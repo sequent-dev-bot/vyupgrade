@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from dataclasses import dataclass
 
 from ..analysis import (
@@ -40,6 +41,61 @@ class _FlagMemberList:
     replacement: str
 
 
+class _RangePeerScope:
+    def __init__(self, context: RuleContext) -> None:
+        self.source = context.source
+        self.mask = context.code_mask
+        self.facts = context.facts
+        self.offsets = line_offsets(self.source)
+        self.statement_starts = [first.start for first, _last in logical_statements(self.source)]
+
+    def counter_type(
+        self,
+        loop_var: str,
+        body_start: int,
+        header_line: int,
+        indent: int,
+        default_type: str,
+        inferred_loop_types: dict[int, str] | None = None,
+    ) -> str:
+        body_end = next(
+            (
+                self.offsets[row - 1]
+                for row, col in self.statement_starts
+                if row > header_line and col <= indent
+            ),
+            len(self.source),
+        )
+        body = "".join(
+            char if is_code or char in "\r\n" else " "
+            for char, is_code in zip(
+                self.source[body_start:body_end], self.mask[body_start:body_end], strict=True
+            )
+        )
+        signed = default_type == "int256"
+        operator = r"\*" if signed else r"[<>]=?|==|!=|[-+]"
+        operator = rf"\s*(?:{operator})\s*"
+        loop = re.escape(loop_var)
+        peer = r"(?:self\.)?[A-Za-z_][A-Za-z0-9_]*"
+        patterns = (
+            rf"(?<![\w.]){loop}{operator}({peer})(?![\w.])",
+            rf"(?<![\w.])({peer}){operator}{loop}(?![\w.])",
+        )
+        candidates = set()
+        for pattern in patterns:
+            for match in re.finditer(pattern, body):
+                line = bisect_right(self.offsets, body_start + match.start(1))
+                variables = self.facts.vars_at_line(line, inferred_loop_types)
+                type_name = normalize_type(
+                    self.facts.declared_reference_type(match.group(1), variables) or ""
+                )
+                if signed and _is_signed_integer_type(type_name):
+                    return type_name
+                if not signed and _is_narrow_unsigned_integer_type(type_name):
+                    candidates.add(type_name)
+        return candidates.pop() if len(candidates) == 1 else default_type
+
+
 def _typed_range_loops(rule_context: RuleContext) -> tuple[str, list[Fix], list[Diagnostic]]:
     source = rule_context.source
     fixes: list[Fix] = []
@@ -51,8 +107,7 @@ def _typed_range_loops(rule_context: RuleContext) -> tuple[str, list[Fix], list[
         r"^([ \t]*)for[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+in[ \t]+(.+?):", re.MULTILINE
     )
     inferred_loop_types: dict[int, str] = {}
-    offsets = line_offsets(source)
-    statement_starts = [first.start for first, _last in logical_statements(source)]
+    peer_scope = _RangePeerScope(rule_context)
 
     for match in pattern.finditer(source):
         if not _line_match_starts_outside_string(source, mask, match.start()):
@@ -71,24 +126,13 @@ def _typed_range_loops(rule_context: RuleContext) -> tuple[str, list[Fix], list[
             annotated_iterable = iterable
         if var_type is None:
             continue
-        if var_type == "uint256" and _range_iterable_has_literal_bounds(iterable):
-            indent = len(match.group(1))
-            end = next(
-                (offsets[row - 1] for row, col in statement_starts if row > line and col <= indent),
-                len(source),
+        if (
+            (var_type == "uint256" and _range_iterable_has_literal_bounds(iterable))
+            or (var_type == "int256" and _range_iterable_has_leading_negative_start(iterable))
+        ):
+            var_type = peer_scope.counter_type(
+                match.group(2), match.end(), line, len(match.group(1)), var_type, inferred_loop_types
             )
-            start = match.end()
-            body = "".join(
-                char if is_code or char in "\r\n" else " "
-                for char, is_code in zip(source[start:end], mask[start:end], strict=True)
-            )
-            var_type = _narrow_unsigned_range_loop_operand_type(
-                body, match.group(2), vars_for_line, facts
-            ) or var_type
-        if var_type == "int256" and _range_iterable_has_leading_negative_start(iterable):
-            var_type = _negative_range_loop_operand_type(
-                source[match.end() :], match.group(2), vars_for_line
-            ) or var_type
         before = match.group(0)
         after = f"{match.group(1)}for {match.group(2)}: {var_type} in {annotated_iterable}:"
         edits.append(TextEdit(match.start(), match.end(), after))
@@ -155,6 +199,7 @@ def _signed_negative_range_bounds(
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
     mask = rule_context.code_mask
+    peer_scope = _RangePeerScope(rule_context)
     for match in re.finditer(r"\brange\s*\(", source):
         if not span_is_code(mask, match.start(), match.end()):
             continue
@@ -171,7 +216,8 @@ def _signed_negative_range_bounds(
         name = _negative_range_bound_name(first)
         if name is None:
             continue
-        vars_for_line = facts.vars_at_line(line_number(source, match.start()))
+        line = line_number(source, match.start())
+        vars_for_line = facts.vars_at_line(line)
         if not _is_unsigned_integer_type(vars_for_line.get(name)):
             continue
         line_start = source.rfind("\n", 0, match.start()) + 1
@@ -179,13 +225,12 @@ def _signed_negative_range_bounds(
             r"\bfor\s+([A-Za-z_][A-Za-z0-9_]*)(?::[^:]+)?\s+in\s+$",
             source[line_start : match.start()],
         )
-        target_type = (
-            _negative_range_loop_operand_type(
-                source[close:], loop_var_match.group(1), vars_for_line
+        target_type = "int256"
+        if loop_var_match is not None:
+            indent = _line_indent(source[line_start : match.start()])
+            target_type = peer_scope.counter_type(
+                loop_var_match.group(1), close + 1, line, indent, target_type
             )
-            if loop_var_match is not None
-            else None
-        ) or "int256"
         bound = str(constant_values.get(name, name))
         if not any(arg.partition("=")[0].strip() == "bound" for _s, _e, arg in arg_spans):
             edits.append(TextEdit(close, close, f", bound={bound}"))
@@ -753,40 +798,9 @@ def _range_iterable_has_literal_bounds(iterable: str) -> bool:
     return bool(args) and all(_literal_integer(arg.strip()) for arg in args)
 
 
-def _narrow_unsigned_range_loop_operand_type(
-    body: str, loop_var: str, vars_for_line: dict[str, str], facts: SourceFacts
-) -> str | None:
-    loop = re.escape(loop_var)
-    name = r"(?:self\.)?[A-Za-z_][A-Za-z0-9_]*"
-    operator = r"\s*(?:[<>]=?|==|!=|[-+])\s*"
-    peers = re.findall(rf"(?<![\w.]){loop}{operator}({name})(?![\w.])", body)
-    peers += re.findall(rf"(?<![\w.])({name}){operator}{loop}(?![\w.])", body)
-    candidate_types = set()
-    for peer in peers:
-        type_name = normalize_type(facts.declared_reference_type(peer, vars_for_line) or "")
-        if _is_narrow_unsigned_integer_type(type_name):
-            candidate_types.add(type_name)
-    return next(iter(candidate_types)) if len(candidate_types) == 1 else None
-
-
 def _is_narrow_unsigned_integer_type(type_name: str) -> bool:
     match = re.fullmatch(r"uint(\d+)", normalize_type(type_name))
     return match is not None and int(match.group(1)) < 256
-
-
-def _negative_range_loop_operand_type(
-    following_source: str, loop_var: str, vars_for_line: dict[str, str]
-) -> str | None:
-    for name, type_name in vars_for_line.items():
-        normalized = normalize_type(type_name)
-        if not _is_signed_integer_type(normalized):
-            continue
-        if re.search(
-            rf"\b(?:{re.escape(loop_var)}\s*\*\s*{re.escape(name)}|{re.escape(name)}\s*\*\s*{re.escape(loop_var)})\b",
-            following_source,
-        ):
-            return normalized
-    return None
 
 
 RULES = (

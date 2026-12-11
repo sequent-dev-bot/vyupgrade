@@ -54,8 +54,8 @@ def _integer_division(
         line = source[line_start:line_end]
         if re.match(r"\s*(?:from|import)\b", line):
             continue
-        left = _read_left_operand(source, match.start())
-        right = _read_right_operand(source, match.end())
+        left = _read_left_operand(source, match.start(), mask)
+        right = _read_right_operand(source, match.end(), mask)
         vars_for_line = facts.vars_at_line(line_number(source, match.start()))
         left_type = infer_expr_type(left, vars_for_line, facts)
         right_type = infer_expr_type(right, vars_for_line, facts)
@@ -66,7 +66,10 @@ def _integer_division(
         right_is_integer = is_integer_type(right_type) or _integerish_expression(
             right, vars_for_line, facts, division_context=True
         )
-        if (
+        integer_operands_possible = all(
+            typ is None or is_integer_type(typ) for typ in (left_type, right_type)
+        )
+        if integer_operands_possible and (
             (left_is_integer and right_is_integer)
             or (
                 _integerish_expression(line[:slash_col], vars_for_line, facts, division_context=True)
@@ -82,7 +85,6 @@ def _integer_division(
             )
             or (
                 (left_is_integer or right_is_integer)
-                and all(typ is None or is_integer_type(typ) for typ in (left_type, right_type))
                 and _multiline_integer_division_assignment_context(
                     source, line_start, vars_for_line, facts
                 )
@@ -221,16 +223,16 @@ def _bitwise(
     return current, fixes, diagnostics
 
 
-def _read_left_operand(source: str, index: int) -> str:
+def _read_left_operand(source: str, index: int, mask: list[bool]) -> str:
     i = index - 1
-    while i >= 0 and source[i].isspace():
+    while i >= 0 and (source[i].isspace() or not mask[i]):
         i -= 1
     if i >= 0 and source[i] == ")":
         open_index = _find_matching_open(source, i)
         if open_index is not None:
             start = _read_indexed_expression_start(source, open_index)
             if start < open_index and source[start] == ".":
-                target = _read_left_operand(source, start)
+                target = _read_left_operand(source, start, mask)
                 return f"{target}{source[start : i + 1]}"
             if start < open_index:
                 return source[start : i + 1]
@@ -253,9 +255,9 @@ def _read_indexed_expression_start(source: str, open_index: int) -> int:
     return i + 1
 
 
-def _read_right_operand(source: str, index: int) -> str:
+def _read_right_operand(source: str, index: int, mask: list[bool]) -> str:
     i = index
-    while i < len(source) and source[i].isspace():
+    while i < len(source) and (source[i].isspace() or not mask[i]):
         i += 1
     start = i
     if source.startswith(("staticcall ", "extcall "), i):

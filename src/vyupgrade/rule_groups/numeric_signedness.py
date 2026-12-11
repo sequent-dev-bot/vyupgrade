@@ -163,8 +163,10 @@ def _mixed_signed_unsigned_arithmetic(
                         source, start, name, facts, vars_for_line
                     )
                     is not None
-                    or _signed_subscript_key_target_type(source, start, name, vars_for_line, facts)
-                    is not None
+                    or (
+                        (root := _enclosing_subscript_root(source, start)) is not None
+                        and indexed_value_type(_root_type(root, vars_for_line, facts)) is not None
+                    )
                     or (
                         comparison_target is None
                         and not _signed_name_has_unsigned_context(
@@ -378,6 +380,14 @@ def _mixed_signed_unsigned_arithmetic(
         if not _has_unsigned_context(expr, vars_for_line, facts):
             continue
         absolute_expr_start = match.end() + expr_start
+        index_spans = [
+            (bracket.start(), index_end)
+            for bracket in re.finditer(r"\[", expr)
+            if mask[absolute_expr_start + bracket.start()]
+            and (root := _subscript_root(expr, 0, bracket.start())) is not None
+            and indexed_value_type(_root_type(root, vars_for_line, facts)) is not None
+            and (index_end := find_matching(expr, bracket.start(), "[", "]")) is not None
+        ]
         for name, type_name in sorted(
             vars_for_line.items(), key=lambda item: len(item[0]), reverse=True
         ):
@@ -390,6 +400,7 @@ def _mixed_signed_unsigned_arithmetic(
                     _inside_attribute_access(source, start, end)
                     or _inside_nested_convert_call(source, start, match.end() - 1)
                     or _inside_type_subscript(source, start)
+                    or any(lo < name_match.start() < hi for lo, hi in index_spans)
                 ):
                     continue
                 replacement = f"convert({name}, uint256)"
@@ -1406,17 +1417,19 @@ def _local_expression(source: str, index: int) -> str:
 def _inside_array_subscript(
     source: str, index: int, vars_for_line: dict[str, str], facts: SourceFacts
 ) -> bool:
+    root = _enclosing_subscript_root(source, index)
+    return root is not None and _subscript_expects_unsigned(root, vars_for_line, facts)
+
+
+def _enclosing_subscript_root(source: str, index: int) -> str | None:
     line_start = source.rfind("\n", 0, index) + 1
     open_index = source.rfind("[", line_start, index)
     if open_index == -1:
-        return False
+        return None
     close_index = find_matching(source, open_index, "[", "]")
     if close_index is None or not (open_index < index < close_index):
-        return False
-    root = _subscript_root(source, line_start, open_index)
-    if root is None:
-        return False
-    return _subscript_expects_unsigned(root, vars_for_line, facts)
+        return None
+    return _subscript_root(source, line_start, open_index)
 
 
 def _inside_subscript(source: str, index: int) -> bool:

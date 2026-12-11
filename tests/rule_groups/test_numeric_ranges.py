@@ -790,3 +790,45 @@ def f(limit: uint256):
     result = apply_rules(source, config())
 
     assert "for i: uint256 in range(300):" in result.source
+
+
+def test_literal_range_resolves_loop_local_peer(config) -> None:
+    source = """# @version 0.3.10
+limit: uint8
+total: uint256
+
+@external
+def f():
+    for i in range(300):
+        limit: uint256 = 299
+        if i < limit:
+            self.total += i
+"""
+
+    result = apply_rules(source, config())
+
+    assert "for i: uint256 in range(300):" in result.source
+
+
+@pytest.mark.parametrize(
+    ("body", "other_function"),
+    [
+        ("        # i * n", ""),
+        ("", "\n@external\ndef g(i: int8, n: int8) -> int8:\n    return i * n\n"),
+    ],
+    ids=["comment", "later-function"],
+)
+def test_negative_range_uses_only_code_in_its_own_suite(config, body, other_function) -> None:
+    source = f"""# @version 0.3.10
+total: int256
+
+@external
+def f(n: int8):
+    for i in range(-300, 0):
+        self.total += i
+{body}
+{other_function}"""
+
+    result = apply_rules(source, config())
+
+    assert "for i: int256 in range(-300, 0):" in result.source

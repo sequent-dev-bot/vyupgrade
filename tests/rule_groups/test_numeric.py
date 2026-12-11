@@ -1360,3 +1360,38 @@ def f(total: bool):
     result = apply_rules(source, config())
 
     assert "            /\n" in result.source
+
+
+def test_decimal_division_inside_assertion(config) -> None:
+    source = """# @version 0.3.10
+numerator: decimal
+denominator: decimal
+
+@external
+@view
+def f():
+    assert convert(self.numerator / self.denominator, uint256) == 1
+"""
+
+    result = apply_rules(source, config())
+
+    assert "assert convert(self.numerator / self.denominator, uint256) == 1" in result.source
+
+
+def test_standalone_integer_division_across_comments(config) -> None:
+    source = """# @version 0.3.10
+@external
+def f(x: uint256, y: uint256) -> uint256:
+    z: uint256 = 0
+    z = (
+        x  # numerator
+        /
+        # denominator
+        y
+    )
+    return z
+"""
+
+    result = apply_rules(source, config())
+
+    assert "        //\n" in result.source

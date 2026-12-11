@@ -1346,3 +1346,43 @@ def lookup(values: int256, x: int256, y: int256) -> uint256:
 """
     result = apply_rules(source, config())
     assert "return self.values[x - y]" in result.source
+
+
+def test_unsigned_storage_peer_does_not_cast_signed_map_keys(config) -> None:
+    source = """# @version 0.3.10
+total: uint256
+values: HashMap[int256, uint256]
+NEG: constant(int256) = -1
+
+@external
+@view
+def f(total: bool) -> int256:
+    return convert(self.values[NEG] + self.values[NEG - 1] + self.total, int256)
+"""
+
+    result = apply_rules(source, config())
+
+    assert "return convert(self.values[NEG] + self.values[NEG - 1] + self.total, int256)" in result.source
+
+
+def test_unsigned_storage_peer_does_not_cast_signed_array_index_arithmetic(config) -> None:
+    source = """# @version 0.3.10
+total: uint256
+values: uint256[4]
+NEG: constant(int256) = -1
+
+@external
+@view
+def f(total: bool, values: bool, offset: int256) -> int256:
+    return convert(self.values[NEG + offset] + self.total, int256)
+
+@external
+@view
+def g(total: bool, values: bool, offset: int256) -> uint256:
+    return self.values[NEG + offset] + self.total
+"""
+
+    result = apply_rules(source, config())
+
+    assert "return convert(self.values[NEG + offset] + self.total, int256)" in result.source
+    assert "return self.values[NEG + offset] + self.total" in result.source
