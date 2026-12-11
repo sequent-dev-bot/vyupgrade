@@ -44,7 +44,7 @@ def _mixed_signed_unsigned_arithmetic(
     facts = rule_context.facts
     constant_values = integer_constant_values(source, rule_context.compiler_facts.ast)
     mask = rule_context.code_mask
-    index_mask = _typed_index_mask(source, mask, facts)
+    index_openings = _typed_index_openings(source, mask, facts)
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
     offset = 0
@@ -164,7 +164,7 @@ def _mixed_signed_unsigned_arithmetic(
                         source, start, name, facts, vars_for_line
                     )
                     is not None
-                    or index_mask[start]
+                    or index_openings[start] >= 0
                     or (
                         comparison_target is None
                         and not _signed_name_has_unsigned_context(
@@ -390,7 +390,7 @@ def _mixed_signed_unsigned_arithmetic(
                     _inside_attribute_access(source, start, end)
                     or _inside_nested_convert_call(source, start, match.end() - 1)
                     or _inside_type_subscript(source, start)
-                    or index_mask[start]
+                    or index_openings[start] >= absolute_expr_start
                     or not _has_unsigned_context(
                         _boolean_arm(expr, name_match.start()), vars_for_line, facts
                     )
@@ -1439,8 +1439,8 @@ def _inside_array_subscript(
     return root is not None and _subscript_expects_unsigned(root, vars_for_line, facts)
 
 
-def _typed_index_mask(source: str, mask: list[bool], facts: SourceFacts) -> list[bool]:
-    protected = [False] * len(source)
+def _typed_index_openings(source: str, mask: list[bool], facts: SourceFacts) -> list[int]:
+    index_openings = [-1] * len(source)
     for bracket in re.finditer(r"\[", source):
         opening = bracket.start()
         if not mask[opening]:
@@ -1454,8 +1454,8 @@ def _typed_index_mask(source: str, mask: list[bool], facts: SourceFacts) -> list
             continue
         closing = find_matching(source, opening, "[", "]")
         if closing is not None:
-            protected[opening + 1 : closing] = [True] * (closing - opening - 1)
-    return protected
+            index_openings[opening + 1 : closing] = [opening] * (closing - opening - 1)
+    return index_openings
 
 
 def _inside_subscript(source: str, index: int) -> bool:
