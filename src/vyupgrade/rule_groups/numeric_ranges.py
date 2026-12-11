@@ -9,6 +9,7 @@ from ..analysis import (
     SourceFacts,
     infer_expr_type,
     is_integer_type,
+    iter_code_matches,
     iterable_element_type,
     normalize_type,
 )
@@ -22,7 +23,6 @@ from ..rule_registry import Rule, RuleContext, crossing
 from ..source import (
     TextEdit,
     apply_edits,
-    code_mask,
     find_matching,
     line_number,
     logical_statement_tokens,
@@ -189,7 +189,7 @@ def _signed_negative_range_bounds(
             fixes.append(
                 Fix(
                     "VY071",
-                    line_number(source, match.start()),
+                    line,
                     "added signed negative range bound",
                     f"range({raw_args})",
                     f"range({raw_args}, bound={bound})",
@@ -385,11 +385,11 @@ def _range_loop_var_type(iterable: str, vars_for_line: dict[str, str]) -> str:
         return "uint256"
     if _leading_negative_expression(positional[0]):
         return "int256"
-    start_type = infer_expr_type(_normalize_range_storage_ref(positional[0]), vars_for_line)
-    if len(positional) > 1 and is_integer_type(start_type) and not _literal_integer(positional[0]):
-        return start_type
-    bound = positional[1] if len(positional) > 1 else positional[0]
-    bound_type = infer_expr_type(_normalize_range_storage_ref(bound), vars_for_line)
+    bound_type = infer_expr_type(_normalize_range_storage_ref(positional[0]), vars_for_line)
+    if len(positional) > 1:
+        if is_integer_type(bound_type) and not _literal_integer(positional[0]):
+            return bound_type
+        bound_type = infer_expr_type(_normalize_range_storage_ref(positional[1]), vars_for_line)
     return bound_type if is_integer_type(bound_type) else "uint256"
 
 
@@ -710,12 +710,11 @@ def _infer_range_bound(start: str, stop: str, values: dict[str, int] | None = No
 def _normalize_range_storage_ref(expr: str) -> str:
     if "self" not in expr or "." not in expr:
         return expr
-    mask = code_mask(expr)
-    return re.sub(
-        r"\bself[ \t]*\.[ \t]*",
-        lambda match: "self." if span_is_code(mask, match.start(), match.end()) else match[0],
-        expr,
-    )
+    pattern = re.compile(r"\bself[ \t]*\.[ \t]*")
+    edits = [
+        TextEdit(match.start(), match.end(), "self.") for match in iter_code_matches(expr, pattern)
+    ]
+    return apply_edits(expr, edits)
 
 
 def _range_bound_literal(value: str, values: dict[str, int]) -> str | None:
