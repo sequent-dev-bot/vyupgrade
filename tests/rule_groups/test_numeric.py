@@ -59,7 +59,10 @@ def f(x: uint256, y: uint256, z: uint256) -> uint256:
 
 
 @pytest.mark.parametrize("comment", ["", "        # division\n"])
-def test_lone_division_operator_reads_multiline_grouped_operands(config, comment: str) -> None:
+@pytest.mark.parametrize("divisor", ["y", "2 + 4"])
+def test_lone_division_operator_reads_multiline_grouped_operands(
+    config, comment: str, divisor: str,
+) -> None:
     source = f"""# @version 0.3.10
 @external
 def f(x: uint256, y: uint256) -> uint256:
@@ -70,7 +73,7 @@ def f(x: uint256, y: uint256) -> uint256:
         )
 {comment}        /
 {comment}        (
-            y
+            {divisor}
         )
     )
     return value

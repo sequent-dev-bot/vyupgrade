@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import re
 
-from ..analysis import SourceFacts, infer_expr_type, is_integer_type, normalize_type, strip_outer_parens
+from ..analysis import SourceFacts, infer_expr_type, is_integer_type, normalize_type
 from ..rule_helpers import operator_operand
 from ..source import TextEdit, apply_edits
 from .numeric_types import is_signed_integer_type, is_unsigned_integer_type
@@ -27,7 +27,11 @@ _PURE_BUILTINS = frozenset(
         "unsafe_sub",
     }
 )
-_INTEGER_LITERAL = re.compile(r"0x[0-9A-Fa-f_]+|\d[\d_]*")
+_INTEGER_LITERAL = re.compile(r"[0-9][0-9_]*")
+_UNTYPED_INTEGER = "integer literal"
+_ARITHMETIC = (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow)
+_BITWISE = (ast.BitAnd, ast.BitOr, ast.BitXor)
+_SHIFTS = (ast.LShift, ast.RShift)
 
 
 def constant_shift_replacement(value: str, amount: int) -> str:
@@ -93,31 +97,47 @@ def integer_expression_type(
     constant_values: dict[str, int] | None = None,
     *, include_bitwise: bool = False,
 ) -> str | None:
-    """Return the integer type of ``expr``, or None when source text does not determine it.
+    """Return a concrete integer type, an untyped integer literal, or no evidence."""
+    constants = constant_values or {}
+    source = f"({expr.strip()}\n)"
 
-    Vyper requires both operands of arithmetic and bitwise operators to share a type (untyped
-    literals adapt), so arithmetic has the type its typed operands agree on.
-    """
-    expr = strip_outer_parens(expr.strip())
-    if include_bitwise and expr.startswith("~"):
-        return integer_expression_type(
-            expr[1:], vars_for_line, facts, constant_values, include_bitwise=True
-        )
-    inferred = infer_expr_type(expr, vars_for_line, facts, preserve_shape=True)
-    if is_integer_type(inferred):
-        return normalize_type(inferred)
-    operands = _arithmetic_operands(expr, include_bitwise=include_bitwise)
-    if operands == [expr]:
+    def type_of(node: ast.expr) -> str | None:
+        if isinstance(node, ast.Constant):
+            spelling = ast.get_source_segment(source, node)
+            return _UNTYPED_INTEGER if spelling and _INTEGER_LITERAL.fullmatch(spelling) else None
+        if isinstance(node, ast.Name) and node.id in constants:
+            return _UNTYPED_INTEGER
+        if isinstance(node, ast.UnaryOp):
+            if isinstance(node.op, (ast.UAdd, ast.USub)) or (
+                include_bitwise and isinstance(node.op, ast.Invert)
+            ):
+                return type_of(node.operand)
+            return None
+        if isinstance(node, ast.BinOp):
+            operator = node.op
+            if include_bitwise and isinstance(operator, _SHIFTS):
+                return type_of(node.left) if type_of(node.right) is not None else None
+            if isinstance(operator, _ARITHMETIC) or (
+                include_bitwise and isinstance(operator, _BITWISE)
+            ):
+                left, right = type_of(node.left), type_of(node.right)
+                if left == _UNTYPED_INTEGER:
+                    return right
+                if right == _UNTYPED_INTEGER or left == right:
+                    return left
+            return None
+        return reference_type(ast.unparse(node))
+
+    def reference_type(text: str) -> str | None:
+        inferred = infer_expr_type(text, vars_for_line, facts, preserve_shape=True)
+        return normalize_type(inferred) if is_integer_type(inferred) else None
+
+    try:
+        return type_of(ast.parse(source, mode="eval").body)
+    except (SyntaxError, ValueError):
+        return reference_type(expr) if expr.lstrip().startswith(("extcall ", "staticcall ")) else None
+    except RecursionError:
         return None
-    operand_types = {
-        integer_expression_type(
-            operand, vars_for_line, facts, constant_values, include_bitwise=include_bitwise
-        )
-        for operand in operands
-        if not _INTEGER_LITERAL.fullmatch(operand)
-        and operand not in (constant_values or {})
-    }
-    return operand_types.pop() if len(operand_types) == 1 else None
 
 
 def _pure(expr: str) -> bool:
@@ -141,21 +161,3 @@ def _pure(expr: str) -> bool:
         ):
             return False
     return True
-
-
-def _arithmetic_operands(expr: str, *, include_bitwise: bool) -> list[str]:
-    """Split at arithmetic and bitwise operators, ignoring empty operands."""
-    operands: list[str] = []
-    depth = 0
-    start = 0
-    operators = "+-*/%&|^" if include_bitwise else "+-*/%"
-    for index, char in enumerate(expr):
-        if char in "([":
-            depth += 1
-        elif char in ")]":
-            depth -= 1
-        elif depth == 0 and char in operators:
-            operands.append(expr[start:index].strip())
-            start = index + 1
-    operands.append(expr[start:].strip())
-    return [operand for operand in operands if operand]

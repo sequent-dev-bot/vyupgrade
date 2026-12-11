@@ -93,7 +93,9 @@ def _is_integer_division(
     if line.split("#", 1)[0].strip() == "/":
         left, right = _standalone_division_operands(source, line_start, line_start + len(line))
         return all(
-            integer_expression_type(operand, vars_for_line, facts) is not None
+            integer_expression_type(
+                operand, vars_for_line, facts, facts.module_integer_constants, include_bitwise=True,
+            ) is not None
             for operand in (left, right)
         )
 

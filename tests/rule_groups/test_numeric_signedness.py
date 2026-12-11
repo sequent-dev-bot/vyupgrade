@@ -5,13 +5,19 @@ import pytest
 from vyupgrade.rules import apply_rules
 
 
-@pytest.mark.parametrize("index", ["x - y", "x & y", "~x", "(unsafe_sub(x, y))", "1 + unsafe_sub(x, y)"])
+@pytest.mark.parametrize(
+    "index",
+    [
+        "x - y", "x & y", "~x", "(unsafe_sub(x, y))", "1 + unsafe_sub(x, y)",
+        "(x >> amount) & 3", "(x >> 1) ^ -1",
+    ],
+)
 def test_signed_storage_array_index_keeps_signed_arithmetic(config, index: str) -> None:
     source = f"""# @version 0.3.10
 values: uint256[4]
 
 @external
-def f(values: int256) -> uint256:
+def f(values: int256, amount: uint256) -> uint256:
     x: int256 = -1
     y: int256 = -2
     return self.values[{index}]
@@ -39,19 +45,22 @@ def f(key: int128) -> uint256:
     assert f"self.values[{expected}  # lookup(key) selects an entry" in result.source
 
 
-def test_unsigned_loop_key_uses_signed_storage_type_on_reads_and_writes(config) -> None:
-    source = """# @version 0.3.10
+@pytest.mark.parametrize("offset", ["", " + 1", " - 1"])
+def test_unsigned_loop_key_uses_signed_storage_type_on_reads_and_writes(
+    config, offset: str,
+) -> None:
+    source = f"""# @version 0.3.10
 entries: HashMap[int256, uint256]
 
 @external
 def f(entries: uint256[4]):
     for i in range(4):
-        old: uint256 = self . entries[i]
-        self . entries[i] = old + entries[i]
+        old: uint256 = self . entries[i{offset}]
+        self . entries[i{offset}] = old + entries[i]
 """
     result = apply_rules(source, config())
-    assert "old: uint256 = self . entries[convert(i, int256)]" in result.source
-    assert "self . entries[convert(i, int256)] = old + entries[i]" in result.source
+    assert f"old: uint256 = self . entries[convert(i, int256){offset}]" in result.source
+    assert f"self . entries[convert(i, int256){offset}] = old + entries[i]" in result.source
 
 
 def test_array_argument_is_not_unsigned_scalar_evidence(config) -> None:
@@ -328,6 +337,28 @@ def f(digest: bytes32) -> address:
         in result.source
     )
     assert any(fix.rule == "VY052" for fix in result.fixes)
+
+
+@pytest.mark.parametrize(
+    ("expr", "storage_type", "return_type"),
+    [
+        ("self . limit == max_value(int256)", "int256", "bool"),
+        ("self . limit & max_value(uint128)", "uint128", "uint128"),
+        ("max_value(uint128) & self . limit", "uint128", "uint128"),
+    ],
+)
+def test_max_value_peer_uses_spaced_storage_type(
+    config, expr: str, storage_type: str, return_type: str,
+) -> None:
+    source = f"""# @version 0.3.10
+limit: {storage_type}
+
+@external
+def f(limit: uint256) -> {return_type}:
+    return {expr}
+"""
+    result = apply_rules(source, config(select=frozenset({"VY052"})))
+    assert result.source == source
 
 
 def test_narrow_unsigned_comparison_arithmetic_casts_to_peer_type(config) -> None:

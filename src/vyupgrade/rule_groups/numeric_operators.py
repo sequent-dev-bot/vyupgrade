@@ -6,7 +6,15 @@ from ..analysis import NAME_REFERENCE_PATTERN, infer_expr_type, is_integer_type
 from ..models import Diagnostic, Fix
 from ..rule_helpers import replace_identifier_expr as _replace_identifier_expr
 from ..rule_registry import Rule, RuleContext, crossing
-from ..source import TextEdit, apply_edits, code_mask, line_number, span_is_code
+from ..source import (
+    TextEdit,
+    apply_edits,
+    code_mask,
+    line_number,
+    line_offsets,
+    logical_statement_tokens,
+    span_is_code,
+)
 
 
 def _pre_04_expression_rewrites(
@@ -81,11 +89,16 @@ def _replace_numeric_not(
     diagnostics: list[Diagnostic] = []
     edits: list[TextEdit] = []
     mask = rule_context.code_mask
-    pattern = re.compile(
-        rf"\bnot\s+({NAME_REFERENCE_PATTERN})(?=[ \t]*(?:$|[#\r\n,:\)\]]|\b(?:and|or|if|else)\b))"
-    )
+    pattern = re.compile(rf"\bnot\s+({NAME_REFERENCE_PATTERN})")
+    offsets = line_offsets(source)
+    operand_ends = {
+        offsets[token.end[0] - 1] + token.end[1]
+        for statement in logical_statement_tokens(source)
+        for token, following in zip(statement, (*statement[1:], None), strict=True)
+        if following is None or following.string in {",", ":", ")", "]", "and", "or", "if", "else"}
+    }
     for match in pattern.finditer(source):
-        if not span_is_code(mask, match.start(), match.end()):
+        if match.end() not in operand_ends or not span_is_code(mask, match.start(), match.end()):
             continue
         line = line_number(source, match.start())
         vars_for_line = facts.vars_at_line(line)
