@@ -23,7 +23,6 @@ from ..source import (
     apply_edits,
     find_matching,
     line_number,
-    line_offsets,
     logical_statements,
     split_top_level_arg_spans,
     split_top_level_args,
@@ -46,7 +45,7 @@ class _RangePeerScope:
         self.source = context.source
         self.mask = context.code_mask
         self.facts = context.facts
-        self.offsets = line_offsets(self.source)
+        self.offsets = context.line_offsets
         self.statement_starts = [first.start for first, _last in logical_statements(self.source)]
 
     def counter_type(

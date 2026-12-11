@@ -57,8 +57,10 @@ def _integer_division(
         left = _read_left_operand(source, match.start(), mask)
         right = _read_right_operand(source, match.end(), mask)
         vars_for_line = facts.vars_at_line(line_number(source, match.start()))
-        left_type = infer_expr_type(left, vars_for_line, facts)
-        right_type = infer_expr_type(right, vars_for_line, facts)
+        left_type, right_type = (
+            infer_expr_type(re.sub(r"^([\s(]*)-\s*", r"\1", operand), vars_for_line, facts)
+            for operand in (left, right)
+        )
         slash_col = match.start() - line_start
         left_is_integer = is_integer_type(left_type) or _integerish_expression(
             left, vars_for_line, facts, division_context=True
@@ -257,6 +259,10 @@ def _read_right_operand(source: str, index: int, mask: list[bool]) -> str:
     while i < len(source) and (source[i].isspace() or not mask[i]):
         i += 1
     start = i
+    if i < len(source) and source[i] == "-":
+        i += 1
+        while i < len(source) and (source[i].isspace() or not mask[i]):
+            i += 1
     if source.startswith(("staticcall ", "extcall "), i):
         i = source.find(" ", i) + 1
         while i < len(source) and source[i].isspace():

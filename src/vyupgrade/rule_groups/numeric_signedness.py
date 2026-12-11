@@ -44,6 +44,7 @@ def _mixed_signed_unsigned_arithmetic(
     facts = rule_context.facts
     constant_values = integer_constant_values(source, rule_context.compiler_facts.ast)
     mask = rule_context.code_mask
+    index_mask = _typed_index_mask(source, mask, facts)
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
     offset = 0
@@ -163,10 +164,7 @@ def _mixed_signed_unsigned_arithmetic(
                         source, start, name, facts, vars_for_line
                     )
                     is not None
-                    or (
-                        (root := _enclosing_subscript_root(source, start)) is not None
-                        and indexed_value_type(_root_type(root, vars_for_line, facts)) is not None
-                    )
+                    or index_mask[start]
                     or (
                         comparison_target is None
                         and not _signed_name_has_unsigned_context(
@@ -380,14 +378,6 @@ def _mixed_signed_unsigned_arithmetic(
         if not _has_unsigned_context(expr, vars_for_line, facts):
             continue
         absolute_expr_start = match.end() + expr_start
-        index_spans = [
-            (bracket.start(), index_end)
-            for bracket in re.finditer(r"\[", expr)
-            if mask[absolute_expr_start + bracket.start()]
-            and (root := _subscript_root(expr, 0, bracket.start())) is not None
-            and indexed_value_type(_root_type(root, vars_for_line, facts)) is not None
-            and (index_end := find_matching(expr, bracket.start(), "[", "]")) is not None
-        ]
         for name, type_name in sorted(
             vars_for_line.items(), key=lambda item: len(item[0]), reverse=True
         ):
@@ -400,7 +390,10 @@ def _mixed_signed_unsigned_arithmetic(
                     _inside_attribute_access(source, start, end)
                     or _inside_nested_convert_call(source, start, match.end() - 1)
                     or _inside_type_subscript(source, start)
-                    or any(lo < name_match.start() < hi for lo, hi in index_spans)
+                    or index_mask[start]
+                    or not _has_unsigned_context(
+                        _boolean_arm(expr, name_match.start()), vars_for_line, facts
+                    )
                 ):
                     continue
                 replacement = f"convert({name}, uint256)"
@@ -788,7 +781,9 @@ def _signed_convert_mixed_integer_casts(
     vars_for_line: dict[str, str],
     facts: SourceFacts,
 ) -> tuple[list[TextEdit], list[Fix]]:
-    if not _expression_has_signed_integer(expr, vars_for_line, facts):
+    if _boolean_arm(expr, 0) != expr or not _expression_has_signed_integer(
+        expr, vars_for_line, facts
+    ):
         return [], []
     replacements: list[tuple[int, int, str, str]] = []
     for name, type_name in sorted(vars_for_line.items(), key=lambda item: len(item[0]), reverse=True):
@@ -1421,7 +1416,7 @@ def _local_expression(source: str, index: int) -> str:
 def _boolean_arm(expr: str, offset: int) -> str:
     start = 0
     mask = code_mask(expr)
-    for match in re.finditer(r"\b(?:and|or)\b", expr):
+    for match in re.finditer(r"\b(?:and|or|if|else)\b", expr):
         if not span_is_code(mask, match.start(), match.end()):
             continue
         if match.start() > offset:
@@ -1433,19 +1428,34 @@ def _boolean_arm(expr: str, offset: int) -> str:
 def _inside_array_subscript(
     source: str, index: int, vars_for_line: dict[str, str], facts: SourceFacts
 ) -> bool:
-    root = _enclosing_subscript_root(source, index)
+    line_start = source.rfind("\n", 0, index) + 1
+    open_index = source.rfind("[", line_start, index)
+    if open_index == -1:
+        return False
+    close_index = find_matching(source, open_index, "[", "]")
+    if close_index is None or index >= close_index:
+        return False
+    root = _subscript_root(source, line_start, open_index)
     return root is not None and _subscript_expects_unsigned(root, vars_for_line, facts)
 
 
-def _enclosing_subscript_root(source: str, index: int) -> str | None:
-    line_start = source.rfind("\n", 0, index) + 1
-    open_index = source.rfind("[", line_start, index)
-    while open_index != -1:
-        close_index = find_matching(source, open_index, "[", "]")
-        if close_index is not None and index < close_index:
-            return _subscript_root(source, line_start, open_index)
-        open_index = source.rfind("[", line_start, open_index)
-    return None
+def _typed_index_mask(source: str, mask: list[bool], facts: SourceFacts) -> list[bool]:
+    protected = [False] * len(source)
+    for bracket in re.finditer(r"\[", source):
+        opening = bracket.start()
+        if not mask[opening]:
+            continue
+        line_start = source.rfind("\n", 0, opening) + 1
+        root = _subscript_root(source, line_start, opening)
+        if root is None:
+            continue
+        variables = facts.vars_at_line(line_number(source, opening))
+        if indexed_value_type(_root_type(root, variables, facts)) is None:
+            continue
+        closing = find_matching(source, opening, "[", "]")
+        if closing is not None:
+            protected[opening + 1 : closing] = [True] * (closing - opening - 1)
+    return protected
 
 
 def _inside_subscript(source: str, index: int) -> bool:

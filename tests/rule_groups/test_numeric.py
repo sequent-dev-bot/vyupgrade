@@ -1369,15 +1369,19 @@ denominator: decimal
 
 @external
 @view
-def f():
+def f(x: decimal, y: decimal):
     assert convert(self.numerator / self.denominator, uint256) == 1
     assert convert((3.0) / 2.0, uint256) == 1
+    assert convert((-x) / (-y), uint256) == 1
+    assert convert(-x / -y, uint256) == 1
 """
 
     result = apply_rules(source, config())
 
     assert "assert convert(self.numerator / self.denominator, uint256) == 1" in result.source
     assert "assert convert((3.0) / 2.0, uint256) == 1" in result.source
+    assert "assert convert((-x) / (-y), uint256) == 1" in result.source
+    assert "assert convert(-x / -y, uint256) == 1" in result.source
 
 
 def test_standalone_integer_division_across_comments(config) -> None:

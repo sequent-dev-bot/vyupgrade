@@ -1402,12 +1402,18 @@ def f(total: bool, x: int256) -> bool:
 @view
 def g(total: bool, x: int256) -> bool:
     return self.total > 0 or NEG * x < 0
+
+@external
+@view
+def h(x: int256) -> int128:
+    return convert(x if NEG * x < 0 and self.total > 0 else -x, int128)
 """
 
     result = apply_rules(source, config())
 
     assert "return NEG * x < 0 and self.total > 0" in result.source
     assert "return self.total > 0 or NEG * x < 0" in result.source
+    assert "return convert(x if NEG * x < 0 and self.total > 0 else -x, int128)" in result.source
 
 
 def test_signed_map_key_keeps_signed_constant_after_nested_subscript(config) -> None:
@@ -1424,3 +1430,35 @@ def f(x: uint256, a: int256[2]) -> uint256:
     result = apply_rules(source, config())
 
     assert "return x + self.values[a[0] + NEG]" in result.source
+
+
+def test_signed_map_key_keeps_signed_constant_on_continuation_line(config) -> None:
+    source = """# @version 0.3.10
+total: uint256
+entries: HashMap[int256, uint256]
+NEG: constant(int256) = -5
+
+@external
+@view
+def f() -> uint256:
+    return self.entries[
+        NEG - convert(self.total, int256)
+    ]
+"""
+
+    result = apply_rules(source, config())
+
+    assert "        NEG - convert(self.total, int256)" in result.source
+
+
+def test_nested_array_index_does_not_add_unsigned_cast_after_inner_access(config) -> None:
+    source = """# @version 0.3.10
+@external
+@pure
+def f(values: int256[4], offsets: int256[1], x: int256) -> int256:
+    return values[offsets[0] + x]
+"""
+
+    result = apply_rules(source, config())
+
+    assert "return values[offsets[0] + x]" in result.source
