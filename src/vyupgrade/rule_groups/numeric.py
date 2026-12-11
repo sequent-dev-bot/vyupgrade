@@ -58,7 +58,7 @@ def _integer_division(
         right = _read_right_operand(source, match.end(), mask)
         vars_for_line = facts.vars_at_line(line_number(source, match.start()))
         left_type, right_type = (
-            infer_expr_type(re.sub(r"^([\s(]*)-\s*", r"\1", operand), vars_for_line, facts)
+            infer_expr_type(_strip_operand_negation(operand), vars_for_line, facts)
             for operand in (left, right)
         )
         slash_col = match.start() - line_start
@@ -222,6 +222,18 @@ def _bitwise(
     return current, fixes, diagnostics
 
 
+def _strip_operand_negation(operand: str) -> str:
+    operand = operand.strip()
+    while operand:
+        if operand.startswith("-"):
+            operand = operand[1:].lstrip()
+        elif operand.startswith("(") and find_matching(operand, 0) == len(operand) - 1:
+            operand = operand[1:-1].strip()
+        else:
+            break
+    return operand
+
+
 def _read_left_operand(source: str, index: int, mask: list[bool]) -> str:
     i = index - 1
     while i >= 0 and (source[i].isspace() or not mask[i]):
@@ -259,7 +271,7 @@ def _read_right_operand(source: str, index: int, mask: list[bool]) -> str:
     while i < len(source) and (source[i].isspace() or not mask[i]):
         i += 1
     start = i
-    if i < len(source) and source[i] == "-":
+    while i < len(source) and source[i] == "-":
         i += 1
         while i < len(source) and (source[i].isspace() or not mask[i]):
             i += 1

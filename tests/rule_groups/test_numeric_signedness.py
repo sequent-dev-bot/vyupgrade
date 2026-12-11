@@ -1462,3 +1462,67 @@ def f(values: int256[4], offsets: int256[1], x: int256) -> int256:
     result = apply_rules(source, config())
 
     assert "return values[offsets[0] + x]" in result.source
+
+
+def test_signed_conversion_ignores_unsigned_evidence_in_comments(config) -> None:
+    source = """# @version 0.3.10
+total: uint256
+NEG: constant(int256) = -1
+
+@external
+@pure
+def f(total: int256, x: int256) -> int128:
+    return convert(
+        NEG * x  # self.total
+        , int128
+    )
+"""
+
+    result = apply_rules(source, config())
+
+    assert "NEG * x  # self.total" in result.source
+
+
+def test_signed_conversion_preserves_storage_peer_and_map_key(config) -> None:
+    source = """# @version 0.3.10
+amount: int128
+values: HashMap[uint256, int256]
+
+@external
+@view
+def f(amount: uint256, x: int128) -> int256:
+    return convert(self.amount + x, int256)
+
+@external
+@view
+def g(i: uint256, x: int256) -> int128:
+    return convert(self.values[i] + x, int128)
+"""
+
+    result = apply_rules(source, config())
+
+    assert "return convert(self.amount + x, int256)" in result.source
+    assert "return convert(self.values[i] + x, int128)" in result.source
+
+
+def test_unsigned_arithmetic_peer_leaves_chained_map_key_signed(config) -> None:
+    source = """# @version 0.3.10
+entries: HashMap[int256, HashMap[int256, uint256]]
+total: uint256
+NEG: constant(int256) = -1
+
+@external
+@view
+def f() -> uint256:
+    return self.total + self.entries[0][NEG]
+
+@external
+@view
+def g() -> int256:
+    return convert(self.total + self.entries[0][NEG], int256)
+"""
+
+    result = apply_rules(source, config())
+
+    assert "return self.total + self.entries[0][NEG]" in result.source
+    assert "return convert(self.total + self.entries[0][NEG], int256)" in result.source

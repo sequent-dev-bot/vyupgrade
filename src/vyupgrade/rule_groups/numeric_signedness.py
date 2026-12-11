@@ -337,6 +337,8 @@ def _mixed_signed_unsigned_arithmetic(
                 )
         offset += len(raw_line)
     for match in re.finditer(r"\bconvert\s*\(", source):
+        if not span_is_code(mask, match.start(), match.end()):
+            continue
         close = find_matching(source, match.end() - 1)
         if close is None:
             continue
@@ -349,12 +351,18 @@ def _mixed_signed_unsigned_arithmetic(
             continue
         line_no = line_number(source, match.start())
         vars_for_line = facts.vars_at_line(line_no)
+        absolute_expr_start = match.end() + expr_start
+        expr_code = "".join(
+            char if mask[index] and index_openings[index] < absolute_expr_start else " "
+            for index, char in enumerate(expr, start=absolute_expr_start)
+        )
         mixed_edits, mixed_fixes = _signed_convert_mixed_integer_casts(
             source,
             expr,
+            expr_code,
             match.start(),
             close + 1,
-            match.end() + expr_start,
+            absolute_expr_start,
             target_type,
             line_no,
             vars_for_line,
@@ -365,9 +373,10 @@ def _mixed_signed_unsigned_arithmetic(
         unsafe_edits, unsafe_fixes = _signed_convert_unsafe_literal_casts(
             source,
             expr,
+            expr_code,
             match.start(),
             close + 1,
-            match.end() + expr_start,
+            absolute_expr_start,
             target_type,
             line_no,
             vars_for_line,
@@ -375,24 +384,22 @@ def _mixed_signed_unsigned_arithmetic(
         )
         edits.extend(unsafe_edits)
         fixes.extend(unsafe_fixes)
-        if not _has_unsigned_context(expr, vars_for_line, facts):
+        if not _has_unsigned_context(expr_code, vars_for_line, facts):
             continue
-        absolute_expr_start = match.end() + expr_start
         for name, type_name in sorted(
             vars_for_line.items(), key=lambda item: len(item[0]), reverse=True
         ):
             if not (_is_signed_integer_type(type_name) and name in facts.global_vars):
                 continue
-            for name_match in re.finditer(rf"\b{re.escape(name)}\b", expr):
+            for name_match in re.finditer(rf"\b{re.escape(name)}\b", expr_code):
                 start = absolute_expr_start + name_match.start()
                 end = absolute_expr_start + name_match.end()
                 if (
                     _inside_attribute_access(source, start, end)
                     or _inside_nested_convert_call(source, start, match.end() - 1)
                     or _inside_type_subscript(source, start)
-                    or index_openings[start] >= absolute_expr_start
                     or not _has_unsigned_context(
-                        _boolean_arm(expr, name_match.start()), vars_for_line, facts
+                        _boolean_arm(expr_code, name_match.start()), vars_for_line, facts
                     )
                 ):
                     continue
@@ -773,6 +780,7 @@ def _is_unsigned_integer_expression(
 def _signed_convert_mixed_integer_casts(
     source: str,
     expr: str,
+    expr_code: str,
     convert_start: int,
     convert_end: int,
     expr_start: int,
@@ -781,27 +789,27 @@ def _signed_convert_mixed_integer_casts(
     vars_for_line: dict[str, str],
     facts: SourceFacts,
 ) -> tuple[list[TextEdit], list[Fix]]:
-    if _boolean_arm(expr, 0) != expr or not _expression_has_signed_integer(
-        expr, vars_for_line, facts
+    if _boolean_arm(expr_code, 0) != expr_code or not _expression_has_signed_integer(
+        expr_code, vars_for_line, facts
     ):
         return [], []
     replacements: list[tuple[int, int, str, str]] = []
-    for name, type_name in sorted(vars_for_line.items(), key=lambda item: len(item[0]), reverse=True):
-        if not _is_unsigned_integer_type(type_name):
+    for match in NAME_REFERENCE_RE.finditer(expr_code):
+        name = match.group()
+        if not _is_unsigned_integer_type(vars_for_line.get(name)):
             continue
-        for match in re.finditer(rf"\b{re.escape(name)}\b", expr):
-            start = expr_start + match.start()
-            end = expr_start + match.end()
-            if _inside_nested_convert_call(source, start, expr_start - 1) or _inside_type_subscript(
-                source, start
-            ) or _unsigned_internal_call_arg_context(
-                source, start, facts
-            ) or _unsigned_external_call_arg_context(
-                source, start, name, facts, vars_for_line
-            ):
-                continue
-            replacement = f"convert({name}, {normalize_type(target_type)})"
-            replacements.append((match.start(), match.end(), name, replacement))
+        start = expr_start + match.start()
+        end = expr_start + match.end()
+        if (
+            _inside_attribute_access(source, start, end)
+            or _inside_nested_convert_call(source, start, expr_start - 1)
+            or _inside_type_subscript(source, start)
+            or _unsigned_internal_call_arg_context(source, start, facts)
+            or _unsigned_external_call_arg_context(source, start, name, facts, vars_for_line)
+        ):
+            continue
+        replacement = f"convert({name}, {normalize_type(target_type)})"
+        replacements.append((match.start(), match.end(), name, replacement))
     if not replacements:
         return [], []
     new_expr = expr
@@ -823,6 +831,7 @@ def _signed_convert_mixed_integer_casts(
 def _signed_convert_unsafe_literal_casts(
     source: str,
     expr: str,
+    expr_code: str,
     convert_start: int,
     convert_end: int,
     expr_start: int,
@@ -834,7 +843,7 @@ def _signed_convert_unsafe_literal_casts(
     if not _is_signed_integer_type(target_type):
         return [], []
     replacements: list[tuple[int, int, str, str]] = []
-    for match in re.finditer(r"\bunsafe_(?:add|mul|sub)\s*\(", expr):
+    for match in re.finditer(r"\bunsafe_(?:add|mul|sub)\s*\(", expr_code):
         absolute_open = expr_start + match.end() - 1
         if _inside_nested_convert_call(source, absolute_open, expr_start - 1):
             continue
@@ -977,9 +986,9 @@ def _signed_return_unsigned_unsafe_shift_casts(
 def _expression_has_signed_integer(
     expr: str, vars_for_line: dict[str, str], facts: SourceFacts
 ) -> bool:
-    for name in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", expr):
-        if name not in facts.global_vars and _is_signed_integer_type(
-            infer_expr_type(name, vars_for_line, facts)
+    for reference in NAME_REFERENCE_RE.findall(expr):
+        if reference not in facts.global_vars and _is_signed_integer_type(
+            facts.declared_reference_type(reference, vars_for_line)
         ):
             return True
     return False
@@ -1013,6 +1022,10 @@ def _signed_name_has_unsigned_context(
 
 
 def _has_unsigned_context(line: str, vars_for_line: dict[str, str], facts: SourceFacts) -> bool:
+    if any(char in line for char in "'\"#"):
+        line = "".join(
+            char if is_code else " " for char, is_code in zip(line, code_mask(line), strict=True)
+        )
     if re.search(r"\bconvert\s*\([^,\n]+,\s*uint(?:\d+)?\s*\)", line):
         return True
     if re.search(
@@ -1441,20 +1454,28 @@ def _inside_array_subscript(
 
 def _typed_index_openings(source: str, mask: list[bool], facts: SourceFacts) -> list[int]:
     index_openings = [-1] * len(source)
+    types_at_closing_bracket: dict[int, str] = {}
     for bracket in re.finditer(r"\[", source):
         opening = bracket.start()
         if not mask[opening]:
             continue
         line_start = source.rfind("\n", 0, opening) + 1
         root = _subscript_root(source, line_start, opening)
-        if root is None:
-            continue
-        variables = facts.vars_at_line(line_number(source, opening))
-        if indexed_value_type(_root_type(root, variables, facts)) is None:
+        if root is not None:
+            variables = facts.vars_at_line(line_number(source, opening))
+            receiver_type = _root_type(root, variables, facts)
+        else:
+            previous = opening - 1
+            while previous >= line_start and source[previous].isspace():
+                previous -= 1
+            receiver_type = types_at_closing_bracket.get(previous)
+        value_type = indexed_value_type(receiver_type)
+        if value_type is None:
             continue
         closing = find_matching(source, opening, "[", "]")
         if closing is not None:
             index_openings[opening + 1 : closing] = [opening] * (closing - opening - 1)
+            types_at_closing_bracket[closing] = value_type
     return index_openings
 
 
