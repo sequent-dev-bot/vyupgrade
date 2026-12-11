@@ -74,9 +74,8 @@ def _mixed_signed_unsigned_arithmetic(
         if rhs_offset:
             lhs = code_line[:rhs_offset].lstrip()
             if lhs.startswith("self."):
-                storage_lhs_type = infer_expr_type(
-                    lhs.rstrip("=+-*/%&|^<>"), vars_for_line, facts
-                )
+                destination = re.sub(r"\]\s+(?=\[)", "]", lhs.rstrip("=+-*/%&|^<>"))
+                storage_lhs_type = infer_expr_type(destination, vars_for_line, facts)
             lhs_type = (
                 _lhs_declared_type(code_line)
                 or _lhs_assigned_type(code_line, vars_for_line)
@@ -297,6 +296,9 @@ def _mixed_signed_unsigned_arithmetic(
                         and arithmetic_target is not None
                         and _is_signed_integer_type(lhs_type)
                         and not lhs_matches_storage
+                        and not _signed_operand_matches_target(
+                            source, start, name, rhs, rhs_start, target_type, vars_for_line, facts
+                        )
                     )
                     or not _external_call_type_matches_binding(
                         source, start, name, call_target, facts, vars_for_line
@@ -389,6 +391,9 @@ def _mixed_signed_unsigned_arithmetic(
                         and arithmetic_target is not None
                         and _is_signed_integer_type(lhs_type)
                         and not lhs_matches_storage
+                        and not _signed_operand_matches_target(
+                            source, start, name, rhs, rhs_start, target_type, vars_for_line, facts
+                        )
                     )
                     or _unsigned_external_call_arg_context(
                         source, start, name, facts, vars_for_line, lexical_receiver=True
@@ -1268,6 +1273,38 @@ def _unsigned_name_signed_arithmetic_target_type(
     if comparison_type is not None:
         return comparison_type
     return None
+
+
+def _signed_operand_matches_target(
+    source: str,
+    index: int,
+    name: str,
+    rhs: str,
+    rhs_start: int,
+    target_type: str,
+    vars_for_line: dict[str, str],
+    facts: SourceFacts,
+) -> bool:
+    if _inside_subscript(source, index):
+        return _signed_subscript_key_target_type(source, index, name, vars_for_line, facts) == target_type
+    argument_type = (
+        _signed_internal_call_arg_target_type(source, index, name, facts)
+        or _external_call_arg_expected_type(
+            source, index, name, facts, vars_for_line, lexical_receiver=True
+        )
+    )
+    if argument_type is not None:
+        return normalize_type(argument_type) == target_type
+    relative_index = index - rhs_start
+    before_name = re.split(r"\b(?:and|or)\b", rhs[:relative_index])[-1]
+    after_name = re.split(r"\b(?:and|or)\b", rhs[relative_index:], maxsplit=1)[0]
+    clause = before_name + after_name
+    expr = _local_expression(clause, len(before_name))
+    return target_type == (
+        _unsigned_name_signed_comparison_expression_type(clause, name, vars_for_line, facts)
+        or _unsigned_name_signed_comparison_expression_type(expr, name, vars_for_line, facts)
+        or _unsigned_name_signed_division_target_type(expr, name, vars_for_line, facts)
+    )
 
 
 def _unsigned_name_signed_comparison_expression_type(

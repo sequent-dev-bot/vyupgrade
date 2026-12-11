@@ -1328,6 +1328,80 @@ def write(entries: int256[2]):
     assert "self.entries [0][0] = convert(i, int256)" in result.source
 
 
+def test_signedness_rewrites_check_spaced_nested_storage_destination(config) -> None:
+    source = """# @version 0.3.10
+entries: HashMap[int256, HashMap[int256, uint256]]
+
+@external
+def write(entries: int256[2]):
+    for i in range(3):
+        self.entries[0] [0] = i
+"""
+
+    result = apply_rules(source, config())
+
+    assert "self.entries[0] [0] = i" in result.source
+
+
+def test_signedness_rewrites_keep_signed_map_keys_on_shadowed_assignment(config) -> None:
+    source = """# @version 0.3.10
+out: uint256
+entries: HashMap[int256, uint256]
+
+@external
+def write(out: int256):
+    for i in range(3):
+        self.out = self.entries[i]
+"""
+
+    result = apply_rules(source, config())
+
+    assert "self.out = self.entries[convert(i, int256)]" in result.source
+
+
+def test_signedness_rewrites_keep_signed_operands_on_shadowed_comparison_assignment(config) -> None:
+    source = """# @version 0.3.10
+out: bool
+limit: int256
+ceiling: uint256
+N: constant(uint256) = 2
+
+@external
+def write(out: int256):
+    for i in range(3):
+        self.out = i + 1 == self.limit
+        self.out = (i + 1) == (self.limit)
+    self.out = N + 1 == self.limit
+    self.out = (N + 1) == self.limit and (N + 1) == self.ceiling
+"""
+
+    result = apply_rules(source, config())
+
+    assert "self.out = convert(i, int256) + 1 == self.limit" in result.source
+    assert "self.out = (convert(i, int256) + 1) == (self.limit)" in result.source
+    assert "self.out = convert(N, int256) + 1 == self.limit" in result.source
+    assert "self.out = (convert(N, int256) + 1) == self.limit and (N + 1) == self.ceiling" in result.source
+
+
+def test_signedness_rewrites_keep_signed_call_argument_on_shadowed_assignment(config) -> None:
+    source = """# @version 0.3.10
+out: uint256
+
+@internal
+def echo(i: int256) -> uint256:
+    return convert(i, uint256)
+
+@external
+def write(out: int256):
+    for i in range(3):
+        self.out = self.echo(i)
+"""
+
+    result = apply_rules(source, config())
+
+    assert "self.out = self.echo(convert(i, int256))" in result.source
+
+
 def test_signedness_rewrites_preserve_cast_for_same_signedness_assignment_shadow(config) -> None:
     source = """# @version 0.3.10
 out: uint256
