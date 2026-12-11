@@ -456,7 +456,7 @@ def infer_expr_type(
 ) -> str | None:
     """Infer an expression's type, optionally retaining container bounds and subscripts."""
     expr = expr.strip()
-    expr = _strip_outer_parens(expr)
+    expr = strip_outer_parens(expr)
     if "." in expr and re.fullmatch(NAME_REFERENCE_PATTERN, expr):
         expr = re.sub(r"[ \t]+", "", expr)
     if re.fullmatch(r"\d(?:_?\d)*", expr):
@@ -542,7 +542,7 @@ def _infer_minmax_type(
     return next(iter(all_types)) if len(all_types) == 1 else None
 
 
-def _strip_outer_parens(expr: str) -> str:
+def strip_outer_parens(expr: str) -> str:
     while expr.startswith("(") and expr.endswith(")"):
         depth = 0
         balanced = True

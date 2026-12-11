@@ -5,9 +5,9 @@ from __future__ import annotations
 import ast
 import re
 
-from ..analysis import SourceFacts, infer_expr_type, is_integer_type, normalize_type
+from ..analysis import SourceFacts, infer_expr_type, is_integer_type, normalize_type, strip_outer_parens
 from ..rule_helpers import operator_operand
-from ..source import TextEdit, apply_edits, find_matching
+from ..source import TextEdit, apply_edits
 from .numeric_types import is_signed_integer_type, is_unsigned_integer_type
 
 # Builtins without side effects. The sign-dispatching rewrite evaluates the amount
@@ -91,21 +91,28 @@ def _inline_integer_constants(expr: str, constants: dict[str, int]) -> str:
 def integer_expression_type(
     expr: str, vars_for_line: dict[str, str], facts: SourceFacts,
     constant_values: dict[str, int] | None = None,
+    *, include_bitwise: bool = False,
 ) -> str | None:
     """Return the integer type of ``expr``, or None when source text does not determine it.
 
-    Vyper requires both operands of ``+ - * / %`` to share one type (untyped
+    Vyper requires both operands of arithmetic and bitwise operators to share a type (untyped
     literals adapt), so arithmetic has the type its typed operands agree on.
     """
-    expr = _strip_parens(expr.strip())
+    expr = strip_outer_parens(expr.strip())
+    if include_bitwise and expr.startswith("~"):
+        return integer_expression_type(
+            expr[1:], vars_for_line, facts, constant_values, include_bitwise=True
+        )
     inferred = infer_expr_type(expr, vars_for_line, facts, preserve_shape=True)
     if is_integer_type(inferred):
         return normalize_type(inferred)
-    operands = _arithmetic_operands(expr)
+    operands = _arithmetic_operands(expr, include_bitwise=include_bitwise)
     if operands == [expr]:
         return None
     operand_types = {
-        integer_expression_type(operand, vars_for_line, facts, constant_values)
+        integer_expression_type(
+            operand, vars_for_line, facts, constant_values, include_bitwise=include_bitwise
+        )
         for operand in operands
         if not _INTEGER_LITERAL.fullmatch(operand)
         and operand not in (constant_values or {})
@@ -136,24 +143,19 @@ def _pure(expr: str) -> bool:
     return True
 
 
-def _arithmetic_operands(expr: str) -> list[str]:
-    """Split ``expr`` at top-level ``+ - * / %``; unary and doubled operators add no operand."""
+def _arithmetic_operands(expr: str, *, include_bitwise: bool) -> list[str]:
+    """Split at arithmetic and bitwise operators, ignoring empty operands."""
     operands: list[str] = []
     depth = 0
     start = 0
+    operators = "+-*/%&|^" if include_bitwise else "+-*/%"
     for index, char in enumerate(expr):
         if char in "([":
             depth += 1
         elif char in ")]":
             depth -= 1
-        elif depth == 0 and char in "+-*/%":
+        elif depth == 0 and char in operators:
             operands.append(expr[start:index].strip())
             start = index + 1
     operands.append(expr[start:].strip())
     return [operand for operand in operands if operand]
-
-
-def _strip_parens(expr: str) -> str:
-    while expr.startswith("(") and find_matching(expr, 0) == len(expr) - 1:
-        expr = expr[1:-1].strip()
-    return expr

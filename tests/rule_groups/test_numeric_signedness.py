@@ -5,7 +5,7 @@ import pytest
 from vyupgrade.rules import apply_rules
 
 
-@pytest.mark.parametrize("index", ["x - y", "(unsafe_sub(x, y))", "1 + unsafe_sub(x, y)"])
+@pytest.mark.parametrize("index", ["x - y", "x & y", "~x", "(unsafe_sub(x, y))", "1 + unsafe_sub(x, y)"])
 def test_signed_storage_array_index_keeps_signed_arithmetic(config, index: str) -> None:
     source = f"""# @version 0.3.10
 values: uint256[4]
@@ -20,17 +20,38 @@ def f(values: int256) -> uint256:
     assert f"return self.values[{index}]" in result.source
 
 
-def test_bare_signed_key_uses_storage_map_width_and_keeps_comment(config) -> None:
-    source = """# @version 0.3.10
-values: HashMap[uint8, uint256]
+@pytest.mark.parametrize(
+    ("key_type", "key", "expected"),
+    [("uint8", "key", "convert(key, uint8)"), ("uint256", "(key)", "(convert(key, uint256))")],
+)
+def test_bare_signed_key_uses_storage_map_width_and_keeps_comment(
+    config, key_type: str, key: str, expected: str,
+) -> None:
+    source = f"""# @version 0.3.10
+values: HashMap[{key_type}, uint256]
 
 @external
 def f(key: int128) -> uint256:
-    return self.values[key  # lookup(key) selects an entry
+    return self.values[{key}  # lookup(key) selects an entry
     ]
 """
     result = apply_rules(source, config())
-    assert "self.values[convert(key, uint8)  # lookup(key) selects an entry" in result.source
+    assert f"self.values[{expected}  # lookup(key) selects an entry" in result.source
+
+
+def test_unsigned_loop_key_uses_signed_storage_type_on_reads_and_writes(config) -> None:
+    source = """# @version 0.3.10
+entries: HashMap[int256, uint256]
+
+@external
+def f(entries: uint256[4]):
+    for i in range(4):
+        old: uint256 = self . entries[i]
+        self . entries[i] = old + entries[i]
+"""
+    result = apply_rules(source, config())
+    assert "old: uint256 = self . entries[convert(i, int256)]" in result.source
+    assert "self . entries[convert(i, int256)] = old + entries[i]" in result.source
 
 
 def test_array_argument_is_not_unsigned_scalar_evidence(config) -> None:

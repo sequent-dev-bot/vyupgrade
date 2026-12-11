@@ -3,6 +3,21 @@ from __future__ import annotations
 from vyupgrade.rules import apply_rules
 
 
+def test_not_compared_storage_field_keeps_boolean_negation(config) -> None:
+    source = """# @version 0.3.7
+struct Record:
+    amount: int128
+
+data: Record
+
+@external
+def f() -> bool:
+    return not self . data . amount == 1
+"""
+    result = apply_rules(source, config(target_version="0.3.8"))
+    assert "return not self . data . amount == 1" in result.source
+
+
 def test_block_difficulty_alias_is_rewritten_when_crossing_0_3_7(config) -> None:
     source = """# @version 0.3.6
 @external

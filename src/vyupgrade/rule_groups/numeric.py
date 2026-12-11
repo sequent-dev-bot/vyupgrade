@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
 
 from ..analysis import (
     ATTRIBUTE_SEPARATOR_PATTERN,
@@ -117,8 +116,18 @@ def _is_integer_division(
 
 
 def _standalone_division_operands(source: str, line_start: int, line_end: int) -> tuple[str, str]:
-    left = _first_code_line(reversed(source[:line_start].splitlines()))
-    right = _first_code_line(source[line_end:].splitlines()).rstrip(", \t")
+    left_start, left_line = _adjacent_code_line(source, line_start, before=True)
+    right_start, right_line = _adjacent_code_line(source, line_end, before=False)
+    left = left_line.strip()
+    right = right_line.strip().rstrip(", \t")
+    if left.endswith((")", "]")):
+        extended = _read_left_operand(source, left_start + len(left_line))
+        if "\n" in extended and extended.rstrip().endswith(left):
+            left = strip_arg_comments(extended).strip()
+    if right:
+        extended = _read_right_operand(source, right_start)
+        if "\n" in extended and extended.lstrip().startswith(right):
+            right = strip_arg_comments(extended).strip()
     grouping = {"(": ")", "[": "]"}
     mask = code_mask(left)
     for match in reversed(list(re.finditer(r"[\[(]", left))):
@@ -135,8 +144,15 @@ def _standalone_division_operands(source: str, line_start: int, line_end: int) -
     return left, right
 
 
-def _first_code_line(lines: Iterable[str]) -> str:
-    return next((code for line in lines if (code := strip_arg_comments(line).strip())), "")
+def _adjacent_code_line(source: str, offset: int, *, before: bool) -> tuple[int, str]:
+    lines = (source[:offset] if before else source[offset:]).splitlines(keepends=True)
+    for line in reversed(lines) if before else lines:
+        start = offset - len(line) if before else offset
+        code = strip_arg_comments(line).rstrip()
+        if code:
+            return start, code
+        offset = start if before else offset + len(line)
+    return offset, ""
 
 
 def _sqrt(rule_context: RuleContext) -> tuple[str, list[Fix], list[Diagnostic]]:

@@ -58,6 +58,27 @@ def f(x: uint256, y: uint256, z: uint256) -> uint256:
     assert "        //\n" in result.source
 
 
+@pytest.mark.parametrize("comment", ["", "        # division\n"])
+def test_lone_division_operator_reads_multiline_grouped_operands(config, comment: str) -> None:
+    source = f"""# @version 0.3.10
+@external
+def f(x: uint256, y: uint256) -> uint256:
+    value: uint256 = 0
+    value = (
+        (
+            x
+        )
+{comment}        /
+{comment}        (
+            y
+        )
+    )
+    return value
+"""
+    result = apply_rules(source, config())
+    assert "        //\n" in result.source
+
+
 
 def test_isqrt_moves_to_math_for_0_5_alpha_target(config) -> None:
     source = """#pragma version 0.4.3

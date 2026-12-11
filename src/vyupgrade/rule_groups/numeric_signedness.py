@@ -12,6 +12,7 @@ from ..analysis import (
     indexed_value_type,
     normalize_type,
     parse_source_facts,
+    strip_outer_parens,
     subscript_receiver,
 )
 from ..constant_evaluation import integer_constant_values
@@ -199,13 +200,10 @@ def _mixed_signed_unsigned_arithmetic(
             for match in re.finditer(rf"\b{re.escape(name)}\b", rhs):
                 start = rhs_start + match.start()
                 end = start + len(name)
-                subscript_target = _signed_subscript_key_target_type(
-                    source, start, name, vars_for_line, facts
-                )
                 if (
                     _inside_attribute_access(source, start, end)
                     or _inside_dict_key(source, start, end)
-                    or (_inside_subscript(source, start) and subscript_target is None)
+                    or _inside_subscript(source, start)
                     or inside_convert_call(source, start)
                     or _inside_loop_declaration(source, start, end)
                     or _inside_range_header(source, start)
@@ -253,7 +251,6 @@ def _mixed_signed_unsigned_arithmetic(
                     or _signed_external_call_arg_target_type(
                         source, start, name, facts, vars_for_line
                     )
-                    or subscript_target
                 )
                 if target_type is None:
                     continue
@@ -434,16 +431,23 @@ def _mixed_signed_unsigned_arithmetic(
         expr = source[bracket.end() : close]
         line_no = line_number(source, bracket.start())
         vars_for_line = facts.vars_at_line(line_no)
-        index_type = _unsigned_subscript_index_type(
+        index_type = _subscript_index_type(
             source, bracket.start(), vars_for_line, facts
         )
-        if index_type is None or _preserve_index_operands(expr, vars_for_line, facts):
+        if index_type is None:
             continue
-        for name, type_name in sorted(
-            vars_for_line.items(), key=lambda item: len(item[0]), reverse=True
-        ):
-            if not _is_signed_integer_type(type_name):
+        if _is_signed_integer_type(index_type):
+            bare_name = strip_outer_parens(strip_arg_comments(expr).strip())
+            if bare_name not in facts.loop_vars_at_line(line_no) or not _is_unsigned_integer_type(
+                vars_for_line.get(bare_name)
+            ):
                 continue
+            names = [bare_name]
+        else:
+            if _preserve_index_operands(expr, vars_for_line, facts):
+                continue
+            names = [name for name, typ in vars_for_line.items() if _is_signed_integer_type(typ)]
+        for name in sorted(names, key=len, reverse=True):
             for name_match in re.finditer(rf"\b{re.escape(name)}\b", expr):
                 start = bracket.end() + name_match.start()
                 end = bracket.end() + name_match.end()
@@ -461,7 +465,7 @@ def _mixed_signed_unsigned_arithmetic(
                     Fix(
                         "VY052",
                         line_no,
-                        "converted signed integer inside uint array index",
+                        "converted index to the receiver's integer key type",
                         name,
                         replacement,
                     )
@@ -714,7 +718,9 @@ def _unsigned_subscript_signed_convert_casts(
             continue
         line_no = line_number(source, bracket.start())
         vars_for_line = facts.vars_at_line(line_no)
-        if _unsigned_subscript_index_type(source, bracket.start(), vars_for_line, facts) is None:
+        if not _is_unsigned_integer_type(
+            _subscript_index_type(source, bracket.start(), vars_for_line, facts)
+        ):
             continue
         expr_start = bracket.end()
         expr = source[expr_start:close]
@@ -757,12 +763,14 @@ def _unsigned_subscript_signed_convert_casts(
 def _preserve_index_operands(
     expr: str, vars_for_line: dict[str, str], facts: SourceFacts
 ) -> bool:
-    expr = strip_arg_comments(expr)
+    expr = strip_outer_parens(strip_arg_comments(expr).strip())
     if re.search(r"\b(?!convert\s*\()[A-Za-z_][A-Za-z0-9_]*\s*\(", expr):
         return True
     if re.fullmatch(NAME_REFERENCE_PATTERN, expr.strip()):
         return False
-    return _is_signed_integer_type(integer_expression_type(expr, vars_for_line, facts))
+    return _is_signed_integer_type(
+        integer_expression_type(expr, vars_for_line, facts, include_bitwise=True)
+    )
 
 
 def _nonnegative_integer_literal(expr: str) -> bool:
@@ -1354,26 +1362,6 @@ def _external_call_arg_expected_type(
     return list(params.values())[arg_index]
 
 
-def _signed_subscript_key_target_type(
-    source: str, index: int, name: str, vars_for_line: dict[str, str], facts: SourceFacts
-) -> str | None:
-    line_start = source.rfind("\n", 0, index) + 1
-    open_index = source.rfind("[", line_start, index)
-    if open_index == -1:
-        return None
-    close_index = find_matching(source, open_index, "[", "]")
-    if close_index is None or not (open_index < index < close_index):
-        return None
-    if source[open_index + 1 : close_index].strip() != name:
-        return None
-    root = subscript_receiver(source, open_index)
-    if root is None:
-        return None
-    root_type = infer_expr_type(root, vars_for_line, facts, preserve_shape=True)
-    key_type = indexed_key_type(root_type)
-    return normalize_type(key_type) if _is_signed_integer_type(key_type) else None
-
-
 def _top_level_arg_index(raw_args: str, offset: int) -> int | None:
     spans = split_top_level_arg_spans(raw_args)
     if spans is None:
@@ -1428,7 +1416,7 @@ def _inside_named_subscript(source: str, index: int) -> bool:
     return subscript_receiver(source, open_index) is not None
 
 
-def _unsigned_subscript_index_type(
+def _subscript_index_type(
     source: str, open_index: int, vars_for_line: dict[str, str], facts: SourceFacts
 ) -> str | None:
     root = subscript_receiver(source, open_index)
@@ -1437,7 +1425,9 @@ def _unsigned_subscript_index_type(
     root_type = infer_expr_type(root, vars_for_line, facts, preserve_shape=True)
     key_type = indexed_key_type(root_type)
     if key_type is not None:
-        return normalize_type(key_type) if _is_unsigned_integer_type(key_type) else None
+        if _is_signed_integer_type(key_type) or _is_unsigned_integer_type(key_type):
+            return normalize_type(key_type)
+        return None
     return "uint256" if indexed_value_type(root_type) is not None else None
 
 
