@@ -25,7 +25,10 @@ from .rule_groups.legacy import (
 )
 from .rule_groups.legacy_builtins import RULES as LEGACY_BUILTIN_RULES
 from .rule_groups.legacy_diagnostics import RULES as LEGACY_DIAGNOSTIC_RULES
-from .rule_groups.legacy_interfaces import RULES as LEGACY_INTERFACE_RULES
+from .rule_groups.legacy_interfaces import (
+    RULES as LEGACY_INTERFACE_RULES,
+    plan_redundant_self_interface,
+)
 from .rule_groups.module_initialization import RULES as MODULE_INITIALIZATION_RULES
 from .rule_groups.numeric import (
     EARLY_RULES as NUMERIC_EARLY_RULES,
@@ -126,11 +129,16 @@ METADATA_RULES = (
 )
 
 def _rewrite_original_source(context: RuleContext) -> tuple[str, list[Fix], list[Diagnostic]]:
-    # Both planners use compiler offsets for the same captured revision.
+    # All three planners use compiler offsets for the same captured revision.
     strings = plan_ascii_string_literals(context)
     divisions = plan_compiler_divisions(context)
-    source = apply_edits(context.source, [*strings.edits, *divisions.edits])
-    return source, [*strings.fixes, *divisions.fixes], [*strings.diagnostics, *divisions.diagnostics]
+    self_interface = plan_redundant_self_interface(context)
+    source = apply_edits(context.source, [*strings.edits, *divisions.edits, *self_interface.edits])
+    return (
+        source,
+        [*strings.fixes, *divisions.fixes, *self_interface.fixes],
+        [*strings.diagnostics, *divisions.diagnostics, *self_interface.diagnostics],
+    )
 
 
 RULES = (
@@ -142,6 +150,7 @@ RULES = (
             crossing("VYD024", (0, 4, 0)),
             crossing("VY050", (0, 4, 0)),
             crossing("VYD004", (0, 4, 0)),
+            crossing("VY133", (0, 4, 0)),
         ),
     ),
     *NUMERIC_EARLY_RULES,
