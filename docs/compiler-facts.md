@@ -88,6 +88,7 @@ shift, and numeric conversion rules use the same lookup. A rule can consult
 | --- | --- | --- |
 | Managed Vyper 0.2.15 | Folded, type-checked constant-range loops and shift calls | Bounded shift products with an originally unsigned loop index |
 | Managed Vyper 0.3.10 | Folded, type-checked calls and integer divisions joined to the original syntax tree by node ID and span | Call mode, discarded return type, native array members, runtime shift operand types, and integer division |
+| Managed Vyper 0.3.10 | Legacy interface binding and alias uses in the original syntax tree | Redundant self-interface imports and `implements` declarations (`VY133`) |
 | Managed Vyper 0.3.7–0.3.9 | Folded, type-checked shift calls matched to the original syntax tree | Runtime shift operand types |
 | Managed Vyper 0.4.0 and later | Resolved module inventories and absolute import bindings from the original source paths, matched to captured files by path and digest. | Local import migration (`VY132`) |
 | Managed Vyper 0.4.3 | Annotated syntax trees for the compiled roots and imported modules, matched to the captured files by overlay path and source digest | Exceeded interface return bounds and call sites in the captured closure |
@@ -132,6 +133,11 @@ the compiler's normalized identifier names, including combining characters.
 Rewrites retain the original spelling.
 
 ## Applying a fact after the source changes
+
+`VY133` uses the resolved interface source text and the compiler's AST to
+identify self-imports used only in `implements`. It removes those statements
+before the usual import and interface migrations. Calls through any remaining
+interfaces still use the original compiler's type evidence.
 
 Compiler positions belong to the original file. `CompilerSource` maps
 positions in the compiler's universal-newline text to the original source and

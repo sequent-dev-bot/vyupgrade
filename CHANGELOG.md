@@ -50,6 +50,9 @@
   Pre-0.4 contracts block rewrites in their own file and possible direct imports
   when the source imports and compile command are available. Otherwise, they
   can block rewrites in all staged files.
+- Remove bare self-imports and their redundant `implements` declarations
+  when Vyper 0.3.10 confirms the binding and the alias has no other use
+  (`VY133`).
 
 ## 0.11.0 - 2026-11-18
 
