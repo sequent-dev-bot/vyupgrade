@@ -71,28 +71,28 @@ def test_split_interface_mutability_stub(
 ) -> None:
     source_lines = [
         f"interface Token:{header_comment}",
-        "    def ping(",
+        "\f    def ping(",
         "        amount: uint256,  # previous: view",
         "    ) -> (  # was: view",
-        "# return component types",
+        "# return component types (see #pragma optimize gas)",
         "  # column two",
         "        uint256, bool",
         "    ): pure\f",
         "    def receive():  # accepts funds",
         "        payable  # any amount",
-        "status: bool",
+        "    \fstatus: bool",
         "",
     ]
 
     result = split_interfaces_to_vyi(newline.join(source_lines), tmp_path / "Main.vy")
 
-    assert result.source == f"import Token\nstatus: bool{newline}"
+    assert result.source == f"import Token\n    \fstatus: bool{newline}"
     assert result.generated[0].path == tmp_path / "Token.vyi"
     assert result.generated[0].source == (
         f"@pure\n@external\ndef ping({newline}"
         f"    amount: uint256,  # previous: view{newline}"
         f") -> (  # was: view{newline}"
-        f"# return component types{newline}"
+        f"# return component types (see #pragma optimize gas){newline}"
         f"# column two{newline}"
         f"    uint256, bool{newline}"
         "): ...\n"
@@ -101,14 +101,17 @@ def test_split_interface_mutability_stub(
     )
 
 
-def test_split_interface_leaves_file_directive_in_place(tmp_path: Path) -> None:
-    source = (
-        "interface Token:\n"
-        "    def ping() -> (\n"
-        "#pragma optimize gas\n"
-        "        uint256, bool\n"
-        "    ): pure\n"
-    )
+@pytest.mark.parametrize(
+    "signature_tail",
+    [
+        "#pragma optimize gas\n        uint256, bool\n    ): pure\n",
+        "uint256,  #pragma optimize gas\n        bool\n    ): pure\n",
+        "uint256, bool\n    ): pure  #pragma optimize gas\n",
+        "        uint256, bool\n    ): pure  #pragma optimize gas\n",
+    ],
+)
+def test_split_interface_leaves_file_directive_in_place(tmp_path: Path, signature_tail: str) -> None:
+    source = "interface Token:\n    def ping() -> (\n" + signature_tail
 
     result = split_interfaces_to_vyi(source, tmp_path / "Main.vy")
 

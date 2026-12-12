@@ -35,6 +35,38 @@ def _tree_sha256(root: Path) -> str:
     return digest.hexdigest()
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"], ids=["LF", "CR", "CRLF"])
+def test_real_cli_splits_continued_interface(tmp_path: Path, newline: str) -> None:
+    contract = tmp_path / "Main.vy"
+    source = (
+        "#pragma version 0.4.3\n"
+        "interface Token:\n"
+        "\f    def ping() -> (\n"
+        "# return component types\n"
+        "        uint256, bool\n"
+        "    ): pure\f\n"
+        "    def receive(): payable\n"
+        "\nstatus: bool\n"
+        "\n@external\n@view\n"
+        "def probe(token: Token) -> (uint256, bool):\n"
+        "    return staticcall token.ping()\n"
+    )
+    contract.write_bytes(source.replace("\n", newline).encode())
+
+    assert main([
+        str(contract), "--split-interfaces", "--source-version", "0.4.3",
+        "--target-version", "0.5.0b1", "--select", "VY001,VY120", "--write",
+    ]) == 0
+
+    stub = (
+        f"@pure\n@external\ndef ping() -> ({newline}"
+        f"# return component types{newline}"
+        f"    uint256, bool{newline}"
+        "): ...\n@payable\n@external\ndef receive(): ...\n"
+    )
+    assert contract.with_name("Token.vyi").read_bytes() == stub.encode()
+
+
 def test_real_legacy_source_error_uses_original_project_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -19,6 +19,13 @@ class TextEdit:
     replacement: str
 
 
+@dataclass(frozen=True)
+class SourceScan:
+    mask: list[bool]
+    comment_offsets: list[int]
+    complete: bool
+
+
 def line_number(source: str, offset: int) -> int:
     lines = source.count("\n", 0, offset)
     if "\r" in source:
@@ -70,12 +77,14 @@ def logical_statements(source: str) -> Iterator[tuple[tokenize.TokenInfo, tokeni
 
 
 def code_mask(source: str) -> list[bool]:
-    return _scan_source(source)[0]
+    return scan_source(source).mask
 
 
-def _scan_source(source: str) -> tuple[list[bool], bool]:
+def scan_source(source: str) -> SourceScan:
+    """Find code and comment starts using offsets into the original source."""
     source = lone_cr_as_lf(source)
     mask = [True] * len(source)
+    comment_offsets: list[int] = []
     i = 0
     string_quote: str | None = None
     triple = False
@@ -101,6 +110,7 @@ def _scan_source(source: str) -> tuple[list[bool], bool]:
             continue
 
         if char == "#":
+            comment_offsets.append(i)
             while i < len(source) and source[i] != "\n":
                 mask[i] = False
                 i += 1
@@ -116,7 +126,7 @@ def _scan_source(source: str) -> tuple[list[bool], bool]:
             continue
 
         i += 1
-    return mask, string_quote is None
+    return SourceScan(mask, comment_offsets, string_quote is None)
 
 
 def span_is_code(mask: list[bool], start: int, end: int) -> bool:
@@ -173,14 +183,14 @@ def split_top_level_arg_spans(
     *,
     include_empty_separators: bool = False,
 ) -> list[tuple[int, int, str]] | None:
-    mask, complete = _scan_source(text)
-    if not complete:
+    scan = scan_source(text)
+    if not scan.complete:
         return None
     spans: list[tuple[int, int, str]] = []
     start = 0
     stack: list[str] = []
     for index, char in enumerate(text):
-        if not mask[index]:
+        if not scan.mask[index]:
             continue
         if char in _CLOSERS:
             stack.append(_CLOSERS[char])
