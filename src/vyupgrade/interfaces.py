@@ -19,6 +19,9 @@ from .source import (
 )
 
 
+_METHOD_SUFFIX = re.compile(r":(?:[ \t]*(view|pure|payable|nonpayable))?([ \t]*#.*)?[ \t]*$")
+
+
 @dataclass(frozen=True)
 class InterfaceSplitResult:
     source: str
@@ -119,8 +122,9 @@ def _existing_imports(source: str) -> set[str]:
     for match in re.finditer(r"^[ \t]*import[ \t]+(.+)$", lone_cr_as_lf(source), re.MULTILINE):
         if not span_is_code(mask, match.start(), match.start(1)):
             continue
-        for part in match.group(1).split(","):
-            module, _sep, alias = part.split("#", 1)[0].strip().partition(" as ")
+        imports = match.group(1).partition("#")[0]
+        for part in imports.split(","):
+            module, _sep, alias = part.strip().partition(" as ")
             bound_name = alias.strip() if alias else module.split(".", 1)[0].strip()
             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", bound_name):
                 names.add(bound_name)
@@ -149,14 +153,16 @@ def _interface_body_to_vyi(body: str) -> str:
             index += 1
             continue
 
-        header_lines = [line]
+        header = line
+        suffix = _interface_def_suffix(header, 0)
         index += 1
-        while index < len(lines) and not _interface_def_header_complete("".join(header_lines)):
-            header_lines.append(lines[index])
+        while suffix is None and index < len(lines):
+            last_row_start = len(header)
+            header += lines[index]
+            suffix = _interface_def_suffix(header, last_row_start)
             index += 1
-        header = "".join(header_lines).rstrip("\r\n")
-        inline_mutability = _interface_def_mutability(header)
-        mutability = inline_mutability
+
+        mutability = suffix[1] if suffix is not None else None
         if (
             mutability is None
             and index < len(lines)
@@ -170,7 +176,9 @@ def _interface_body_to_vyi(body: str) -> str:
         ):
             mutability = lines[index].strip()
             index += 1
-        stub = _interface_def_stub(header, inline_mutability)
+        stub = header.rstrip("\r\n")
+        if suffix is not None:
+            stub = f"{header[:suffix.start()]}: ...{suffix[2] or ''}"
         output.extend(_interface_stub_lines(stub, mutability))
     return "".join(output).strip() + "\n"
 
@@ -182,30 +190,14 @@ def _dedent_interface_body(body: str) -> str:
     return "".join(line[width:] if len(line) >= width else line for line in lines)
 
 
-def _interface_def_header_complete(header: str) -> bool:
-    stripped = header.strip()
-    if not stripped:
-        return False
+def _interface_def_suffix(header: str, last_row_start: int) -> re.Match[str] | None:
     open_index = header.find("(")
     close_index = find_matching(header, open_index) if open_index != -1 else None
-    return close_index is not None and bool(
-        re.search(r":[ \t]*(?:view|pure|payable|nonpayable)?[ \t]*(?:#.*)?$", stripped)
+    if close_index is None:
+        return None
+    return _METHOD_SUFFIX.search(
+        header, max(last_row_start, close_index + 1), len(header.rstrip("\r\n"))
     )
-
-
-def _interface_def_mutability(header: str) -> str | None:
-    match = re.search(r":[ \t]*(view|pure|payable|nonpayable)[ \t]*(?:#.*)?$", header.strip())
-    return match.group(1) if match else None
-
-
-def _interface_def_stub(header: str, mutability: str | None) -> str:
-    if mutability is not None:
-        return re.sub(
-            rf":[ \t]*{re.escape(mutability)}([ \t]*(?:#.*)?)$",
-            r": ...\1",
-            header,
-        )
-    return re.sub(r":[ \t]*(?:#.*)?$", ": ...", header)
 
 
 def _interface_stub_lines(stub: str, mutability: str | None) -> list[str]:

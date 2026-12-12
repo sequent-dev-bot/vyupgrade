@@ -14,6 +14,8 @@ def test_split_interface_import_follows_module_docstring(tmp_path: Path) -> None
 @title Example
 """
 
+import Utilities  # Modules, Token
+
 interface Token:
     # First\fsecond
     def balanceOf(owner: address) -> uint256: view
@@ -32,6 +34,7 @@ def f(token: Token, owner: address) -> uint256:
 @title Example
 """
 
+import Utilities  # Modules, Token
 import Token
 '''
     )
@@ -68,8 +71,10 @@ def test_split_interface_mutability_stub(
 ) -> None:
     source_lines = [
         f"interface Token:{header_comment}",
-        "    def ping() -> bool: view",
-        "    def receive():",
+        "    def ping(",
+        "        amount: uint256,  # was: view # old",
+        "    ) -> bool: pure",
+        "    def receive():  # accepts funds",
         "        payable",
         "",
     ]
@@ -79,6 +84,8 @@ def test_split_interface_mutability_stub(
     assert result.source == "import Token\n"
     assert result.generated[0].path == tmp_path / "Token.vyi"
     assert result.generated[0].source == (
-        "@view\n@external\ndef ping() -> bool: ...\n"
-        "@payable\n@external\ndef receive(): ...\n"
+        f"@pure\n@external\ndef ping({newline}"
+        f"    amount: uint256,  # was: view # old{newline}"
+        ") -> bool: ...\n"
+        "@payable\n@external\ndef receive(): ...  # accepts funds\n"
     )
