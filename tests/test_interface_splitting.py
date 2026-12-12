@@ -75,7 +75,7 @@ def test_split_interface_mutability_stub(
         "        amount: uint256,  # previous: view",
         "    ) -> (  # was: view",
         "        uint256, bool",
-        "    ): pure",
+        "    ): pure\f",
         "    def receive():  # accepts funds",
         "        payable  # any amount",
         "",

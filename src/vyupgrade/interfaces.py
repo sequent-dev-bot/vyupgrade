@@ -19,7 +19,9 @@ from .source import (
 )
 
 
-_METHOD_SUFFIX = re.compile(r":(?:[ \t]*(view|pure|payable|nonpayable))?([ \t]*#.*)?[ \t]*$")
+_METHOD_SUFFIX = re.compile(
+    r":(?:[ \t\f]*(view|pure|payable|nonpayable))?([ \t\f]*#.*)?[ \t\f]*$"
+)
 
 
 @dataclass(frozen=True)
