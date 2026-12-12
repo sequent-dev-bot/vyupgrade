@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+import tokenize
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 from ..analysis import (
@@ -18,10 +20,12 @@ from ..rule_helpers import (
 )
 from ..rule_registry import Rule, RuleContext, crossing
 from ..source import (
+    IDENT_RE,
     TextEdit,
     apply_edits,
     find_matching,
     line_number,
+    logical_statement_tokens,
     split_top_level_arg_spans,
     split_top_level_args,
     span_is_code,
@@ -69,7 +73,7 @@ def _typed_range_loops(rule_context: RuleContext) -> tuple[str, list[Fix], list[
             continue
         if var_type == "uint256" and _range_iterable_has_literal_bounds(iterable):
             var_type = _narrow_unsigned_range_loop_operand_type(
-                source[match.end() :], match.group(2), vars_for_line
+                rule_context, line, match.end(), match.group(2), inferred_loop_types
             ) or var_type
         if var_type == "int256" and _range_iterable_has_leading_negative_start(iterable):
             var_type = _negative_range_loop_operand_type(
@@ -269,7 +273,7 @@ def _unsigned_integer_expression(expr: str, vars_for_line: dict[str, str]) -> bo
 
 def _loop_var_type(iterable: str, vars_for_line: dict[str, str], facts: SourceFacts) -> str | None:
     if re.match(r"range\s*\(", iterable):
-        return _range_loop_var_type(iterable, vars_for_line)
+        return _range_loop_var_type(iterable, vars_for_line, facts)
     literal_type = _literal_list_element_type(iterable, vars_for_line, facts)
     if literal_type is not None:
         return literal_type
@@ -360,7 +364,7 @@ def _flag_or_enum_member_values(source: str) -> dict[str, dict[str, int]]:
     return values
 
 
-def _range_loop_var_type(iterable: str, vars_for_line: dict[str, str]) -> str:
+def _range_loop_var_type(iterable: str, vars_for_line: dict[str, str], facts: SourceFacts) -> str:
     match = re.match(r"range\s*\((.*)\)\s*$", iterable)
     if match is None:
         return "uint256"
@@ -372,12 +376,25 @@ def _range_loop_var_type(iterable: str, vars_for_line: dict[str, str]) -> str:
         return "uint256"
     if _leading_negative_expression(positional[0]):
         return "int256"
-    start_type = infer_expr_type(positional[0], vars_for_line)
+    start_type = _range_endpoint_type(positional[0], vars_for_line, facts)
     if len(positional) > 1 and is_integer_type(start_type) and not _literal_integer(positional[0]):
         return start_type
     bound = positional[1] if len(positional) > 1 else positional[0]
-    bound_type = infer_expr_type(bound, vars_for_line)
+    bound_type = _range_endpoint_type(bound, vars_for_line, facts)
     return bound_type if is_integer_type(bound_type) else "uint256"
+
+
+def _range_endpoint_type(
+    expr: str, vars_for_line: dict[str, str], facts: SourceFacts
+) -> str | None:
+    operand = expr.strip()
+    while operand.startswith("(") and find_matching(operand, 0) == len(operand) - 1:
+        operand = operand[1:-1].strip()
+    field = re.fullmatch(rf"self[ \t]*\.[ \t]*({IDENT_RE.pattern})", operand)
+    if field is None:
+        return infer_expr_type(expr, vars_for_line)
+    type_name = infer_expr_type(f"self.{field[1]}", {}, facts, preserve_shape=True)
+    return normalize_type(type_name) if type_name is not None and is_integer_type(type_name) else None
 
 
 def _sentinel_range_bound(
@@ -613,10 +630,14 @@ def _range_bound(
             continue
         if _literal_integer(args[0]) and _literal_integer(args[1]):
             continue
-        bound = _infer_range_bound(
-            args[0], args[1], integer_constant_values(source, rule_context.compiler_facts.ast)
+        delta = re.fullmatch(rf"{re.escape(args[0])}\s*[+-]\s*(.+)", args[1])
+        bound = (
+            _range_bound_literal(
+                delta[1], integer_constant_values(source, rule_context.compiler_facts.ast)
+            )
+            if delta is not None else None
         )
-        if bound is None:
+        if delta is None or bound is None:
             if rule_context.is_enabled("VYD011"):
                 diagnostics.append(
                     Diagnostic(
@@ -628,9 +649,11 @@ def _range_bound(
             continue
         if not rule_context.is_enabled("VY071"):
             continue
-        vars_for_line = facts.vars_at_line(line_number(source, match.start()))
-        for cast_edit, before, after in _range_stop_max_value_cast_edits(
-            args[0], arg_spans[1], open_index + 1, vars_for_line
+        line = line_number(source, match.start())
+        start_type = _range_endpoint_type(args[0], facts.vars_at_line(line), facts)
+        delta_start = open_index + 1 + arg_spans[1][0] + delta.start(1)
+        for cast_edit in _range_delta_cast_edits(
+            delta[1], delta_start, start_type, mask
         ):
             edits.append(cast_edit)
             fixes.append(
@@ -638,15 +661,15 @@ def _range_bound(
                     "VY071",
                     line_number(source, cast_edit.start),
                     "converted max_value range delta to start type",
-                    before,
-                    after,
+                    source[cast_edit.start : cast_edit.end],
+                    cast_edit.replacement,
                 )
             )
         edits.append(TextEdit(close, close, f", bound={bound}"))
         fixes.append(
             Fix(
                 "VY071",
-                line_number(source, match.start()),
+                line,
                 "added range bound keyword",
                 f"range({raw_args})",
                 f"range({raw_args}, bound={bound})",
@@ -655,40 +678,18 @@ def _range_bound(
     return apply_edits(source, edits), fixes, diagnostics
 
 
-def _range_stop_max_value_cast_edits(
-    start: str,
-    stop_span: tuple[int, int, str],
-    args_offset: int,
-    vars_for_line: dict[str, str],
-) -> list[tuple[TextEdit, str, str]]:
-    start_type = normalize_type(infer_expr_type(start, vars_for_line) or "")
-    if not start_type.startswith("uint"):
-        return []
-    stop_start, _stop_end, stop = stop_span
-    edits: list[tuple[TextEdit, str, str]] = []
-    for match in re.finditer(r"\bmax_value\s*\(\s*(uint\d+)\s*\)", stop):
+def _range_delta_cast_edits(
+    delta: str, offset: int, endpoint_type: str | None, mask: list[bool]
+) -> Iterator[TextEdit]:
+    if endpoint_type is None or not _is_unsigned_integer_type(endpoint_type):
+        return
+    start_type = normalize_type(endpoint_type)
+    for match in re.finditer(r"\bmax_value\s*\(\s*(uint\d+)\s*\)", delta):
         value_type = normalize_type(match.group(1))
-        if value_type == start_type:
+        start, end = offset + match.start(), offset + match.end()
+        if value_type == start_type or not span_is_code(mask, start, end):
             continue
-        before = match.group(0)
-        after = f"convert({before}, {start_type})"
-        start_index = args_offset + stop_start + match.start()
-        edits.append((TextEdit(start_index, start_index + len(before), after), before, after))
-    return edits
-
-
-def _infer_range_bound(start: str, stop: str, values: dict[str, int] | None = None) -> str | None:
-    start = start.strip()
-    stop = stop.strip()
-    values = values or {}
-    escaped = re.escape(start)
-    plus_match = re.fullmatch(rf"{escaped}\s*\+\s*(.+)", stop)
-    if plus_match:
-        return _range_bound_literal(plus_match.group(1), values)
-    minus_match = re.fullmatch(rf"{escaped}\s*-\s*(.+)", stop)
-    if minus_match:
-        return _range_bound_literal(minus_match.group(1), values)
-    return None
+        yield TextEdit(start, end, f"convert({match[0]}, {start_type})")
 
 
 def _range_bound_literal(value: str, values: dict[str, int]) -> str | None:
@@ -738,20 +739,74 @@ def _range_iterable_has_literal_bounds(iterable: str) -> bool:
     return bool(args) and all(_literal_integer(arg.strip()) for arg in args)
 
 
+def _loop_body_statements(
+    context: RuleContext, line: int, body_start: int
+) -> Iterator[list[tokenize.TokenInfo]]:
+    offset = context.line_offsets[line - 1]
+    statements = logical_statement_tokens(context.source[offset:])
+    header = next(statements, None)
+    if header is None:
+        return
+    if header[-1].string != ":":
+        yield [token for token in header if token.start >= (1, body_start - offset)]
+        return
+    indent = _line_indent(header[0].line.expandtabs())
+    for statement in statements:
+        if _line_indent(statement[0].line.expandtabs()) <= indent:
+            break
+        yield statement
+
+
+def _adjacent_range_operand(
+    tokens: list[tokenize.TokenInfo], *, reverse: bool = False
+) -> str | None:
+    if not tokens or tokens[0].type != tokenize.NAME:
+        return None
+    end = 1
+    name = tokens[0].string
+    if len(tokens) > 1 and tokens[1].string == ".":
+        if len(tokens) < 3 or tokens[2].type != tokenize.NAME:
+            return None
+        receiver, field = (tokens[2].string, name) if reverse else (name, tokens[2].string)
+        if receiver != "self":
+            return None
+        name = f"self.{field}"
+        end = 3
+    boundary = {"."} if reverse else {".", "[", "("}
+    if len(tokens) > end and tokens[end].string in boundary:
+        return None
+    return name
+
+
 def _narrow_unsigned_range_loop_operand_type(
-    following_source: str, loop_var: str, vars_for_line: dict[str, str]
+    context: RuleContext,
+    line: int,
+    body_start: int,
+    loop_var: str,
+    inferred_loop_types: dict[int, str],
 ) -> str | None:
     candidate_types: set[str] = set()
-    for name, type_name in vars_for_line.items():
-        normalized = normalize_type(type_name)
-        if not _is_narrow_unsigned_integer_type(normalized):
-            continue
-        name_ref = rf"(?:self\.)?{re.escape(name)}"
-        if re.search(
-            rf"\b(?:{re.escape(loop_var)}\s*(?:[<>]=?|==|!=)\s*{name_ref}|{name_ref}\s*(?:[<>]=?|==|!=)\s*{re.escape(loop_var)}|{name_ref}\s*[-+]\s*{re.escape(loop_var)}|{re.escape(loop_var)}\s*[-+]\s*{name_ref})\b",
-            following_source,
-        ):
-            candidate_types.add(normalized)
+    facts = context.facts
+    for statement in _loop_body_statements(context, line, body_start):
+        for index, operator in enumerate(statement):
+            if operator.string not in {"<", "<=", ">", ">=", "==", "!=", "-", "+"}:
+                continue
+            left = _adjacent_range_operand(statement[max(0, index - 4) : index][::-1], reverse=True)
+            right = _adjacent_range_operand(statement[index + 1 : index + 5])
+            if left != loop_var and right != loop_var:
+                continue
+            peer = right if left == loop_var else left
+            if peer is None or peer == loop_var:
+                continue
+            if peer.startswith("self."):
+                type_name = facts.storage_vars.get(peer.removeprefix("self."))
+            else:
+                statement_line = line + operator.start[0] - 1
+                type_name = facts.vars_at_line(statement_line, inferred_loop_types).get(peer)
+            if type_name is not None and is_integer_type(type_name):
+                normalized = normalize_type(type_name)
+                if _is_narrow_unsigned_integer_type(normalized):
+                    candidate_types.add(normalized)
     return next(iter(candidate_types)) if len(candidate_types) == 1 else None
 
 

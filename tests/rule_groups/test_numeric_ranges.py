@@ -716,3 +716,54 @@ def f(stop: uint256):
 
     assert "range(stop, bound=" not in result.source
     assert any(diag.rule == "VYD014" for diag in result.diagnostics)
+
+
+def test_range_iterator_uses_signed_storage_type(config) -> None:
+    source = """# @version 0.3.10
+start: int128
+
+@external
+def f(start: uint256):
+    for i in range(self.start, self.start + 3):
+        pass
+"""
+
+    result = apply_rules(source, config())
+
+    assert "for i: int128 in range(self.start, self.start + 3, bound=3):" in result.source
+
+
+def test_range_max_value_cast_uses_storage_start_type(config) -> None:
+    source = """# @version 0.3.10
+start: uint16
+
+@external
+def f(start: uint256):
+    for i in range(self.start, self.start + max_value(uint8)):
+        pass
+"""
+
+    result = apply_rules(source, config())
+
+    assert (
+        "for i: uint16 in range(self.start, self.start + convert(max_value(uint8), uint16), bound=255):"
+        in result.source
+    )
+
+
+def test_literal_range_uses_storage_peer_type_in_current_loop(config) -> None:
+    source = """# @version 0.3.10
+limit: uint256
+
+@external
+def f(limit: uint8):
+    for i in range(300):
+        assert self.limit > i  # limit > i
+    for i in range(3):
+        assert limit > i
+"""
+
+    result = apply_rules(source, config())
+
+    assert "for i: uint256 in range(300):" in result.source
+    assert "for i: uint8 in range(3):" in result.source
