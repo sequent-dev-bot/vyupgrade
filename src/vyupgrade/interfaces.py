@@ -31,6 +31,16 @@ _METHOD_SUFFIX = re.compile(
 )
 _MUTABILITY = {"view", "pure", "payable", "nonpayable"}
 _FILE_PRAGMA = re.compile(r"#[^\S\r\n]*(?:pragma |@version)")
+_STUB_ANNOTATION_NAMES = {
+    "address", "bool", "decimal", "Bytes", "String", "DynArray", "min_value", "max_value",
+    *(f"int{width}" for width in range(8, 257, 8)),
+    *(f"uint{width}" for width in range(8, 257, 8)),
+    *(f"bytes{width}" for width in range(1, 33)),
+}
+_STUB_DEFAULT_ENVIRONMENTS = {"msg", "block", "tx", "chain"}
+_STUB_DEFAULT_NAMES = _STUB_ANNOTATION_NAMES | _STUB_DEFAULT_ENVIRONMENTS | {"empty"}
+_STUB_ADDRESS_MEMBERS = {"balance", "code", "codehash", "codesize", "is_contract"}
+_CALL_KEYWORDS = {"gas", "value", "skip_contract_check", "default_return_value"}
 
 
 @dataclass(frozen=True)
@@ -41,7 +51,7 @@ class InterfaceSplitResult:
 
 
 def split_interfaces_to_vyi(source: str, path: Path) -> InterfaceSplitResult:
-    blocks = _top_level_interface_blocks(source)
+    blocks = _top_level_interface_blocks(source, path.stem)
     if not blocks:
         return InterfaceSplitResult(source, (), ())
 
@@ -94,7 +104,7 @@ class _InterfaceBlock:
 
 @dataclass(frozen=True)
 class _InterfaceBodyEnd:
-    block_end_row: int
+    block_end_row: int | None
     next_code_row: int
 
 
@@ -152,7 +162,7 @@ class _SourceRows:
         return None
 
 
-def _top_level_interface_blocks(source: str) -> list[_InterfaceBlock]:
+def _top_level_interface_blocks(source: str, source_stem: str) -> list[_InterfaceBlock]:
     scan = scan_source(source)
     if not scan.complete:
         return []
@@ -197,13 +207,18 @@ def _top_level_interface_blocks(source: str) -> list[_InterfaceBlock]:
             break
         index = body_end.next_code_row
         end_row = body_end.block_end_row
+        if end_row is None or has_prefix:
+            continue
         end = offsets[end_row]
-        if has_prefix or any(start <= offset < end for offset in pragmas):
+        if any(start <= offset < end for offset in pragmas):
             continue
         if index < len(lines) and re.match(r"[ \t]*\f", lines[index]):
             # Vyper can reject the dedent if the indented block preceding it is removed.
             continue
         name = match.group(1)
+        # A bare import can select the original file or Vyper's math module.
+        if name == source_stem or name.startswith("math"):
+            continue
         stub = _interface_body_to_vyi(rows, body_start_index, end_row)
         if stub is not None and _is_complete_interface(rows, start, end, name, stub.mutabilities):
             blocks.append(_InterfaceBlock(name, start, end, stub.source))
@@ -219,13 +234,15 @@ def _interface_body_end(rows: _SourceRows, start: int) -> _InterfaceBodyEnd | No
     trailing_comment = None
     index = start
     while index < len(rows.lines):
-        line = rows.lines[index]
+        line = rows.lines[index].rstrip("\r\n")
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             if stripped and not _indent_prefix(line) and trailing_comment is None:
                 trailing_comment = index
             index += 1
             continue
+        if line.lstrip(" \t\f") == "\\" and rows.continues(index, line):
+            return _InterfaceBodyEnd(None, index)
         if not _indent_prefix(line):
             break
         trailing_comment = None
@@ -400,14 +417,36 @@ def _blank_hex_prefixes(scratch: str) -> str:
 def _is_interface_method(method: ast.stmt, mutability: str) -> bool:
     match method:
         case ast.FunctionDef(
-            args=args, body=[ast.Expr(value=ast.Name(id=label))], decorator_list=[]
+            name=name, args=args, returns=returns,
+            body=[ast.Expr(value=ast.Name(id=label))], decorator_list=[]
         ):
             return (
                 label == mutability
+                and name not in _STUB_ADDRESS_MEMBERS
                 and not (args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg)
-                and all(arg.annotation is not None for arg in args.args)
+                and all(
+                    arg.arg not in _CALL_KEYWORDS
+                    and arg.annotation is not None
+                    and _uses_stub_namespace(arg.annotation, default=False)
+                    for arg in args.args
+                )
+                and (returns is None or _uses_stub_namespace(returns, default=False))
+                and all(_uses_stub_namespace(expr, default=True) for expr in args.defaults)
             )
     return False
+
+
+def _uses_stub_namespace(expression: ast.expr, *, default: bool) -> bool:
+    allowed_names = _STUB_DEFAULT_NAMES if default else _STUB_ANNOTATION_NAMES
+    for node in ast.walk(expression):
+        match node:
+            case ast.Name(id=name) if name not in allowed_names:
+                return False
+            case ast.Attribute(value=ast.Name(id=base)) if default and base in _STUB_DEFAULT_ENVIRONMENTS:
+                continue
+            case ast.Attribute():
+                return False
+    return True
 
 
 def _interface_stub_lines(stub: str, mutability: str) -> list[str]:

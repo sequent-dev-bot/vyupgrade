@@ -200,6 +200,11 @@ def test_split_interface_accepts_header_after_completed_statement(
         "  def ping():\n\tview",
         "  def ping():\n    \\\n  view",
         "  def ping():\n \t  \\\n  view",
+        "    def ping(gas: uint256): view",
+        "    def ping(data: lib.Payload): view",
+        "    def ping() -> DynArray[Other, 4]: view",
+        "    def ping(amount: uint256 = SIZE): view",
+        "    def ping(amount: uint256 = lib.SIZE): view",
     ],
 )
 def test_split_interface_declines_unrecognized_method(
@@ -223,6 +228,10 @@ def test_split_interface_declines_unrecognized_method(
     [
         ("  def ping():\n \t  view", "def ping(): ...\n"),
         ("    def ping():\n        view \\\n        # note", "def ping(): ...\n# note\n"),
+        (
+            "    def ping(nums: uint256[max_value(uint8)], owner: address = tx.origin): view",
+            "def ping(nums: uint256[max_value(uint8)], owner: address = tx.origin): ...\n",
+        ),
         ('    def ping(a: Bytes[2] = x"beef"): view', 'def ping(a: Bytes[2] = x"beef"): ...\n'),
         ('    def ping(a: Bytes[2] = x "beef"): view', 'def ping(a: Bytes[2] = x "beef"): ...\n'),
         ('    def ping(a: Bytes[2] = x\t"beef"): view', 'def ping(a: Bytes[2] = x\t"beef"): ...\n'),

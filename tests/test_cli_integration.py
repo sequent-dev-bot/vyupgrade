@@ -154,24 +154,38 @@ def _assert_cli_keeps_interface_inline(tmp_path: Path, newline: str, body: str) 
 
 @pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"], ids=["LF", "CR", "CRLF"])
 @pytest.mark.parametrize(
-    ("header", "second_method"),
+    "stay",
     [
-        ("interface Stay:", '    def pong():\n        """\nx "beef"\n        """\n        view\n'),
-        ("interface Stay:  #pragma optimize gas", "    def pong(): view\n"),
-        ("@external\n\\\ninterface Stay:", "    def pong(): view\n"),
+        'interface Stay:\n    def ping(): pure\n\n    def pong():\n        """\nx "beef"\n'
+        '        """\n        view\n',
+        "interface Stay:  #pragma optimize gas\n    def pong(): view\n",
+        "@external\n\\\ninterface Stay:\n    def pong(): view\n",
+        "interface Stay:\n    def ping(): pure\n\\\n    def pong(): view\n",
+        "interface Stay:\n    def ping(): pure\n    \\\n@external\n"
+        "interface Decorated:\n    def pong(): view\n",
+        "interface Stay:\n    def ping(): pure\n# next\n  \f\\\n# continued comment\n",
+        "struct Payload:\n    count: uint256\ninterface Stay:\n"
+        "    def read(data: Payload) -> uint256: view\n",
+        "SIZE: constant(uint256) = 4\ninterface Stay:\n    def read(data: uint256[SIZE]): view\n",
+        "interface Stay:\n    def balance() -> uint256: view\n",
+        "interface math:\n    def ping() -> uint256: view\n"
+        "\n@external\n@view\ndef f(target: math) -> uint256:\n    return staticcall target.ping()\n",
+        "interface math_helper:\n    def ping(): view\n",
+        "interface Main:\n    def ping(): view\n",
     ],
-    ids=["docstring", "pragma", "decorator"],
+    ids=[
+        "docstring", "pragma", "decorator", "outdented-join", "joined-decorator", "trailing-join",
+        "local-type", "local-bound", "address-member", "stdlib", "stdlib-prefix", "source-stem",
+    ],
 )
 def test_real_cli_can_extract_a_sibling_of_a_declined_interface(
-    tmp_path: Path, newline: str, header: str, second_method: str
+    tmp_path: Path, newline: str, stay: str
 ) -> None:
     contract = tmp_path / "Main.vy"
     report_path = tmp_path / "report.json"
-    stay = f"{header}\n    def ping(): pure\n\n{second_method}"
-    source = (
-        "#pragma version 0.4.3\n" + stay
-        + "\ninterface Move:\n    def quote_price() -> uint256: view\n\nstatus: bool\n"
-    )
+    signature = "def quote_price(items: DynArray[uint256[2], 4], owner: address = msg.sender)"
+    move = f"interface Move:\n    {signature} -> uint256: view"
+    source = f"#pragma version 0.4.3\n{stay}\n{move}\nstatus: bool\n"
     contract.write_bytes(source.replace("\n", newline).encode())
 
     assert main([
@@ -180,16 +194,18 @@ def test_real_cli_can_extract_a_sibling_of_a_declined_interface(
         "--report-json", str(report_path),
     ]) == 0
 
-    rewritten = contract.read_bytes()
-    assert stay.replace("\n", newline).encode() in rewritten
-    assert b"import Stay" not in rewritten
-    assert f"status: bool{newline}".encode() in rewritten
-    assert not (tmp_path / "Stay.vyi").exists()
-    assert (tmp_path / "Move.vyi").read_bytes() == b"@view\n@external\ndef quote_price() -> uint256: ...\n"
-    files = json.loads(report_path.read_text())["files"]
-    assert [fix["before"] for fix in files[0]["fixes"] if fix["rule"] == "VY120"] == [
-        f"interface Move:{newline}    def quote_price() -> uint256: view"
+    expected_body = (stay + "\nstatus: bool\n").replace("\n", newline)
+    expected = f"#pragma version 0.5.0b1{newline}import Move\n{expected_body}"
+    assert contract.read_bytes() == expected.encode()
+    assert [file.name for file in tmp_path.glob("*.vyi")] == ["Move.vyi"]
+    assert (tmp_path / "Move.vyi").read_bytes() == (
+        f"@view\n@external\n{signature} -> uint256: ...\n".encode()
+    )
+    file = json.loads(report_path.read_text())["files"][0]
+    assert [fix["before"] for fix in file["fixes"] if fix["rule"] == "VY120"] == [
+        move.replace("\n", newline)
     ]
+    assert file["validation"]["abi_equal"] is True
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"], ids=["LF", "CR", "CRLF"])

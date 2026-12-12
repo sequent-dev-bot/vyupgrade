@@ -126,11 +126,11 @@ def test_report_json_cannot_overwrite_generated_interface(
     contract = tmp_path / "Contract.vy"
     original = """#pragma version 0.4.3
 interface Token:
-    def balance() -> uint256: view
+    def balanceOf() -> uint256: view
 
 @external
 def read(token: Token) -> uint256:
-    return staticcall token.balance()
+    return staticcall token.balanceOf()
 """
     contract.write_text(original)
     interface = tmp_path / "Token.vyi"
