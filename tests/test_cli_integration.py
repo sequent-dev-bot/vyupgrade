@@ -2992,3 +2992,18 @@ def test_real_compiler_zero_bound_dynarray_storage_validates(tmp_path: Path) -> 
     validation = json.loads(report.read_text())["files"][0]["validation"]
     assert validation["storage_layout_equal"] is True
     assert contract.read_text().startswith("#pragma version 0.5.0b2\n")
+
+
+def test_split_interface_import_follows_complete_from_import(tmp_path: Path) -> None:
+    contract = tmp_path / "Main.vy"
+    existing_import = b"from ethereum.ercs import (\n    IERC20,\n)\n"
+    contract.write_bytes(
+        b"#pragma version 0.4.3\n" + existing_import + b"interface Stay:\n    def ping(): view\n"
+    )
+
+    assert main([
+        str(contract), "--split-interfaces", "--source-version", "0.4.3",
+        "--target-version", "0.5.0b1", "--select", "VY001,VY120", "--write",
+    ]) == 0
+    assert contract.read_bytes() == b"#pragma version 0.5.0b1\n" + existing_import + b"import Stay\n"
+    assert (tmp_path / "Stay.vyi").read_bytes() == b"@view\n@external\ndef ping(): ...\n"
