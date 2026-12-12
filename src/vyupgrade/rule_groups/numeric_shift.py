@@ -6,8 +6,8 @@ import ast
 import re
 
 from ..analysis import SourceFacts, infer_expr_type, is_integer_type, normalize_type
-from ..rule_helpers import operator_operand
-from ..source import TextEdit, apply_edits, find_matching
+from ..rule_helpers import operator_operand, strip_outer_parens
+from ..source import TextEdit, apply_edits
 from .numeric_types import is_signed_integer_type, is_unsigned_integer_type
 
 # Builtins without side effects. The sign-dispatching rewrite evaluates the amount
@@ -97,7 +97,7 @@ def integer_expression_type(
     Vyper requires both operands of ``+ - * / %`` to share one type (untyped
     literals adapt), so arithmetic has the type its typed operands agree on.
     """
-    expr = _strip_parens(expr.strip())
+    expr = strip_outer_parens(expr)
     inferred = infer_expr_type(expr, vars_for_line, facts)
     if is_integer_type(inferred):
         return normalize_type(inferred)
@@ -151,9 +151,3 @@ def _arithmetic_operands(expr: str) -> list[str]:
             start = index + 1
     operands.append(expr[start:].strip())
     return [operand for operand in operands if operand]
-
-
-def _strip_parens(expr: str) -> str:
-    while expr.startswith("(") and find_matching(expr, 0) == len(expr) - 1:
-        expr = expr[1:-1].strip()
-    return expr

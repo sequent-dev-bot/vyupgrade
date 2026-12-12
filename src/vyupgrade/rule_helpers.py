@@ -33,6 +33,13 @@ def operator_operand(expr: str) -> str:
     return f"({expr})"
 
 
+def strip_outer_parens(expr: str) -> str:
+    expr = expr.strip()
+    while expr.startswith("(") and find_matching(expr, 0) == len(expr) - 1:
+        expr = expr[1:-1].strip()
+    return expr
+
+
 def line_match_starts_outside_string(source: str, mask: list[bool], start: int) -> bool:
     return line_starts_in_code(source, mask, start)
 

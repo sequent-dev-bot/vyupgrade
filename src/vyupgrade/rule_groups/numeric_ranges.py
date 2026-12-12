@@ -19,6 +19,7 @@ from ..models import Diagnostic, Fix
 from ..rule_helpers import (
     line_match_starts_outside_string as _line_match_starts_outside_string,
     literal_integer as _literal_integer,
+    strip_outer_parens,
 )
 from ..rule_registry import Rule, RuleContext, crossing
 from ..source import (
@@ -47,6 +48,9 @@ _RANGE_OPERAND_START = _RANGE_COMPARISONS | {
 _RANGE_OPERAND_END = _RANGE_COMPARISONS | {
     None, ")", "]", "}", ":", ",", ";", "if", "else", "and", "or",
 }
+_RANGE_LOOSER_THAN_ADDITION = frozenset({"<<", ">>", "&", "|", "^", "in"})
+_RANGE_ADDITION_START = _RANGE_OPERAND_START | _RANGE_LOOSER_THAN_ADDITION
+_RANGE_ADDITION_END = _RANGE_OPERAND_END | _RANGE_LOOSER_THAN_ADDITION | _RANGE_ADDITION | {"not"}
 
 
 @dataclass(frozen=True)
@@ -400,9 +404,7 @@ def _range_loop_var_type(iterable: str, vars_for_line: dict[str, str], facts: So
 def _range_endpoint_type(
     expr: str, vars_for_line: dict[str, str], facts: SourceFacts
 ) -> str | None:
-    operand = expr.strip()
-    while operand.startswith("(") and find_matching(operand, 0) == len(operand) - 1:
-        operand = operand[1:-1].strip()
+    operand = strip_outer_parens(expr)
     field = re.fullmatch(rf"self[ \t]*\.[ \t]*({IDENT_RE.pattern})", operand)
     if field is None:
         return infer_expr_type(expr, vars_for_line)
@@ -873,10 +875,9 @@ def _narrow_unsigned_range_loop_operand_type(
             right = _adjacent_range_operand(statement[index + 1 : index + 5])
             if left is None or right is None:
                 continue
-            complete = left.boundary in _RANGE_OPERAND_START and (
-                right.boundary in _RANGE_OPERAND_END
-                or (additive and right.boundary in _RANGE_ADDITION)
-            )
+            operand_start = _RANGE_ADDITION_START if additive else _RANGE_OPERAND_START
+            operand_end = _RANGE_ADDITION_END if additive else _RANGE_OPERAND_END
+            complete = left.boundary in operand_start and right.boundary in operand_end
             left_is_iter = left.is_iterator(loop_var, complete=complete)
             right_is_iter = right.is_iterator(loop_var, complete=complete)
             if left_is_iter == right_is_iter:

@@ -845,17 +845,26 @@ def f(x: uint8):
     assert "for i: uint8 in range(3):" in result.source
 
 
-@pytest.mark.parametrize("expression", ["self.limit + i", "i + self.limit"])
-def test_literal_range_uses_storage_peer_in_augmented_assignment(config, expression: str) -> None:
+@pytest.mark.parametrize(
+    ("x_type", "statement"),
+    [
+        ("uint8", "total += self.limit + i"),
+        ("uint8", "total += i + self.limit"),
+        ("uint256", "total = x << i + self.limit"),
+        ("uint8", "total = i + self.limit & x"),
+        ("uint8", "assert i + self.limit not in items"),
+    ],
+)
+def test_literal_range_uses_storage_peer_in_addition(config, x_type: str, statement: str) -> None:
     source = f"""# @version 0.3.10
 limit: uint8
 
 @external
 @view
-def f(limit: uint256):
-    total: uint8 = 0
+def f(limit: uint256, x: {x_type}, items: uint8[3]):
+    total: {x_type} = 0
     for i in range(3):
-        total += {expression}
+        {statement}
 """
 
     result = apply_rules(source, config())
@@ -887,6 +896,30 @@ def test_literal_range_bare_parameter_uses_declared_spelling(config) -> None:
 def f(l\uff49mit: uint8):
     for i in range(3):
         assert i < l\uff49mit
+"""
+
+    result = apply_rules(source, config())
+
+    assert "for i: uint8 in range(3):" in result.source
+
+
+@pytest.mark.parametrize(
+    ("module", "local"),
+    [
+        ("limit: uint8", "        limit: uint8 = 3\n"),
+        ("limit: public(constant(uint8)) = 3", ""),
+        ("limit: immutable(uint8)\n\n@external\ndef __init__():\n    limit = 3", ""),
+    ],
+)
+def test_literal_range_preserves_bare_local_and_module_types(config, module: str, local: str) -> None:
+    source = f"""# @version 0.3.10
+{module}
+
+@external
+@view
+def f():
+    for i in range(3):
+{local}        assert limit > i
 """
 
     result = apply_rules(source, config())
