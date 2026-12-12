@@ -223,6 +223,7 @@ interface PayableReceiver:
 
 def test_modern_erc_interface_imports(config) -> None:
     source = """# @version 0.3.10
+# Example:\ffrom vyper.interfaces import ERC20
 from vyper.interfaces import ERC4626, ERC721
 
 asset: public(ERC4626)
@@ -230,6 +231,7 @@ asset: public(ERC4626)
 
     result = apply_rules(source, config())
 
+    assert "# Example:\ffrom vyper.interfaces import ERC20\n" in result.source
     assert "from ethereum.ercs import IERC4626, IERC721" in result.source
     assert "asset: public(IERC4626)" in result.source
 

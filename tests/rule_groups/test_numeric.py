@@ -19,6 +19,7 @@ def f(x: uint256) -> uint256:
 
 def test_isqrt_math_import_follows_module_docstring(config) -> None:
     source = '''#pragma version 0.4.3
+# First\u2028second
 """
 @title Example
 import math
@@ -34,6 +35,7 @@ def f(x: uint256) -> uint256:
     assert (
         result.source
         == '''#pragma version 0.5.0a1
+# First\u2028second
 """
 @title Example
 import math

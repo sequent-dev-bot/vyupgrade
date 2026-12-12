@@ -786,7 +786,7 @@ def _interface_imports(
     source = rule_context.source
     fixes: list[Fix] = []
     diagnostics: list[Diagnostic] = []
-    lines = source.splitlines(keepends=True)
+    lines = source_lines(source)
     changed = False
     requested_rewrites: dict[str, str] = {}
     taken = code_identifiers(source)
@@ -795,7 +795,8 @@ def _interface_imports(
     offset = 0
 
     for i, line in enumerate(lines):
-        match = re.match(r"(\s*)from\s+vyper\.interfaces\s+import\s+(.+?)(\s*(?:#.*)?)(\n?)$", line)
+        body = line.rstrip("\r\n")
+        match = re.match(r"(\s*)from\s+vyper\.interfaces\s+import\s+(.+?)(\s*(?:#.*)?)$", body)
         if not match or not _line_match_starts_outside_string(source, mask, offset):
             offset += len(line)
             continue
@@ -828,7 +829,7 @@ def _interface_imports(
                     import_entries.append(new)
                     requested_rewrites[old] = new
             imports_line = (
-                f"{match.group(1)}from ethereum.ercs import {', '.join(import_entries)}{match.group(3)}{match.group(4)}"
+                f"{match.group(1)}from ethereum.ercs import {', '.join(import_entries)}{match.group(3)}"
                 if import_entries
                 else ""
             )
@@ -836,9 +837,8 @@ def _interface_imports(
                 _legacy_implemented_interface_stub(name, rule_context.facts).rstrip("\n")
                 for name in legacy_stubs
             )
-            lines[i] = "\n\n".join(part for part in (imports_line.rstrip("\n"), stub_source) if part)
-            if lines[i] and line.endswith("\n") and not lines[i].endswith("\n"):
-                lines[i] += "\n"
+            replacement = "\n\n".join(part for part in (imports_line, stub_source) if part)
+            lines[i] = replacement + line[len(body):] if replacement else ""
             fixes.append(
                 Fix(
                     "VY020",
@@ -848,8 +848,8 @@ def _interface_imports(
                         if legacy_stubs
                         else "updated built-in interface import path"
                     ),
-                    line.rstrip("\n"),
-                    lines[i].rstrip("\n"),
+                    body,
+                    replacement,
                 )
             )
             changed = True
