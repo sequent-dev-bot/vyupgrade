@@ -22,9 +22,10 @@ from .source import (
 
 _METHOD_DECLARATION = re.compile(r"def[ \t\f]+")
 _METHOD_SUFFIX = re.compile(
-    r":(?:(?:[ \t\f]*\\(?:\r\n|\r|\n))*[ \t\f]*(view|pure|payable|nonpayable))?"
-    r"([ \t\f]*#[^\r\n]*)?[ \t\f]*$"
+    r":(?:[ \t\f]*(view|pure|payable|nonpayable))?([ \t\f]*#[^\r\n]*)?[ \t\f]*"
 )
+_MUTABILITY = {"view", "pure", "payable", "nonpayable"}
+_CLOSERS = {"(": ")", "[": "]", "{": "}"}
 _FILE_PRAGMA = re.compile(r"#[^\S\r\n]*(?:pragma |@version)")
 
 
@@ -47,7 +48,7 @@ def split_interfaces_to_vyi(source: str, path: Path) -> InterfaceSplitResult:
     existing_imports = _existing_imports(source)
 
     for block in blocks:
-        vyi_source = _interface_body_to_vyi(block.body)
+        vyi_source = block.stub
         vyi_path = path.with_name(f"{block.name}.vyi")
         fix = Fix(
             "VY120",
@@ -84,7 +85,7 @@ class _InterfaceBlock:
     name: str
     start: int
     end: int
-    body: str
+    stub: str
 
 
 @dataclass(frozen=True)
@@ -93,12 +94,56 @@ class _InterfaceBodyEnd:
     next_code_row: int
 
 
+@dataclass(frozen=True)
+class _LogicalLine:
+    end_row: int
+    continuations: list[TextEdit]
+
+
+@dataclass(frozen=True)
+class _SourceRows:
+    source: str
+    lines: list[str]
+    offsets: list[int]
+    mask: list[bool]
+
+    def starts_in_string(self, row: int) -> bool:
+        offset = self.offsets[row]
+        return row < len(self.lines) and offset > 0 and not self.mask[offset - 1]
+
+    def logical_line(self, start: int) -> _LogicalLine | None:
+        stack: list[str] = []
+        continuations: list[TextEdit] = []
+        for row in range(start, len(self.lines)):
+            offset = self.offsets[row]
+            row_end = self.offsets[row + 1]
+            line = self.lines[row].rstrip("\r\n")
+            for index, char in enumerate(line, start=offset):
+                if not self.mask[index]:
+                    continue
+                if char in _CLOSERS:
+                    stack.append(_CLOSERS[char])
+                elif char in ")]}" and (not stack or char != stack.pop()):
+                    return None
+            last_char = offset + len(line) - 1
+            if line.endswith("\\") and self.mask[last_char] and last_char + 1 < row_end:
+                continuations.append(TextEdit(last_char, row_end, ""))
+                continue
+            if not stack and not self.starts_in_string(row + 1):
+                return _LogicalLine(row + 1, continuations)
+        return None
+
+
 def _top_level_interface_blocks(source: str) -> list[_InterfaceBlock]:
     scan = scan_source(source)
-    mask = scan.mask
+    if not scan.complete:
+        return []
     pragmas = [offset for offset in scan.comment_offsets if _FILE_PRAGMA.match(source, offset)]
     offsets = line_offsets(source)
     lines = source_lines(source)
+    if len(offsets) == len(lines):
+        offsets.append(len(source))
+    rows = _SourceRows(source, lines, offsets, scan.mask)
     blocks: list[_InterfaceBlock] = []
     index = 0
     while index < len(lines):
@@ -108,58 +153,52 @@ def _top_level_interface_blocks(source: str) -> list[_InterfaceBlock]:
             r"interface[ \t]+([A-Za-z_][A-Za-z0-9_]*)(?:[ \t]*\([^)]*\))?[ \t]*:[ \t]*(?:#.*)?$",
             line.rstrip("\r\n"),
         )
-        if match is None or not span_is_code(mask, start, start + match.end(1)):
+        if match is None or not span_is_code(scan.mask, start, start + match.end(1)):
             index += 1
             continue
         body_start_index = index + 1
-        body_end = _interface_body_end(lines, offsets, mask, body_start_index)
+        body_end = _interface_body_end(rows, body_start_index)
+        if body_end is None:
+            break
         index = body_end.next_code_row
         end_row = body_end.block_end_row
-        end = offsets[end_row] if end_row < len(offsets) else len(source)
+        end = offsets[end_row]
         if any(start <= offset < end for offset in pragmas):
             continue
         if index < len(lines) and re.match(r"[ \t]*\f", lines[index]):
             # Vyper can reject the dedent if the indented block preceding it is removed.
             continue
-        body_start = offsets[body_start_index] if body_start_index < len(offsets) else end
-        blocks.append(_InterfaceBlock(match.group(1), start, end, source[body_start:end]))
+        stub = _interface_body_to_vyi(rows, body_start_index, end_row)
+        if stub is not None:
+            blocks.append(_InterfaceBlock(match.group(1), start, end, stub))
     return blocks
 
 
-def _indent_width(line: str) -> int:
+def _indent_prefix(line: str) -> str:
     prefix = line[: len(line) - len(line.lstrip(" \t\f"))]
-    return len(prefix.rpartition("\f")[2])
+    return prefix.rpartition("\f")[2]
 
 
-def _interface_body_end(
-    lines: list[str], offsets: list[int], mask: list[bool], start: int
-) -> _InterfaceBodyEnd:
-    depth = 0
-    continued = False
+def _interface_body_end(rows: _SourceRows, start: int) -> _InterfaceBodyEnd | None:
     trailing_comment = None
-    next_code_row = len(lines)
-    for row in range(start, len(lines)):
-        line = lines[row]
-        if not (depth or continued):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            outdented = _indent_width(line) == 0
-            if stripped.startswith("#"):
-                if outdented and trailing_comment is None:
-                    trailing_comment = row
-                continue
-            if outdented:
-                next_code_row = row
-                break
-            trailing_comment = None
-        offset = offsets[row]
-        code = "".join(char for col, char in enumerate(line) if mask[offset + col])
-        depth += sum(code.count(char) for char in "([{")
-        depth -= sum(code.count(char) for char in ")]}")
-        continued = code.rstrip().endswith("\\")
-    end_row = trailing_comment if trailing_comment is not None else next_code_row
-    return _InterfaceBodyEnd(end_row, next_code_row)
+    index = start
+    while index < len(rows.lines):
+        line = rows.lines[index]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            if stripped and not _indent_prefix(line) and trailing_comment is None:
+                trailing_comment = index
+            index += 1
+            continue
+        if not _indent_prefix(line):
+            break
+        trailing_comment = None
+        logical = rows.logical_line(index)
+        if logical is None:
+            return None
+        index = logical.end_row
+    end_row = trailing_comment if trailing_comment is not None else index
+    return _InterfaceBodyEnd(end_row, index)
 
 
 def _existing_imports(source: str) -> set[str]:
@@ -183,79 +222,108 @@ def _insert_imports(source: str, imports: list[str]) -> str:
     return source
 
 
-def _interface_body_to_vyi(body: str) -> str:
-    lines = _dedented_interface_lines(body)
+@dataclass(frozen=True)
+class _InterfaceMethod:
+    colon: int
+    next_row: int
+    mutability: str
+    header_comment: str
+    mutability_comment: str
+
+
+def _interface_body_to_vyi(rows: _SourceRows, start: int, end: int) -> str | None:
+    first = next(
+        (
+            line for line in rows.lines[start:end]
+            if line.strip() and not line.lstrip().startswith("#")
+        ),
+        "",
+    )
+    indent = _indent_prefix(first)
+    if not indent:
+        return None
+    dedent = re.compile(rf"^(?:[ \t\f]*\f)?[ \t]{{0,{len(indent)}}}")
     output: list[str] = []
-    index = 0
-    while index < len(lines):
-        line = lines[index]
+    index = start
+    while index < end:
+        line = rows.lines[index]
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
-            output.append(line)
+            output.append(dedent.sub("", line))
             index += 1
             continue
-        if not _METHOD_DECLARATION.match(stripped):
-            output.append(line)
-            index += 1
-            continue
-
-        header = ""
-        suffix = None
-        while suffix is None and index < len(lines):
-            header += lines[index]
-            suffix = _interface_def_suffix(header)
-            index += 1
-
-        if suffix is None:
-            output.extend(_interface_stub_lines(header.rstrip("\r\n"), None))
-            continue
-
-        mutability, header_comment = suffix.groups()
-        mutability_comment = ""
-        if mutability is None and index < len(lines):
-            mode, marker, comment = lines[index].rstrip("\r\n").partition("#")
-            mode = mode.strip()
-            if mode in {"view", "pure", "payable", "nonpayable"}:
-                mutability = mode
-                mutability_comment = marker + comment
-                index += 1
-
-        stub = f"{header[: suffix.start()]}: ...{header_comment or ''}"
-        output.extend(_interface_stub_lines(stub, mutability))
-        if mutability_comment:
-            output.append(mutability_comment + "\n")
+        if not _METHOD_DECLARATION.match(stripped) or _indent_prefix(line) != indent:
+            return None
+        method = _interface_method(rows, index, end, indent)
+        if method is None:
+            return None
+        signature = []
+        for row in range(index, method.next_row):
+            offset = rows.offsets[row]
+            if offset >= method.colon:
+                break
+            part = rows.source[offset : min(rows.offsets[row + 1], method.colon)]
+            signature.append(part if rows.starts_in_string(row) else dedent.sub("", part))
+        stub = f"{''.join(signature)}: ...{method.header_comment}"
+        output.extend(_interface_stub_lines(stub, method.mutability))
+        if method.mutability_comment:
+            output.append(method.mutability_comment + "\n")
+        index = method.next_row
     return "".join(output).strip() + "\n"
 
 
-def _dedented_interface_lines(body: str) -> list[str]:
-    lines = source_lines(body)
-    for line in lines:
-        if _METHOD_DECLARATION.match(line.lstrip(" \t\f")):
-            width = _indent_width(line)
-            break
-    else:
-        return lines
-    if not width:
-        return lines
-    indent = re.compile(rf"^(?:[ \t\f]*\f)?[ \t]{{0,{width}}}")
-    mask = code_mask(body)
-    return [
-        indent.sub("", line) if offset == 0 or mask[offset - 1] else line
-        for line, offset in zip(lines, line_offsets(body), strict=False)
-    ]
-
-
-def _interface_def_suffix(header: str) -> re.Match[str] | None:
+def _interface_method(
+    rows: _SourceRows, start: int, end: int, method_indent: str
+) -> _InterfaceMethod | None:
+    logical = rows.logical_line(start)
+    if logical is None or logical.end_row > end:
+        return None
+    offset = rows.offsets[start]
+    header_end = rows.offsets[logical.end_row]
+    header = rows.source[offset:header_end]
     close_index = find_matching(header, header.find("("))
     if close_index is None:
         return None
-    suffix = _METHOD_SUFFIX.search(header, close_index + 1, len(header.rstrip("\r\n")))
-    if suffix is not None and code_mask(header)[suffix.start()]:
-        return suffix
-    return None
+    colon = next(
+        (
+            i for i in range(offset + close_index + 1, header_end)
+            if rows.source[i] == ":" and rows.mask[i]
+        ),
+        None,
+    )
+    if colon is None:
+        return None
+    suffix_text = apply_edits(
+        rows.source[colon:header_end],
+        [
+            TextEdit(edit.start - colon, edit.end - colon, "")
+            for edit in logical.continuations
+            if edit.start > colon
+        ],
+    )
+    suffix = _METHOD_SUFFIX.fullmatch(suffix_text.rstrip("\r\n"))
+    if suffix is None:
+        return None
+    mutability, header_comment = suffix.groups()
+    if mutability is not None:
+        return _InterfaceMethod(colon, logical.end_row, mutability, header_comment or "", "")
+    if logical.end_row == end:
+        return None
+
+    next_line = rows.lines[logical.end_row].rstrip("\r\n")
+    next_indent = _indent_prefix(next_line)
+    mode, marker, comment = next_line.partition("#")
+    mode = mode.strip()
+    if (
+        mode not in _MUTABILITY
+        or not next_indent.startswith(method_indent)
+        or next_indent == method_indent
+    ):
+        return None
+    return _InterfaceMethod(colon, logical.end_row + 1, mode, header_comment or "", marker + comment)
 
 
-def _interface_stub_lines(stub: str, mutability: str | None) -> list[str]:
+def _interface_stub_lines(stub: str, mutability: str) -> list[str]:
     decorators = []
     if mutability in {"view", "pure", "payable"}:
         decorators.append(f"@{mutability}\n")

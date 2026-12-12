@@ -117,3 +117,14 @@ def test_split_interface_leaves_file_directive_in_place(tmp_path: Path, signatur
 
     assert result.source == source
     assert not result.generated
+
+
+@pytest.mark.parametrize("signature", ["def ping()): view", "def ping((", "def ping():"])
+def test_split_interface_leaves_incomplete_block_inline(tmp_path: Path, signature: str) -> None:
+    source = f"interface Token:\n    def pong(): pure\n    {signature}\n\n\nstatus: bool\n"
+
+    result = split_interfaces_to_vyi(source, tmp_path / "Main.vy")
+
+    assert result.source == source
+    assert not result.generated
+    assert not result.fixes
