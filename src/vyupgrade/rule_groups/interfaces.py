@@ -1172,7 +1172,8 @@ def _interface_default_function(
 
     for index, statement in enumerate(statements):
         tokens = statement.tokens
-        if statement.depth == 0:
+        indent = statement.indentation(lines)
+        if indent == 0:
             interface_index = None
             if (
                 tokens[0].string == "interface"
@@ -1192,10 +1193,10 @@ def _interface_default_function(
             continue
 
         next_index = index + 1
-        while next_index < len(statements) and statements[next_index].depth > statement.depth:
+        while next_index < len(statements) and statements[next_index].indentation(lines) > indent:
             next_index += 1
         if index == interface_index + 1 and (
-            next_index == len(statements) or statements[next_index].depth == 0
+            next_index == len(statements) or statements[next_index].indentation(lines) == 0
         ):
             continue
 

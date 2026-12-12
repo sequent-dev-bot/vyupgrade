@@ -117,8 +117,13 @@ def test_interface_default_function_preserves_next_method(
     assert result.source == f"interface Receiver:\n{comments}    def ping() -> bool: view\n"
 
 
-def test_interface_default_function_preserves_suite_comments_and_continued_method(config) -> None:
-    continued_method = "    \\\n        def ping() -> bool: view\n"
+@pytest.mark.parametrize(
+    ("continuation_indent", "method_indent"), [("", "    "), ("    ", "        ")]
+)
+def test_interface_default_function_preserves_suite_comments_and_continued_method(
+    config, continuation_indent: str, method_indent: str
+) -> None:
+    continued_method = f"{continuation_indent}\\\n{method_indent}def ping() -> bool: view\n"
     comments = "        # Retain this note.\n        #pragma optimize none\n"
     source = (
         "interface Receiver:\n"
