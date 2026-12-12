@@ -43,6 +43,11 @@ class _Binding:
     outer: _Binding | None
     loop_line: int | None = None
 
+    def resolved_type(self, inferred_loop_types: dict[int, str] | None) -> str | None:
+        if self.type_name is not None or self.loop_line is None or inferred_loop_types is None:
+            return self.type_name
+        return inferred_loop_types.get(self.loop_line)
+
 
 @dataclass
 class SourceFacts:
@@ -113,15 +118,27 @@ class SourceFacts:
     ) -> dict[str, str]:
         variables = {**self.global_vars, **self.storage_vars}
         for binding in self._visible_bindings(line_number):
-            typ = binding.type_name
-            if typ is None and binding.loop_line is not None and inferred_loop_types:
-                typ = inferred_loop_types.get(binding.loop_line)
+            typ = binding.resolved_type(inferred_loop_types)
             if typ is None:
                 # An unannotated legacy loop binds its name even before VY070 infers its type.
                 variables.pop(binding.name, None)
             else:
                 variables[binding.name] = typ
         return variables
+
+    def bare_var_type_at_line(
+        self, name: str, line_number: int, inferred_loop_types: dict[int, str] | None = None
+    ) -> str | None:
+        """Resolve a bare name by its recorded spelling, excluding storage."""
+        for binding in self._visible_bindings(line_number):
+            if binding.name == name:
+                return binding.resolved_type(inferred_loop_types)
+        declaration = self.global_vars.get(name, "")
+        if declaration.startswith("public("):
+            declaration = unwrap_type(declaration)
+        if declaration.startswith(("constant(", "immutable(")):
+            return unwrap_type(declaration)
+        return None
 
     def return_type_at_line(self, line_number: int) -> str | None:
         for start, return_type in sorted(self.function_returns.items()):

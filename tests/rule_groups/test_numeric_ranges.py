@@ -861,3 +861,34 @@ def f(limit: uint256):
     result = apply_rules(source, config())
 
     assert "for i: uint8 in range(3):" in result.source
+
+
+def test_literal_range_bare_local_does_not_use_storage_type(config) -> None:
+    source = """# @version 0.3.10
+limit: uint8
+
+@external
+@view
+def f():
+    for i in range(300):
+        \uff4cimit: uint256 = 301
+        assert \uff4cimit > i
+"""
+
+    result = apply_rules(source, config())
+
+    assert "for i: uint256 in range(300):" in result.source
+
+
+def test_literal_range_bare_parameter_uses_declared_spelling(config) -> None:
+    source = """# @version 0.3.10
+@external
+@view
+def f(l\uff49mit: uint8):
+    for i in range(3):
+        assert i < l\uff49mit
+"""
+
+    result = apply_rules(source, config())
+
+    assert "for i: uint8 in range(3):" in result.source

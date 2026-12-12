@@ -845,11 +845,11 @@ def _range_peer_type(
     *, complete: bool,
 ) -> str | None:
     spelling = peer.name.string
+    if not peer.qualified:
+        return facts.bare_var_type_at_line(spelling, line, inferred_loop_types)
     name = normalize("NFKC", spelling) if complete else spelling
-    if complete and peer.qualified:
-        return facts.storage_vars.get(name)
-    type_name = facts.vars_at_line(line, inferred_loop_types).get(name)
-    if peer.qualified and facts.storage_vars.get(name) != type_name:
+    type_name = facts.storage_vars.get(name)
+    if not complete and facts.vars_at_line(line, inferred_loop_types).get(name) != type_name:
         return None
     return type_name
 
