@@ -42,7 +42,7 @@ _RANGE_COMPARISONS = frozenset({"<", "<=", ">", ">=", "==", "!="})
 _RANGE_ADDITION = frozenset({"+", "-"})
 _RANGE_OPERAND_START = _RANGE_COMPARISONS | {
     None, "(", "[", "{", ":", ",", ";", "=", "assert", "return", "if", "elif", "else", "not",
-    "and", "or",
+    "and", "or", "+=", "-=", "*=", "/=", "//=", "%=", "**=", "&=", "|=", "^=", "<<=", ">>=",
 }
 _RANGE_OPERAND_END = _RANGE_COMPARISONS | {
     None, ")", "]", "}", ":", ",", ";", "if", "else", "and", "or",
@@ -797,8 +797,13 @@ def _ungroup_storage_receivers(statement: list[tokenize.TokenInfo]) -> list[toke
 
 @dataclass(frozen=True)
 class _RangeOperand:
-    name: str
+    name: tokenize.TokenInfo
     boundary: str | None
+    qualified: bool
+
+    def is_iterator(self, loop_var: str, *, complete: bool) -> bool:
+        spelling = normalize("NFKC", self.name.string) if complete else self.name.string
+        return not self.qualified and spelling == loop_var
 
 
 def _adjacent_range_operand(
@@ -807,19 +812,46 @@ def _adjacent_range_operand(
     if not tokens or tokens[0].type != tokenize.NAME:
         return None
     end = 1
-    name = tokens[0].string
-    if len(tokens) > 1 and tokens[1].string == ".":
+    name = tokens[0]
+    qualified = len(tokens) > 1 and tokens[1].string == "."
+    if qualified:
         if len(tokens) < 3 or tokens[2].type != tokenize.NAME:
             return None
-        receiver, field = (tokens[2].string, name) if reverse else (name, tokens[2].string)
-        if normalize("NFKC", receiver) != "self":
+        receiver, name = (tokens[2], tokens[0]) if reverse else (tokens[0], tokens[2])
+        if normalize("NFKC", receiver.string) != "self":
             return None
-        name = f"self.{field}"
         end = 3
     boundary = tokens[end].string if len(tokens) > end else None
     if boundary in ({"."} if reverse else {".", "[", "("}):
         return None
-    return _RangeOperand(name, boundary)
+    return _RangeOperand(name, boundary, qualified)
+
+
+def _legacy_range_operand_match(
+    context: RuleContext, line: int, left: _RangeOperand, operator: str, right: _RangeOperand
+) -> bool:
+    left_line, left_column = left.name.start
+    right_line, right_column = right.name.end
+    start = context.line_offsets[line + left_line - 2] + left_column
+    end = context.line_offsets[line + right_line - 2] + right_column
+    # The old scan could start at a qualified left operand's field name.
+    right_name = f"self.{right.name.string}" if right.qualified else right.name.string
+    pair = rf"{re.escape(left.name.string)}\s*{re.escape(operator)}\s*{re.escape(right_name)}"
+    return re.fullmatch(pair, context.source[start:end]) is not None
+
+
+def _range_peer_type(
+    facts: SourceFacts, peer: _RangeOperand, line: int, inferred_loop_types: dict[int, str],
+    *, complete: bool,
+) -> str | None:
+    spelling = peer.name.string
+    name = normalize("NFKC", spelling) if complete else spelling
+    if complete and peer.qualified:
+        return facts.storage_vars.get(name)
+    type_name = facts.vars_at_line(line, inferred_loop_types).get(name)
+    if peer.qualified and facts.storage_vars.get(name) != type_name:
+        return None
+    return type_name
 
 
 def _narrow_unsigned_range_loop_operand_type(
@@ -831,7 +863,6 @@ def _narrow_unsigned_range_loop_operand_type(
 ) -> str | None:
     candidate_types: set[str] = set()
     facts = context.facts
-    header_types = facts.vars_at_line(line, inferred_loop_types)
     for body_statement in _loop_body_statements(context, line, body_start):
         statement = _ungroup_storage_receivers(body_statement)
         for index, operator in enumerate(statement):
@@ -842,28 +873,23 @@ def _narrow_unsigned_range_loop_operand_type(
             right = _adjacent_range_operand(statement[index + 1 : index + 5])
             if left is None or right is None:
                 continue
-            left_is_iter = normalize("NFKC", left.name) == loop_var
-            right_is_iter = normalize("NFKC", right.name) == loop_var
+            complete = left.boundary in _RANGE_OPERAND_START and (
+                right.boundary in _RANGE_OPERAND_END
+                or (additive and right.boundary in _RANGE_ADDITION)
+            )
+            left_is_iter = left.is_iterator(loop_var, complete=complete)
+            right_is_iter = right.is_iterator(loop_var, complete=complete)
             if left_is_iter == right_is_iter:
                 continue
+            if not complete and not _legacy_range_operand_match(
+                context, line, left, operator.string, right
+            ):
+                continue
             peer = right if left_is_iter else left
-            if peer.name.startswith("self."):
-                field = peer.name.removeprefix("self.")
-                type_name = facts.storage_vars.get(normalize("NFKC", field))
-                complete = left.boundary in _RANGE_OPERAND_START and (
-                    right.boundary in _RANGE_OPERAND_END
-                    or (additive and right.boundary in _RANGE_ADDITION)
-                )
-                # Preserve the old hint for compound expressions when the types agree.
-                if not complete and header_types.get(field) != type_name:
-                    continue
-            else:
-                statement_line = line + operator.start[0] - 1
-                type_name = facts.vars_at_line(statement_line, inferred_loop_types).get(peer.name)
-            if type_name is not None and is_integer_type(type_name):
-                normalized = normalize_type(type_name)
-                if _is_narrow_unsigned_integer_type(normalized):
-                    candidate_types.add(normalized)
+            binding_line = line + operator.start[0] - 1 if complete else line
+            type_name = _range_peer_type(facts, peer, binding_line, inferred_loop_types, complete=complete)
+            if type_name is not None and is_integer_type(type_name) and _is_narrow_unsigned_integer_type(type_name):
+                candidate_types.add(normalize_type(type_name))
     return next(iter(candidate_types)) if len(candidate_types) == 1 else None
 
 

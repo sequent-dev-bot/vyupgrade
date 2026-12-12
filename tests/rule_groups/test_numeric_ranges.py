@@ -800,15 +800,27 @@ def f(limit: uint256):
     assert "for i: uint8 in range(3):" in result.source
 
 
-def test_literal_range_does_not_take_the_shift_count_type(config) -> None:
-    source = """# @version 0.3.10
+@pytest.mark.parametrize(
+    ("params", "comparison"),
+    [
+        ("limit: uint256, x: uint256", "x << self.limit > i"),
+        ("x: uint256", "x << count > i"),
+        ("x: uint256", "x << self.limit > \uff49"),
+        ("x: uint256", "x << self.limit > \\\n            i"),
+    ],
+)
+def test_literal_range_does_not_take_the_shift_count_type(
+    config, params: str, comparison: str
+) -> None:
+    source = f"""# @version 0.3.10
 limit: uint8
 
 @external
 @view
-def f(limit: uint256, x: uint256):
+def f({params}):
     for i in range(300):
-        assert x << self.limit > i
+        count: uint8 = 2
+        assert {comparison}
 """
 
     result = apply_rules(source, config())
@@ -826,6 +838,24 @@ limit: uint8
 def f(x: uint8):
     for i in range(3):
         assert {comparison}
+"""
+
+    result = apply_rules(source, config())
+
+    assert "for i: uint8 in range(3):" in result.source
+
+
+@pytest.mark.parametrize("expression", ["self.limit + i", "i + self.limit"])
+def test_literal_range_uses_storage_peer_in_augmented_assignment(config, expression: str) -> None:
+    source = f"""# @version 0.3.10
+limit: uint8
+
+@external
+@view
+def f(limit: uint256):
+    total: uint8 = 0
+    for i in range(3):
+        total += {expression}
 """
 
     result = apply_rules(source, config())
