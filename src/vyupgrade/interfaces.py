@@ -6,7 +6,17 @@ from pathlib import Path
 
 from .models import Fix, GeneratedFile
 from .rule_helpers import insert_import
-from .source import TextEdit, apply_edits, code_mask, find_matching, line_number, span_is_code
+from .source import (
+    TextEdit,
+    apply_edits,
+    code_mask,
+    find_matching,
+    line_number,
+    line_offsets,
+    lone_cr_as_lf,
+    source_lines,
+    span_is_code,
+)
 
 
 @dataclass(frozen=True)
@@ -34,7 +44,7 @@ def split_interfaces_to_vyi(source: str, path: Path) -> InterfaceSplitResult:
             "VY120",
             line_number(source, block.start),
             f"moved interface {block.name} to {vyi_path.name}",
-            source[block.start : block.end].rstrip("\n"),
+            source[block.start : block.end].rstrip("\r\n"),
             vyi_source.rstrip("\n"),
         )
         generated.append(GeneratedFile(vyi_path, vyi_source, fix))
@@ -70,16 +80,16 @@ class _InterfaceBlock:
 
 def _top_level_interface_blocks(source: str) -> list[_InterfaceBlock]:
     mask = code_mask(source)
-    offsets = _line_offsets(source)
-    lines = source.splitlines(keepends=True)
+    offsets = line_offsets(source)
+    lines = source_lines(source)
     blocks: list[_InterfaceBlock] = []
     index = 0
     while index < len(lines):
         line = lines[index]
         start = offsets[index]
         match = re.match(
-            r"interface[ \t]+([A-Za-z_][A-Za-z0-9_]*)(?:[ \t]*\([^)]*\))?[ \t]*:[ \t]*(?:#.*)?(?:\n)?$",
-            line,
+            r"interface[ \t]+([A-Za-z_][A-Za-z0-9_]*)(?:[ \t]*\([^)]*\))?[ \t]*:[ \t]*(?:#.*)?$",
+            line.rstrip("\r\n"),
         )
         if match is None or not span_is_code(mask, start, start + match.end(1)):
             index += 1
@@ -103,17 +113,10 @@ def _top_level_interface_blocks(source: str) -> list[_InterfaceBlock]:
     return blocks
 
 
-def _line_offsets(source: str) -> list[int]:
-    offsets = [0]
-    for match in re.finditer("\n", source):
-        offsets.append(match.end())
-    return offsets
-
-
 def _existing_imports(source: str) -> set[str]:
     names: set[str] = set()
     mask = code_mask(source)
-    for match in re.finditer(r"^[ \t]*import[ \t]+(.+)$", source, re.MULTILINE):
+    for match in re.finditer(r"^[ \t]*import[ \t]+(.+)$", lone_cr_as_lf(source), re.MULTILINE):
         if not span_is_code(mask, match.start(), match.start(1)):
             continue
         for part in match.group(1).split(","):
@@ -131,7 +134,7 @@ def _insert_imports(source: str, imports: list[str]) -> str:
 
 
 def _interface_body_to_vyi(body: str) -> str:
-    lines = _dedent_interface_body(body).splitlines(keepends=True)
+    lines = source_lines(_dedent_interface_body(body))
     output: list[str] = []
     index = 0
     while index < len(lines):
@@ -151,7 +154,9 @@ def _interface_body_to_vyi(body: str) -> str:
         while index < len(lines) and not _interface_def_header_complete("".join(header_lines)):
             header_lines.append(lines[index])
             index += 1
-        mutability = _interface_def_mutability("".join(header_lines))
+        header = "".join(header_lines).rstrip("\r\n")
+        inline_mutability = _interface_def_mutability(header)
+        mutability = inline_mutability
         if (
             mutability is None
             and index < len(lines)
@@ -165,13 +170,13 @@ def _interface_body_to_vyi(body: str) -> str:
         ):
             mutability = lines[index].strip()
             index += 1
-        stub = _interface_def_stub("".join(header_lines), mutability)
+        stub = _interface_def_stub(header, inline_mutability)
         output.extend(_interface_stub_lines(stub, mutability))
     return "".join(output).strip() + "\n"
 
 
 def _dedent_interface_body(body: str) -> str:
-    lines = body.splitlines(keepends=True)
+    lines = source_lines(body)
     indents = [len(line) - len(line.lstrip(" \t")) for line in lines if line.strip()]
     width = min(indents) if indents else 0
     return "".join(line[width:] if len(line) >= width else line for line in lines)
@@ -198,9 +203,9 @@ def _interface_def_stub(header: str, mutability: str | None) -> str:
         return re.sub(
             rf":[ \t]*{re.escape(mutability)}([ \t]*(?:#.*)?)$",
             r": ...\1",
-            header.rstrip("\n"),
+            header,
         )
-    return re.sub(r":[ \t]*(?:#.*)?$", ": ...", header.rstrip("\n"))
+    return re.sub(r":[ \t]*(?:#.*)?$", ": ...", header)
 
 
 def _interface_stub_lines(stub: str, mutability: str | None) -> list[str]:
