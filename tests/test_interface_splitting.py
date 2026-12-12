@@ -175,6 +175,9 @@ def test_split_interface_declines_unrecognized_method(
         ("  def ping():\n \t  view", "def ping(): ...\n"),
         ("    def ping():\n        view \\\n        # note", "def ping(): ...\n# note\n"),
         ('    def ping(a: Bytes[2] = x"beef"): view', 'def ping(a: Bytes[2] = x"beef"): ...\n'),
+        ('    def ping(a: Bytes[2] = x "beef"): view', 'def ping(a: Bytes[2] = x "beef"): ...\n'),
+        ('    def ping(a: Bytes[2] = x\t"beef"): view', 'def ping(a: Bytes[2] = x\t"beef"): ...\n'),
+        ('    def ping(a: Bytes[2] = x\f"beef"): view', 'def ping(a: Bytes[2] = x\f"beef"): ...\n'),
     ],
 )
 def test_split_interface_recognizes_method(
@@ -198,3 +201,54 @@ def test_split_interface_keeps_import_separate_from_eof_comment(
 
     assert result.source == "# end\nimport Token\n"
     assert result.generated[0].source == "@view\n@external\ndef ping(): ...\n"
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"], ids=["LF", "CR", "CRLF"])
+@pytest.mark.parametrize(
+    ("header", "between_methods", "stub_path"),
+    [
+        ("Token([)", "", None),
+        ("Token(#)", "", None),
+        ("Token(;)", "", None),
+        ("Token(a=)", "", None),
+        ("def", "", None),
+        ("class", "", None),
+        ("None", "", None),
+        ('Token(t"hi")', "", None),
+        ('Token("\x00")', "", None),
+        ("Token", "\v\n", None),
+        ("Token", "\xa0\n", None),
+        ("Token", "\f\n", "Token.vyi"),
+        ("Token()", "", "Token.vyi"),
+        ("Token(Base)", "", "Token.vyi"),
+        ('Token("[x]")', "", "Token.vyi"),
+        ("Token([object])", "", "Token.vyi"),
+        ("Token(*objects)", "", "Token.vyi"),
+        ("Token(a=b)", "", "Token.vyi"),
+        ('Token("a",x"ab")', "", "Token.vyi"),
+        ("""Token("x'a'")""", "", "Token.vyi"),
+        ("Vault()", "", "Vault.vyi"),
+    ],
+)
+def test_split_interface_checks_bounded_block_syntax(
+    tmp_path: Path, newline: str, header: str, between_methods: str, stub_path: str | None
+) -> None:
+    source = (
+        f"interface {header}:\n    def ping(): pure\n{between_methods}"
+        "    def pong(): view\nstatus: bool\n"
+    ).replace("\n", newline)
+
+    result = split_interfaces_to_vyi(source, tmp_path / "Main.vy")
+
+    if stub_path is None:
+        assert result.source == source
+        assert not result.generated
+        assert not result.fixes
+    else:
+        blank = newline if between_methods else ""
+        assert result.source == f"import {Path(stub_path).stem}\nstatus: bool{newline}"
+        assert result.generated[0].path.name == stub_path
+        assert result.generated[0].source == (
+            f"@pure\n@external\ndef ping(): ...\n{blank}"
+            "@view\n@external\ndef pong(): ...\n"
+        )

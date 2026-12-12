@@ -8,6 +8,7 @@ from pathlib import Path
 from .models import Fix, GeneratedFile
 from .rule_helpers import insert_import
 from .source import (
+    DELIMITER_CLOSERS,
     TextEdit,
     apply_edits,
     code_mask,
@@ -26,9 +27,8 @@ _METHOD_SUFFIX = re.compile(
     r":(?:[ \t\f]*(view|pure|payable|nonpayable))?([ \t\f]*#[^\r\n]*)?[ \t\f]*"
 )
 _MUTABILITY = {"view", "pure", "payable", "nonpayable"}
-_CLOSERS = {"(": ")", "[": "]", "{": "}"}
 _FILE_PRAGMA = re.compile(r"#[^\S\r\n]*(?:pragma |@version)")
-_HEX_STRING_PREFIX = re.compile(r"""(?<![\w.])x(?=["'])""")
+_HEX_STRING_PREFIX = re.compile(r"""(?<![\w.])x(?=[ \t\f]*["'])""")
 
 
 @dataclass(frozen=True)
@@ -125,6 +125,7 @@ class _SourceRows:
 
     def logical_line(self, start: int) -> _LogicalLine | None:
         stack: list[str] = []
+        closing_delimiters = DELIMITER_CLOSERS.values()
         continuations: list[TextEdit] = []
         for row in range(start, len(self.lines)):
             offset = self.offsets[row]
@@ -133,9 +134,9 @@ class _SourceRows:
             for index, char in enumerate(line, start=offset):
                 if not self.mask[index]:
                     continue
-                if char in _CLOSERS:
-                    stack.append(_CLOSERS[char])
-                elif char in ")]}" and (not stack or char != stack.pop()):
+                if char in DELIMITER_CLOSERS:
+                    stack.append(DELIMITER_CLOSERS[char])
+                elif char in closing_delimiters and (not stack or char != stack.pop()):
                     return None
             last_char = offset + len(line) - 1
             if line.endswith("\\") and self.mask[last_char] and last_char + 1 < row_end:
@@ -180,9 +181,10 @@ def _top_level_interface_blocks(source: str) -> list[_InterfaceBlock]:
         if index < len(lines) and re.match(r"[ \t]*\f", lines[index]):
             # Vyper can reject the dedent if the indented block preceding it is removed.
             continue
+        name = match.group(1)
         stub = _interface_body_to_vyi(rows, body_start_index, end_row)
-        if stub is not None:
-            blocks.append(_InterfaceBlock(match.group(1), start, end, stub))
+        if stub is not None and _is_complete_interface(rows, start, end, name, stub.mutabilities):
+            blocks.append(_InterfaceBlock(name, start, end, stub.source))
     return blocks
 
 
@@ -243,7 +245,13 @@ class _InterfaceMethod:
     mutability_comment: str
 
 
-def _interface_body_to_vyi(rows: _SourceRows, start: int, end: int) -> str | None:
+@dataclass(frozen=True)
+class _InterfaceStub:
+    source: str
+    mutabilities: list[str]
+
+
+def _interface_body_to_vyi(rows: _SourceRows, start: int, end: int) -> _InterfaceStub | None:
     first = next(
         (
             line for line in rows.lines[start:end]
@@ -256,6 +264,7 @@ def _interface_body_to_vyi(rows: _SourceRows, start: int, end: int) -> str | Non
         return None
     dedent = re.compile(rf"^(?:[ \t\f]*\f)?[ \t]{{0,{len(indent)}}}")
     output: list[str] = []
+    mutabilities: list[str] = []
     index = start
     while index < end:
         line = rows.lines[index]
@@ -269,9 +278,7 @@ def _interface_body_to_vyi(rows: _SourceRows, start: int, end: int) -> str | Non
         method = _interface_method(rows, index, end)
         if method is None:
             return None
-        method_source = rows.source[rows.offsets[index] : rows.offsets[method.next_row]]
-        if not _is_complete_method(method_source, method.mutability):
-            return None
+        mutabilities.append(method.mutability)
         signature = []
         for row in range(index, method.next_row):
             offset = rows.offsets[row]
@@ -284,7 +291,7 @@ def _interface_body_to_vyi(rows: _SourceRows, start: int, end: int) -> str | Non
         if method.mutability_comment:
             output.append(method.mutability_comment + "\n")
         index = method.next_row
-    return "".join(output).strip() + "\n"
+    return _InterfaceStub("".join(output).strip() + "\n", mutabilities)
 
 
 def _interface_method(rows: _SourceRows, start: int, end: int) -> _InterfaceMethod | None:
@@ -326,28 +333,37 @@ def _interface_method(rows: _SourceRows, start: int, end: int) -> _InterfaceMeth
     return _InterfaceMethod(colon, separate.end_row, mode, header_comment or "", marker + comment)
 
 
-def _is_complete_method(method: str, mutability: str) -> bool:
-    mask = code_mask(method)
+def _is_complete_interface(
+    rows: _SourceRows, start: int, end: int, name: str, mutabilities: list[str]
+) -> bool:
+    # Keep offsets aligned with the original code mask.
+    scratch = "class    " + rows.source[start + len("interface") : end]
     scratch = _HEX_STRING_PREFIX.sub(
-        lambda match: " " if mask[match.start()] else match.group(),
-        method,
+        lambda match: " " if rows.mask[start + match.start()] else match.group(),
+        scratch,
     )
     try:
-        tree = ast.parse("class _:\n" + scratch, feature_version=(3, 11))
+        tree = ast.parse(scratch, feature_version=(3, 11))
     except (SyntaxError, ValueError, RecursionError):
         return False
     match tree.body:
-        case [
-            ast.ClassDef(
-                body=[
-                    ast.FunctionDef(
-                        args=args,
-                        body=[ast.Expr(value=ast.Name(id=label))],
-                        decorator_list=[],
-                    )
-                ]
+        case [ast.ClassDef(name=parsed_name, body=methods, decorator_list=[])]:
+            return (
+                parsed_name == name
+                and len(methods) == len(mutabilities)
+                and all(
+                    _is_interface_method(method, mutability)
+                    for method, mutability in zip(methods, mutabilities, strict=True)
+                )
             )
-        ]:
+    return False
+
+
+def _is_interface_method(method: ast.stmt, mutability: str) -> bool:
+    match method:
+        case ast.FunctionDef(
+            args=args, body=[ast.Expr(value=ast.Name(id=label))], decorator_list=[]
+        ):
             return (
                 label == mutability
                 and not (args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg)

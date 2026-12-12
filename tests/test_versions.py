@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from importlib.metadata import version
 
+import pytest
+
 from vyupgrade import __version__
 from vyupgrade.versions import (
     LEGACY_PRERELEASE_VERSIONS,
@@ -81,6 +83,21 @@ VERSION: constant(String[32]) = "# pragma version 0.4.2"
 
     assert infer_pragma(source) == "0.3.10"
     assert infer_pragma('''"""\n# @version 0.4.3\n"""\n''') is None
+
+
+@pytest.mark.parametrize(
+    ("directive", "expected"),
+    [
+        ("pragma\tversion 0.4.3", None),
+        ("pragma version\t0.4.3", None),
+        ("@version\t0.4.3", None),
+        ("pragma \tversion 0.4.3", "0.4.3"),
+        ("pragma version \t0.4.3", "0.4.3"),
+        ("@version \t0.4.3", "0.4.3"),
+    ],
+)
+def test_infer_pragma_requires_compiler_separators(directive: str, expected: str | None) -> None:
+    assert infer_pragma(f"# {directive}\n") == expected
 
 
 def test_source_validation_compiler_uses_newest_target_bounded_version() -> None:

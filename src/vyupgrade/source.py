@@ -192,8 +192,8 @@ def split_top_level_arg_spans(
     for index, char in enumerate(text):
         if not scan.mask[index]:
             continue
-        if char in _CLOSERS:
-            stack.append(_CLOSERS[char])
+        if char in DELIMITER_CLOSERS:
+            stack.append(DELIMITER_CLOSERS[char])
         elif char in _OPENERS:
             if not stack or stack.pop() != char:
                 return None
@@ -222,8 +222,8 @@ def _append_arg_span(
         spans.append((start, end, text[start:end]))
 
 
-_CLOSERS = {"(": ")", "[": "]", "{": "}"}
-_OPENERS = {close: opening for opening, close in _CLOSERS.items()}
+DELIMITER_CLOSERS = {"(": ")", "[": "]", "{": "}"}
+_OPENERS = {close: opening for opening, close in DELIMITER_CLOSERS.items()}
 
 
 # Rules interleave whole-file lookups with lookups on short expression slices.
@@ -236,7 +236,7 @@ def _delimiter_pairs(source: str) -> dict[int, int]:
     for offset, char in enumerate(source):
         if not mask[offset]:
             continue
-        if char in _CLOSERS:
+        if char in DELIMITER_CLOSERS:
             stack.append(offset)
         elif char in _OPENERS:
             if stack and source[stack[-1]] == _OPENERS[char]:
@@ -253,7 +253,7 @@ def _delimiter_pairs(source: str) -> dict[int, int]:
 def _matching_delimiter(
     source: str, index: int, opening: str, closing: str, *, reverse: bool = False
 ) -> int | None:
-    pairs = _OPENERS if reverse else _CLOSERS
+    pairs = _OPENERS if reverse else DELIMITER_CLOSERS
     if pairs.get(opening) != closing:
         return None
     if not 0 <= index < len(source) or source[index] != opening:

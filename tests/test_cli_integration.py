@@ -50,7 +50,7 @@ def test_real_cli_splits_continued_interface(tmp_path: Path, newline: str) -> No
         "        uint256, bool\n"
         "    ): pure\f\n"
         "# next method\n"
-        '    def\tquote_price(key: Bytes[2] = x"beef") -> uint256: \\\n'
+        '    def\tquote_price(key: Bytes[2] = x "beef") -> uint256: \\\n'
         "        view\n"
         "    def receive():  # accepts funds\n"
         "   \t payable \\\n"
@@ -77,7 +77,7 @@ def test_real_cli_splits_continued_interface(tmp_path: Path, newline: str) -> No
         f"# column two{newline}"
         f"    uint256, bool{newline}"
         f"): ...\n# next method{newline}"
-        '@view\n@external\ndef\tquote_price(key: Bytes[2] = x"beef") -> uint256: ...\n'
+        '@view\n@external\ndef\tquote_price(key: Bytes[2] = x "beef") -> uint256: ...\n'
         "@payable\n@external\ndef receive(): ...  # accepts funds\n# any amount\n"
     )
     assert contract.with_name("Token.vyi").read_bytes() == stub.encode()
@@ -163,6 +163,48 @@ def test_real_cli_can_extract_a_sibling_of_a_declined_interface(
     assert [fix["before"] for fix in files[0]["fixes"] if fix["rule"] == "VY120"] == [
         f"interface Move:{newline}    def quote_price() -> uint256: view"
     ]
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"], ids=["LF", "CR", "CRLF"])
+def test_real_cli_inserts_import_after_unterminated_comment(tmp_path: Path, newline: str) -> None:
+    contract = tmp_path / "Main.vy"
+    source = newline.join([
+        "#pragma version 0.4.3", "interface Token:", "    def ping(): view", "# end"
+    ])
+    contract.write_bytes(source.encode())
+
+    assert main([
+        str(contract), "--split-interfaces", "--source-version", "0.4.3",
+        "--target-version", "0.5.0b1", "--select", "VY001,VY120", "--write",
+    ]) == 0
+
+    assert contract.read_bytes() == f"#pragma version 0.5.0b1{newline}# end\nimport Token\n".encode()
+    assert contract.with_name("Token.vyi").read_bytes() == b"@view\n@external\ndef ping(): ...\n"
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"], ids=["LF", "CR", "CRLF"])
+@pytest.mark.parametrize("bases", ["[", "#", ";"])
+def test_real_cli_rejects_malformed_interface_declaration(
+    tmp_path: Path, newline: str, bases: str
+) -> None:
+    contract = tmp_path / "Main.vy"
+    report_path = tmp_path / "report.json"
+    source = newline.join([
+        "#pragma version 0.4.3", f"interface Token({bases}):", "    def ping(): pure", ""
+    ]).encode()
+    contract.write_bytes(source)
+
+    assert main([
+        str(contract), "--split-interfaces", "--source-version", "0.4.3",
+        "--target-version", "0.5.0b1", "--select", "VY001,VY120", "--write",
+        "--report-json", str(report_path),
+    ]) == 2
+
+    assert contract.read_bytes() == source
+    assert not list(tmp_path.glob("*.vyi"))
+    file = json.loads(report_path.read_text())["files"][0]
+    assert file["source_error_type"] == "SyntaxException"
+    assert not any(fix["rule"] == "VY120" for fix in file["fixes"])
 
 
 def test_real_legacy_source_error_uses_original_project_path(
