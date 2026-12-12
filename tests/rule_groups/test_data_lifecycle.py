@@ -539,6 +539,7 @@ enum Roles:
 
 def test_pr_3729_constructor_deploy_replaces_external(config) -> None:
     source = """# @version 0.3.10
+# First\fsecond\fthird\ffourth
 @external
 def __init__():
     pass

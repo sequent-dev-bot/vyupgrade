@@ -418,7 +418,7 @@ def _implemented_view_mutability(
     view_methods = _implemented_interface_methods(source, facts, "view")
     if not view_methods:
         return source, [], []
-    lines = source.splitlines(keepends=True)
+    lines = source_lines(source)
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
     for function_line, decorators in facts.function_decorators.items():
@@ -468,7 +468,7 @@ def _implemented_payable_mutability(
     }
     if not payable_methods:
         return source, [], []
-    lines = source.splitlines(keepends=True)
+    lines = source_lines(source)
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
     diagnostics: list[Diagnostic] = []
@@ -528,7 +528,7 @@ def _pure_immutable_reads(rule_context: RuleContext) -> tuple[str, list[Fix], li
     pure_read_names = immutable_names | facts.flags_or_enums
     mask = rule_context.code_mask
     line_offsets = rule_context.line_offsets
-    lines = source.splitlines(keepends=True)
+    lines = source_lines(source)
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
     for function_line, decorators in facts.function_decorators.items():
@@ -597,7 +597,7 @@ def _view_log_mutability(rule_context: RuleContext) -> tuple[str, list[Fix], lis
     facts = rule_context.facts
     mask = rule_context.code_mask
     line_offsets = rule_context.line_offsets
-    lines = source.splitlines(keepends=True)
+    lines = source_lines(source)
     impure_lines = {
         function_line
         for function_line in facts.function_names
@@ -1044,7 +1044,7 @@ def _absolute_relative_imports(
 
 def _implements_tuple(rule_context: RuleContext) -> tuple[str, list[Fix], list[Diagnostic]]:
     source = rule_context.source
-    lines = source.splitlines(keepends=True)
+    lines = source_lines(source)
     offsets = _line_offsets(source)
     mask = rule_context.code_mask
     declarations: list[tuple[int, str, str]] = []
@@ -1072,7 +1072,7 @@ def _implements_tuple(rule_context: RuleContext) -> tuple[str, list[Fix], list[D
     after_value = unique_names[0] if len(unique_names) == 1 else f"({', '.join(unique_names)})"
     first_index = declarations[0][0]
     first_line = lines[first_index]
-    newline = "\n" if first_line.endswith("\n") else ""
+    newline = first_line[len(first_line.rstrip("\r\n")):]
     replacement = f"{first_indent}implements: {after_value}{newline}"
     edits = [
         TextEdit(offsets[first_index], offsets[first_index] + len(first_line), replacement),
@@ -1087,7 +1087,7 @@ def _implements_tuple(rule_context: RuleContext) -> tuple[str, list[Fix], list[D
             first_index + 1,
             "merged implements declarations",
             "implements",
-            replacement.rstrip("\n"),
+            replacement.rstrip("\r\n"),
         )
     ], []
 
@@ -1104,7 +1104,7 @@ def _interface_default_ellipsis(
     rule_context: RuleContext,
 ) -> tuple[str, list[Fix], list[Diagnostic]]:
     source = rule_context.source
-    lines = source.splitlines(keepends=True)
+    lines = source_lines(source)
     offsets = _line_offsets(source)
     mask = rule_context.code_mask
     interface_indent: int | None = None

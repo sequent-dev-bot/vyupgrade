@@ -9,6 +9,7 @@ from vyupgrade.rules import apply_rules
 
 def test_implements_declarations_merge_for_0_5_alpha_target(config) -> None:
     source = """#pragma version 0.4.3
+# First\u2028second\u2028third
 implements: IERC20
 implements: IERC4626
 
@@ -40,8 +41,21 @@ def f():
     assert any(fix.rule == "VY121" for fix in result.fixes)
 
 
+@pytest.mark.parametrize("newline", ["\r", "\r\n"])
+def test_implements_merge_keeps_first_line_ending(config, newline: str) -> None:
+    following = "@external\ndef f():\n    pass\n"
+    source = f"implements: A{newline}implements: B\n{following}"
+    selected = config(target_version="0.5.0b1", select=frozenset({"VY121"}))
+
+    result = apply_rules(source, selected)
+
+    assert result.source == f"implements: (A, B){newline}{following}"
+    assert [fix.after for fix in result.fixes] == ["implements: (A, B)"]
+
+
 def test_interface_defaults_become_ellipsis_for_0_5_alpha_target(config) -> None:
     source = """#pragma version 0.4.3
+# First\u2028second\u2028third
 interface Vault:
     def deposit(amount: uint256 = 0, receiver: address = msg.sender): nonpayable
 """
@@ -575,6 +589,7 @@ def test_legacy_implemented_erc4626_stub_uses_abi_type_for_interface_getter(conf
 
 def test_pure_local_interface_view_implementation_becomes_view(config) -> None:
     source = """# @version 0.3.3
+# First\u2028second\u2028third
 interface ERC165:
     def supportsInterface(interface_id: bytes4) -> bool: view
 
@@ -834,6 +849,7 @@ def receiveFlashLoan(tokens: DynArray[address, 1], data: Bytes[32]):
 
 def test_shared_payable_interface_requires_opt_in_to_accept_eth(config) -> None:
     source = """# @version 0.3.10
+# First\u2028second\u2028third
 interface Receiver:
     def receiveFunds(): payable
 
@@ -878,6 +894,7 @@ def run(dest: address):
 
 def test_pure_function_reading_immutable_becomes_view(config) -> None:
     source = """# @version 0.3.10
+# First\u2028second\u2028third
 TARGET: immutable(address)
 
 @external
@@ -985,6 +1002,7 @@ def add_one(i: int128) -> int128:
 
 def test_view_function_emitting_log_becomes_nonpayable(config) -> None:
     source = """# @version 0.3.10
+# First\u2028second\u2028third
 event Redemption:
     amount: uint256
 
