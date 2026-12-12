@@ -53,7 +53,8 @@ def test_real_cli_splits_continued_interface(tmp_path: Path, newline: str) -> No
         '    def\tquote_price(key: Bytes[2] = x"beef") -> uint256: \\\n'
         "        view\n"
         "    def receive():  # accepts funds\n"
-        "        payable  # any amount\n"
+        "   \t payable \\\n"
+        "        # any amount\n"
         "# storage\n"
         "\nstatus: bool\n"
         "\n@external\n@view\n"
@@ -90,17 +91,8 @@ def test_real_cli_splits_continued_interface(tmp_path: Path, newline: str) -> No
 
 @pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"], ids=["LF", "CR", "CRLF"])
 def test_real_cli_keeps_interface_before_form_feed_dedent(tmp_path: Path, newline: str) -> None:
-    contract = tmp_path / "Main.vy"
     body = "interface Token:\n    def ping() -> uint256: pure\n# storage\n    \fstatus: bool\n"
-    contract.write_bytes(("#pragma version 0.4.3\n" + body).replace("\n", newline).encode())
-
-    assert main([
-        str(contract), "--split-interfaces", "--source-version", "0.4.3",
-        "--target-version", "0.5.0b1", "--select", "VY001,VY120", "--write",
-    ]) == 0
-
-    assert contract.read_bytes().endswith(body.replace("\n", newline).encode())
-    assert not contract.with_name("Token.vyi").exists()
+    _assert_cli_keeps_interface_inline(tmp_path, newline, body)
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"], ids=["LF", "CR", "CRLF"])
@@ -112,17 +104,26 @@ def test_real_cli_keeps_interface_before_form_feed_dedent(tmp_path: Path, newlin
 def test_real_cli_leaves_unrecognized_interface_inline(
     tmp_path: Path, newline: str, suite: str
 ) -> None:
-    contract = tmp_path / "Main.vy"
     body = f"interface Stay:\n    def ping() -> uint256{suite}\n    def pong(): pure\nstatus: bool\n"
-    contract.write_bytes(("#pragma version 0.4.3\n" + body).replace("\n", newline).encode())
+    _assert_cli_keeps_interface_inline(tmp_path, newline, body)
+
+
+def _assert_cli_keeps_interface_inline(tmp_path: Path, newline: str, body: str) -> None:
+    contract = tmp_path / "Main.vy"
+    report_path = tmp_path / "report.json"
+    body_bytes = body.replace("\n", newline).encode()
+    contract.write_bytes(f"#pragma version 0.4.3{newline}".encode() + body_bytes)
 
     assert main([
         str(contract), "--split-interfaces", "--source-version", "0.4.3",
         "--target-version", "0.5.0b1", "--select", "VY001,VY120", "--write",
+        "--report-json", str(report_path),
     ]) == 0
 
-    assert contract.read_bytes().endswith(body.replace("\n", newline).encode())
+    assert contract.read_bytes() == f"#pragma version 0.5.0b1{newline}".encode() + body_bytes
     assert not list(tmp_path.glob("*.vyi"))
+    files = json.loads(report_path.read_text())["files"]
+    assert not any(fix["rule"] == "VY120" for file in files for fix in file["fixes"])
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"], ids=["LF", "CR", "CRLF"])
@@ -139,9 +140,9 @@ def test_real_cli_can_extract_a_sibling_of_a_declined_interface(
 ) -> None:
     contract = tmp_path / "Main.vy"
     report_path = tmp_path / "report.json"
-    stay_header = f"{header}\n    def ping(): pure\n"
+    stay = f"{header}\n    def ping(): pure\n\n{second_method}"
     source = (
-        "#pragma version 0.4.3\n" + stay_header + "\n\n" + second_method
+        "#pragma version 0.4.3\n" + stay
         + "\ninterface Move:\n    def quote_price() -> uint256: view\n\nstatus: bool\n"
     )
     contract.write_bytes(source.replace("\n", newline).encode())
@@ -153,8 +154,7 @@ def test_real_cli_can_extract_a_sibling_of_a_declined_interface(
     ]) == 0
 
     rewritten = contract.read_bytes()
-    assert stay_header.replace("\n", newline).encode() in rewritten
-    assert second_method.replace("\n", newline).encode() in rewritten
+    assert stay.replace("\n", newline).encode() in rewritten
     assert b"import Stay" not in rewritten
     assert f"status: bool{newline}".encode() in rewritten
     assert not (tmp_path / "Stay.vyi").exists()

@@ -128,3 +128,73 @@ def test_split_interface_leaves_incomplete_block_inline(tmp_path: Path, signatur
     assert result.source == source
     assert not result.generated
     assert not result.fixes
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"], ids=["LF", "CR", "CRLF"])
+@pytest.mark.parametrize(
+    "method",
+    [
+        "    def (): view",
+        "    def ping(a: ): view",
+        "    def ping() -> : view",
+        "    def ping(a): view",
+        "    def ping(*a: uint256): view",
+        "    def ping(a: uint256, /): view",
+        "    def ping(*, a: uint256): view",
+        "    def ping[T](a: uint256): view",
+        '    def ping(a: String[4] = t"hi"): view',
+        '    def ping(a: String[4] = "\x00"): view',
+        "    def ping(): view; pass",
+        "    def ping():\n        view\n        pass",
+        "    def ping(): vi\\\new",
+        "    def ping():\n\tview",
+        "  def ping():\n\tview",
+        "  def ping():\n    \\\n  view",
+        "  def ping():\n \t  \\\n  view",
+    ],
+)
+def test_split_interface_declines_unrecognized_method(
+    tmp_path: Path, newline: str, method: str
+) -> None:
+    first = method.split("\n", 1)[0]
+    indent = first[: len(first) - len(first.lstrip())]
+    source = f"interface Token:\n{indent}def pong(): pure\n{method}\nstatus: bool\n"
+    source = source.replace("\n", newline)
+
+    result = split_interfaces_to_vyi(source, tmp_path / "Main.vy")
+
+    assert result.source == source
+    assert not result.generated
+    assert not result.fixes
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"], ids=["LF", "CR", "CRLF"])
+@pytest.mark.parametrize(
+    ("source_method", "stub_method"),
+    [
+        ("  def ping():\n \t  view", "def ping(): ...\n"),
+        ("    def ping():\n        view \\\n        # note", "def ping(): ...\n# note\n"),
+        ('    def ping(a: Bytes[2] = x"beef"): view', 'def ping(a: Bytes[2] = x"beef"): ...\n'),
+    ],
+)
+def test_split_interface_recognizes_method(
+    tmp_path: Path, newline: str, source_method: str, stub_method: str
+) -> None:
+    source = f"interface Token:\n{source_method}\nstatus: bool\n".replace("\n", newline)
+
+    result = split_interfaces_to_vyi(source, tmp_path / "Main.vy")
+
+    assert result.source == f"import Token\nstatus: bool{newline}"
+    assert result.generated[0].source == "@view\n@external\n" + stub_method
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"], ids=["LF", "CR", "CRLF"])
+def test_split_interface_keeps_import_separate_from_eof_comment(
+    tmp_path: Path, newline: str
+) -> None:
+    source = newline.join(["interface Token:", "    def ping(): view", "# end"])
+
+    result = split_interfaces_to_vyi(source, tmp_path / "Main.vy")
+
+    assert result.source == "# end\nimport Token\n"
+    assert result.generated[0].source == "@view\n@external\ndef ping(): ...\n"

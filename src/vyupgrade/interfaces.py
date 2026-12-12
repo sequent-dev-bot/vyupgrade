@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +28,7 @@ _METHOD_SUFFIX = re.compile(
 _MUTABILITY = {"view", "pure", "payable", "nonpayable"}
 _CLOSERS = {"(": ")", "[": "]", "{": "}"}
 _FILE_PRAGMA = re.compile(r"#[^\S\r\n]*(?:pragma |@version)")
+_HEX_STRING_PREFIX = re.compile(r"""(?<![\w.])x(?=["'])""")
 
 
 @dataclass(frozen=True)
@@ -99,6 +101,16 @@ class _LogicalLine:
     end_row: int
     continuations: list[TextEdit]
 
+    def joined_text(self, source: str, start: int, end: int) -> str:
+        return apply_edits(
+            source[start:end],
+            [
+                TextEdit(edit.start - start, edit.end - start, edit.replacement)
+                for edit in self.continuations
+                if edit.start >= start
+            ],
+        ).rstrip("\r\n")
+
 
 @dataclass(frozen=True)
 class _SourceRows:
@@ -127,7 +139,7 @@ class _SourceRows:
                     return None
             last_char = offset + len(line) - 1
             if line.endswith("\\") and self.mask[last_char] and last_char + 1 < row_end:
-                continuations.append(TextEdit(last_char, row_end, ""))
+                continuations.append(TextEdit(last_char, row_end, " "))
                 continue
             if not stack and not self.starts_in_string(row + 1):
                 return _LogicalLine(row + 1, continuations)
@@ -254,8 +266,11 @@ def _interface_body_to_vyi(rows: _SourceRows, start: int, end: int) -> str | Non
             continue
         if not _METHOD_DECLARATION.match(stripped) or _indent_prefix(line) != indent:
             return None
-        method = _interface_method(rows, index, end, indent)
+        method = _interface_method(rows, index, end)
         if method is None:
+            return None
+        method_source = rows.source[rows.offsets[index] : rows.offsets[method.next_row]]
+        if not _is_complete_method(method_source, method.mutability):
             return None
         signature = []
         for row in range(index, method.next_row):
@@ -272,9 +287,7 @@ def _interface_body_to_vyi(rows: _SourceRows, start: int, end: int) -> str | Non
     return "".join(output).strip() + "\n"
 
 
-def _interface_method(
-    rows: _SourceRows, start: int, end: int, method_indent: str
-) -> _InterfaceMethod | None:
+def _interface_method(rows: _SourceRows, start: int, end: int) -> _InterfaceMethod | None:
     logical = rows.logical_line(start)
     if logical is None or logical.end_row > end:
         return None
@@ -293,15 +306,7 @@ def _interface_method(
     )
     if colon is None:
         return None
-    suffix_text = apply_edits(
-        rows.source[colon:header_end],
-        [
-            TextEdit(edit.start - colon, edit.end - colon, "")
-            for edit in logical.continuations
-            if edit.start > colon
-        ],
-    )
-    suffix = _METHOD_SUFFIX.fullmatch(suffix_text.rstrip("\r\n"))
+    suffix = _METHOD_SUFFIX.fullmatch(logical.joined_text(rows.source, colon, header_end))
     if suffix is None:
         return None
     mutability, header_comment = suffix.groups()
@@ -310,17 +315,45 @@ def _interface_method(
     if logical.end_row == end:
         return None
 
-    next_line = rows.lines[logical.end_row].rstrip("\r\n")
-    next_indent = _indent_prefix(next_line)
-    mode, marker, comment = next_line.partition("#")
-    mode = mode.strip()
-    if (
-        mode not in _MUTABILITY
-        or not next_indent.startswith(method_indent)
-        or next_indent == method_indent
-    ):
+    separate = rows.logical_line(logical.end_row)
+    if separate is None or separate.end_row > end:
         return None
-    return _InterfaceMethod(colon, logical.end_row + 1, mode, header_comment or "", marker + comment)
+    separate_text = separate.joined_text(rows.source, header_end, rows.offsets[separate.end_row])
+    mode, marker, comment = separate_text.partition("#")
+    mode = mode.strip()
+    if mode not in _MUTABILITY or not rows.lines[logical.end_row].lstrip(" \t\f").startswith(mode):
+        return None
+    return _InterfaceMethod(colon, separate.end_row, mode, header_comment or "", marker + comment)
+
+
+def _is_complete_method(method: str, mutability: str) -> bool:
+    mask = code_mask(method)
+    scratch = _HEX_STRING_PREFIX.sub(
+        lambda match: " " if mask[match.start()] else match.group(),
+        method,
+    )
+    try:
+        tree = ast.parse("class _:\n" + scratch, feature_version=(3, 11))
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    match tree.body:
+        case [
+            ast.ClassDef(
+                body=[
+                    ast.FunctionDef(
+                        args=args,
+                        body=[ast.Expr(value=ast.Name(id=label))],
+                        decorator_list=[],
+                    )
+                ]
+            )
+        ]:
+            return (
+                label == mutability
+                and not (args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg)
+                and all(arg.annotation is not None for arg in args.args)
+            )
+    return False
 
 
 def _interface_stub_lines(stub: str, mutability: str) -> list[str]:

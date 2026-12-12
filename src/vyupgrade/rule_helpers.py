@@ -140,6 +140,8 @@ def insert_import(source: str, line: str) -> str:
         insert_at += 1
     while insert_at < len(lines) and lines[insert_at].startswith("from "):
         insert_at += 1
+    if insert_at and not lines[insert_at - 1].endswith(("\r", "\n")):
+        lines[insert_at - 1] += "\n"
     lines.insert(insert_at, line)
     return "".join(lines)
 
