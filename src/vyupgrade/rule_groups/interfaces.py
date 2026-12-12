@@ -597,12 +597,14 @@ def _view_log_mutability(rule_context: RuleContext) -> tuple[str, list[Fix], lis
     facts = rule_context.facts
     mask = rule_context.code_mask
     line_offsets = rule_context.line_offsets
-    lines = source_lines(source)
     impure_lines = {
         function_line
         for function_line in facts.function_names
         if _function_contains(source, mask, line_offsets, facts, function_line, "log")
     }
+    if not impure_lines:
+        return source, [], []
+    lines = source_lines(source)
     changed = True
     while changed:
         changed = False
@@ -838,7 +840,7 @@ def _interface_imports(
                 for name in legacy_stubs
             )
             replacement = "\n\n".join(part for part in (imports_line, stub_source) if part)
-            lines[i] = replacement + line[len(body):] if replacement else ""
+            lines[i] = replacement + line[len(body):]
             fixes.append(
                 Fix(
                     "VY020",
@@ -1045,7 +1047,7 @@ def _absolute_relative_imports(
 def _implements_tuple(rule_context: RuleContext) -> tuple[str, list[Fix], list[Diagnostic]]:
     source = rule_context.source
     lines = source_lines(source)
-    offsets = _line_offsets(source)
+    offsets = rule_context.line_offsets
     mask = rule_context.code_mask
     declarations: list[tuple[int, str, str]] = []
 
@@ -1073,9 +1075,9 @@ def _implements_tuple(rule_context: RuleContext) -> tuple[str, list[Fix], list[D
     first_index = declarations[0][0]
     first_line = lines[first_index]
     newline = first_line[len(first_line.rstrip("\r\n")):]
-    replacement = f"{first_indent}implements: {after_value}{newline}"
+    replacement = f"{first_indent}implements: {after_value}"
     edits = [
-        TextEdit(offsets[first_index], offsets[first_index] + len(first_line), replacement),
+        TextEdit(offsets[first_index], offsets[first_index] + len(first_line), replacement + newline),
         *(
             TextEdit(offsets[index], offsets[index] + len(lines[index]), "")
             for index, _indent, _name in declarations[1:]
@@ -1087,7 +1089,7 @@ def _implements_tuple(rule_context: RuleContext) -> tuple[str, list[Fix], list[D
             first_index + 1,
             "merged implements declarations",
             "implements",
-            replacement.rstrip("\r\n"),
+            replacement,
         )
     ], []
 
@@ -1105,7 +1107,7 @@ def _interface_default_ellipsis(
 ) -> tuple[str, list[Fix], list[Diagnostic]]:
     source = rule_context.source
     lines = source_lines(source)
-    offsets = _line_offsets(source)
+    offsets = rule_context.line_offsets
     mask = rule_context.code_mask
     interface_indent: int | None = None
     edits: list[TextEdit] = []
