@@ -72,10 +72,12 @@ def test_split_interface_mutability_stub(
     source_lines = [
         f"interface Token:{header_comment}",
         "    def ping(",
-        "        amount: uint256,  # was: view # old",
-        "    ) -> bool: pure",
+        "        amount: uint256,  # previous: view",
+        "    ) -> (  # was: view",
+        "        uint256, bool",
+        "    ): pure",
         "    def receive():  # accepts funds",
-        "        payable",
+        "        payable  # any amount",
         "",
     ]
 
@@ -85,7 +87,10 @@ def test_split_interface_mutability_stub(
     assert result.generated[0].path == tmp_path / "Token.vyi"
     assert result.generated[0].source == (
         f"@pure\n@external\ndef ping({newline}"
-        f"    amount: uint256,  # was: view # old{newline}"
-        ") -> bool: ...\n"
+        f"    amount: uint256,  # previous: view{newline}"
+        f") -> (  # was: view{newline}"
+        f"    uint256, bool{newline}"
+        "): ...\n"
         "@payable\n@external\ndef receive(): ...  # accepts funds\n"
+        "# any amount\n"
     )

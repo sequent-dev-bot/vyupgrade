@@ -163,23 +163,21 @@ def _interface_body_to_vyi(body: str) -> str:
             index += 1
 
         mutability = suffix[1] if suffix is not None else None
-        if (
-            mutability is None
-            and index < len(lines)
-            and lines[index].strip()
-            in {
-                "view",
-                "pure",
-                "payable",
-                "nonpayable",
-            }
-        ):
-            mutability = lines[index].strip()
-            index += 1
+        mutability_comment = ""
+        if mutability is None and index < len(lines):
+            mode, marker, comment = lines[index].rstrip("\r\n").partition("#")
+            mode = mode.strip()
+            if mode in {"view", "pure", "payable", "nonpayable"}:
+                mutability = mode
+                mutability_comment = marker + comment
+                index += 1
+
         stub = header.rstrip("\r\n")
         if suffix is not None:
             stub = f"{header[:suffix.start()]}: ...{suffix[2] or ''}"
         output.extend(_interface_stub_lines(stub, mutability))
+        if mutability_comment:
+            output.append(mutability_comment + "\n")
     return "".join(output).strip() + "\n"
 
 
@@ -195,9 +193,12 @@ def _interface_def_suffix(header: str, last_row_start: int) -> re.Match[str] | N
     close_index = find_matching(header, open_index) if open_index != -1 else None
     if close_index is None:
         return None
-    return _METHOD_SUFFIX.search(
+    suffix = _METHOD_SUFFIX.search(
         header, max(last_row_start, close_index + 1), len(header.rstrip("\r\n"))
     )
+    if suffix is not None and code_mask(header)[suffix.start()]:
+        return suffix
+    return None
 
 
 def _interface_stub_lines(stub: str, mutability: str | None) -> list[str]:
