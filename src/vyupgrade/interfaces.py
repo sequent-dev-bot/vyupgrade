@@ -13,6 +13,7 @@ from .source import (
     find_matching,
     line_number,
     line_offsets,
+    line_starts_in_code,
     lone_cr_as_lf,
     source_lines,
     span_is_code,
@@ -22,6 +23,7 @@ from .source import (
 _METHOD_SUFFIX = re.compile(
     r":(?:[ \t\f]*(view|pure|payable|nonpayable))?([ \t\f]*#.*)?[ \t\f]*$"
 )
+_FILE_PRAGMA = re.compile(r"[ \t\f]*#[ \t\f]*(?:pragma\b|@version\b)")
 
 
 @dataclass(frozen=True)
@@ -100,22 +102,39 @@ def _top_level_interface_blocks(source: str) -> list[_InterfaceBlock]:
             index += 1
             continue
         body_start_index = index + 1
-        end_index = body_start_index
-        while end_index < len(lines):
-            candidate = lines[end_index]
-            stripped = candidate.strip()
-            if not stripped:
-                end_index += 1
-                continue
-            indent = len(candidate) - len(candidate.lstrip(" \t"))
-            if indent == 0:
-                break
-            end_index += 1
+        end_index = _interface_body_end(lines, offsets, mask, body_start_index)
+        index = end_index
+        body_rows = range(body_start_index, end_index)
+        if any(_is_outdented(lines[row]) for row in body_rows) and any(
+            _FILE_PRAGMA.match(lines[row]) and line_starts_in_code(source, mask, offsets[row])
+            for row in body_rows
+        ):
+            continue
         end = offsets[end_index] if end_index < len(offsets) else len(source)
         body_start = offsets[body_start_index] if body_start_index < len(offsets) else end
         blocks.append(_InterfaceBlock(match.group(1), start, end, source[body_start:end]))
-        index = end_index
     return blocks
+
+
+def _is_outdented(line: str) -> bool:
+    return bool(line.strip()) and not line.startswith((" ", "\t"))
+
+
+def _interface_body_end(
+    lines: list[str], offsets: list[int], mask: list[bool], start: int
+) -> int:
+    depth = 0
+    continued = False
+    for row in range(start, len(lines)):
+        line = lines[row]
+        if not (depth or continued) and _is_outdented(line):
+            return row
+        offset = offsets[row]
+        code = "".join(char for col, char in enumerate(line) if mask[offset + col])
+        depth += sum(code.count(char) for char in "([{")
+        depth -= sum(code.count(char) for char in ")]}")
+        continued = code.rstrip().endswith("\\")
+    return len(lines)
 
 
 def _existing_imports(source: str) -> set[str]:
@@ -140,7 +159,7 @@ def _insert_imports(source: str, imports: list[str]) -> str:
 
 
 def _interface_body_to_vyi(body: str) -> str:
-    lines = source_lines(_dedent_interface_body(body))
+    lines = _dedented_interface_lines(body)
     output: list[str] = []
     index = 0
     while index < len(lines):
@@ -184,11 +203,23 @@ def _interface_body_to_vyi(body: str) -> str:
     return "".join(output).strip() + "\n"
 
 
-def _dedent_interface_body(body: str) -> str:
+def _dedented_interface_lines(body: str) -> list[str]:
     lines = source_lines(body)
-    indents = [len(line) - len(line.lstrip(" \t")) for line in lines if line.strip()]
-    width = min(indents) if indents else 0
-    return "".join(line[width:] if len(line) >= width else line for line in lines)
+    for line in lines:
+        stripped = line.lstrip(" \t")
+        if stripped.startswith("def "):
+            width = len(line) - len(stripped)
+            break
+    else:
+        return lines
+    if not width:
+        return lines
+    indent = re.compile(rf"^[ \t]{{1,{width}}}")
+    mask = code_mask(body)
+    return [
+        indent.sub("", line) if offset == 0 or mask[offset - 1] else line
+        for line, offset in zip(lines, line_offsets(body), strict=False)
+    ]
 
 
 def _interface_def_suffix(header: str, last_row_start: int) -> re.Match[str] | None:

@@ -74,23 +74,43 @@ def test_split_interface_mutability_stub(
         "    def ping(",
         "        amount: uint256,  # previous: view",
         "    ) -> (  # was: view",
+        "# return component types",
+        "  # column two",
         "        uint256, bool",
         "    ): pure\f",
         "    def receive():  # accepts funds",
         "        payable  # any amount",
+        "status: bool",
         "",
     ]
 
     result = split_interfaces_to_vyi(newline.join(source_lines), tmp_path / "Main.vy")
 
-    assert result.source == "import Token\n"
+    assert result.source == f"import Token\nstatus: bool{newline}"
     assert result.generated[0].path == tmp_path / "Token.vyi"
     assert result.generated[0].source == (
         f"@pure\n@external\ndef ping({newline}"
         f"    amount: uint256,  # previous: view{newline}"
         f") -> (  # was: view{newline}"
+        f"# return component types{newline}"
+        f"# column two{newline}"
         f"    uint256, bool{newline}"
         "): ...\n"
         "@payable\n@external\ndef receive(): ...  # accepts funds\n"
         "# any amount\n"
     )
+
+
+def test_split_interface_leaves_file_directive_in_place(tmp_path: Path) -> None:
+    source = (
+        "interface Token:\n"
+        "    def ping() -> (\n"
+        "#pragma optimize gas\n"
+        "        uint256, bool\n"
+        "    ): pure\n"
+    )
+
+    result = split_interfaces_to_vyi(source, tmp_path / "Main.vy")
+
+    assert result.source == source
+    assert not result.generated
