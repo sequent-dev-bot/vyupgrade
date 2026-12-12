@@ -179,6 +179,20 @@ def test_split_interface_accepts_header_after_completed_statement(
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"], ids=["LF", "CR", "CRLF"])
+def test_split_interface_preserves_multiline_default(
+    tmp_path: Path, newline: str
+) -> None:
+    signature = f'def greet(name: String[32] = """hello{newline}    world{newline}again""")'
+    source = f"interface Token:{newline}    {signature}: view{newline}"
+
+    result = split_interfaces_to_vyi(source, tmp_path / "Main.vy")
+
+    assert [(file.path.name, file.source) for file in result.generated] == [
+        ("Token.vyi", f"@view\n@external\n{signature}: ...\n")
+    ]
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"], ids=["LF", "CR", "CRLF"])
 @pytest.mark.parametrize(
     "method",
     [

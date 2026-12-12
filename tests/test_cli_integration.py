@@ -101,6 +101,16 @@ def test_real_cli_keeps_interface_before_form_feed_dedent(tmp_path: Path, newlin
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"], ids=["LF", "CR", "CRLF"])
+@pytest.mark.parametrize("member", ["__at__", "__interface__"])
+def test_real_cli_keeps_interface_with_implicit_module_member_inline(
+    tmp_path: Path, newline: str, member: str
+) -> None:
+    _assert_cli_keeps_interface_inline(
+        tmp_path, newline, f"interface Stay:\n    def {member}() -> uint256: view\n"
+    )
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"], ids=["LF", "CR", "CRLF"])
 @pytest.mark.parametrize(
     "suite",
     [":\n\n        view", ":\n# explanation\n        view", ": (view)", ": \uff56\uff49\uff45\uff57"],
@@ -168,6 +178,8 @@ def _assert_cli_keeps_interface_inline(tmp_path: Path, newline: str, body: str) 
         "    def read(data: Payload) -> uint256: view\n",
         "SIZE: constant(uint256) = 4\ninterface Stay:\n    def read(data: uint256[SIZE]): view\n",
         "interface Stay:\n    def balance() -> uint256: view\n",
+        "interface Stay:\n    def __at__() -> uint256: view\n",
+        "interface Stay:\n    def __interface__() -> uint256: view\n",
         "interface math:\n    def ping() -> uint256: view\n"
         "\n@external\n@view\ndef f(target: math) -> uint256:\n    return staticcall target.ping()\n",
         "interface math_helper:\n    def ping(): view\n",
@@ -175,7 +187,8 @@ def _assert_cli_keeps_interface_inline(tmp_path: Path, newline: str, body: str) 
     ],
     ids=[
         "docstring", "pragma", "decorator", "outdented-join", "joined-decorator", "trailing-join",
-        "local-type", "local-bound", "address-member", "stdlib", "stdlib-prefix", "source-stem",
+        "local-type", "local-bound", "address-member", "module-at", "module-interface",
+        "stdlib", "stdlib-prefix", "source-stem",
     ],
 )
 def test_real_cli_can_extract_a_sibling_of_a_declined_interface(

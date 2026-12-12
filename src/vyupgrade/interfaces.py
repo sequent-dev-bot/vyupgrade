@@ -39,7 +39,9 @@ _STUB_ANNOTATION_NAMES = {
 }
 _STUB_DEFAULT_ENVIRONMENTS = {"msg", "block", "tx", "chain"}
 _STUB_DEFAULT_NAMES = _STUB_ANNOTATION_NAMES | _STUB_DEFAULT_ENVIRONMENTS | {"empty"}
-_STUB_ADDRESS_MEMBERS = {"balance", "code", "codehash", "codesize", "is_contract"}
+_STUB_IMPLICIT_MEMBERS = {
+    "balance", "code", "codehash", "codesize", "is_contract", "__at__", "__interface__",
+}
 _CALL_KEYWORDS = {"gas", "value", "skip_contract_check", "default_return_value"}
 
 
@@ -422,7 +424,7 @@ def _is_interface_method(method: ast.stmt, mutability: str) -> bool:
         ):
             return (
                 label == mutability
-                and name not in _STUB_ADDRESS_MEMBERS
+                and name not in _STUB_IMPLICIT_MEMBERS
                 and not (args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg)
                 and all(
                     arg.arg not in _CALL_KEYWORDS
