@@ -88,10 +88,20 @@ def test_interface_default_function_preserves_comment_line(
     assert [fix.line for fix in result.fixes] == [3]
 
 
-@pytest.mark.parametrize("separator", [" ", "\f", "\u2028"])
-def test_interface_default_function_ignores_parenthesis_in_comment(config, separator: str) -> None:
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "def __default__(): payable  # trailing (",
+        "def __default__(): payable  # trailing\f(",
+        "def __default__(): payable  # trailing\u2028(",
+        "def __default__():\fpayable",
+        "def __default__(): (payable)",
+        "def __default__(\n        # comment\n    ): payable",
+    ],
+)
+def test_interface_default_function_preserves_next_method(config, declaration: str) -> None:
     source = f"""interface Receiver:
-    def __default__(): payable  # trailing{separator}(
+    {declaration}
     def ping() -> bool: view
 """
     selected = config(

@@ -1158,58 +1158,41 @@ def _interface_default_function(
     rule_context: RuleContext,
 ) -> tuple[str, list[Fix], list[Diagnostic]]:
     source = rule_context.source
-    lines = source_lines(source)
-    offsets = _line_offsets(source)
-    mask = rule_context.code_mask
+    if "__default__" not in source:
+        return source, [], []
+
+    offsets = rule_context.line_offsets
     interface_indent: int | None = None
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
-    index = 0
 
-    while index < len(lines):
-        line = lines[index]
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            index += 1
-            continue
-        if not _line_match_starts_outside_string(source, mask, offsets[index]):
-            index += 1
-            continue
-        indent = len(line) - len(line.lstrip(" \t"))
-        header = line.split("#", 1)[0].strip()
-        if re.match(r"interface\s+[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?:\s*$", header):
-            interface_indent = indent
-            index += 1
-            continue
+    for statement in logical_statement_tokens(source):
+        first = statement[0]
+        start_row, indent = first.start
         if interface_indent is not None and indent <= interface_indent:
             interface_indent = None
-        if interface_indent is None or not re.match(r"def\s+__default__\s*\(", stripped):
-            index += 1
+        if (
+            first.string == "interface"
+            and len(statement) >= 3
+            and statement[1].type == tokenize.NAME
+            and statement[-1].string == ":"
+        ):
+            interface_indent = indent
+            continue
+        if interface_indent is None or [token.string for token in statement[:3]] != [
+            "def", "__default__", "(",
+        ]:
             continue
 
-        start_index = index
-        depth = 0
-        while index < len(lines):
-            line = lines[index]
-            offset = offsets[index]
-            code = "".join(
-                char if is_code else " "
-                for char, is_code in zip(line, mask[offset : offset + len(line)], strict=True)
-            ).rstrip()
-            depth += code.count("(") - code.count(")")
-            index += 1
-            if depth == 0 and re.search(r":[ \t]*(?:\w+)?$", code):
-                break
-        else:
-            continue
-        start = offsets[start_index]
-        end = offsets[index] if index < len(offsets) else len(source)
+        end_row = statement[-1].end[0]
+        start = offsets[start_row - 1]
+        end = offsets[end_row] if end_row < len(offsets) else len(source)
         before = source[start:end].rstrip()
         edits.append(TextEdit(start, end, ""))
         fixes.append(
             Fix(
                 "VY123",
-                start_index + 1,
+                start_row,
                 "removed interface default function",
                 before,
                 "",
