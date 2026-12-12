@@ -4,6 +4,7 @@ import re
 import tokenize
 from collections.abc import Iterator
 from dataclasses import dataclass
+from keyword import iskeyword
 
 from ..analysis import (
     SourceFacts,
@@ -757,6 +758,31 @@ def _loop_body_statements(
         yield statement
 
 
+def _ungroup_storage_receivers(statement: list[tokenize.TokenInfo]) -> list[tokenize.TokenInfo]:
+    tokens: list[tokenize.TokenInfo] = []
+    for token in statement:
+        if token.string == "." and tokens and tokens[-1].string == ")":
+            receiver = len(tokens) - 1
+            while receiver >= 0 and tokens[receiver].string == ")":
+                receiver -= 1
+            group_count = len(tokens) - receiver - 1
+            start = receiver - group_count
+            if (
+                start >= 0
+                and tokens[receiver].string == "self"
+                and all(group.string == "(" for group in tokens[start:receiver])
+            ):
+                before = tokens[start - 1] if start else None
+                # With a callable before the parentheses, this is a call result.
+                if before is None or (
+                    before.string not in {")", "]"}
+                    and (before.type != tokenize.NAME or iskeyword(before.string))
+                ):
+                    tokens[start:] = [tokens[receiver]]
+        tokens.append(token)
+    return tokens
+
+
 def _adjacent_range_operand(
     tokens: list[tokenize.TokenInfo], *, reverse: bool = False
 ) -> str | None:
@@ -787,7 +813,8 @@ def _narrow_unsigned_range_loop_operand_type(
 ) -> str | None:
     candidate_types: set[str] = set()
     facts = context.facts
-    for statement in _loop_body_statements(context, line, body_start):
+    for body_statement in _loop_body_statements(context, line, body_start):
+        statement = _ungroup_storage_receivers(body_statement)
         for index, operator in enumerate(statement):
             if operator.string not in {"<", "<=", ">", ">=", "==", "!=", "-", "+"}:
                 continue

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from vyupgrade.rules import apply_rules
 
 
@@ -766,4 +768,23 @@ def f(limit: uint8):
     result = apply_rules(source, config())
 
     assert "for i: uint256 in range(300):" in result.source
+    assert "for i: uint8 in range(3):" in result.source
+
+
+@pytest.mark.parametrize(
+    "comparison", ["i < self.limit", "i < (self).limit", "((self)).limit > i"]
+)
+def test_literal_range_uses_narrow_storage_peer(config, comparison: str) -> None:
+    source = f"""# @version 0.3.10
+limit: uint8
+
+@external
+@view
+def f(limit: uint256):
+    for i in range(3):
+        assert {comparison}
+"""
+
+    result = apply_rules(source, config())
+
     assert "for i: uint8 in range(3):" in result.source
