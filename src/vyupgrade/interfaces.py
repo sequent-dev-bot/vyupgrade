@@ -153,16 +153,19 @@ def _interface_body_to_vyi(body: str) -> str:
             index += 1
             continue
 
-        header = line
-        suffix = _interface_def_suffix(header, 0)
-        index += 1
+        header = ""
+        suffix = None
         while suffix is None and index < len(lines):
             last_row_start = len(header)
             header += lines[index]
             suffix = _interface_def_suffix(header, last_row_start)
             index += 1
 
-        mutability = suffix[1] if suffix is not None else None
+        if suffix is None:
+            output.extend(_interface_stub_lines(header.rstrip("\r\n"), None))
+            continue
+
+        mutability, header_comment = suffix.groups()
         mutability_comment = ""
         if mutability is None and index < len(lines):
             mode, marker, comment = lines[index].rstrip("\r\n").partition("#")
@@ -172,9 +175,7 @@ def _interface_body_to_vyi(body: str) -> str:
                 mutability_comment = marker + comment
                 index += 1
 
-        stub = header.rstrip("\r\n")
-        if suffix is not None:
-            stub = f"{header[:suffix.start()]}: ...{suffix[2] or ''}"
+        stub = f"{header[: suffix.start()]}: ...{header_comment or ''}"
         output.extend(_interface_stub_lines(stub, mutability))
         if mutability_comment:
             output.append(mutability_comment + "\n")
@@ -189,8 +190,7 @@ def _dedent_interface_body(body: str) -> str:
 
 
 def _interface_def_suffix(header: str, last_row_start: int) -> re.Match[str] | None:
-    open_index = header.find("(")
-    close_index = find_matching(header, open_index) if open_index != -1 else None
+    close_index = find_matching(header, header.find("("))
     if close_index is None:
         return None
     suffix = _METHOD_SUFFIX.search(
