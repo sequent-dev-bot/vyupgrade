@@ -97,6 +97,8 @@ def test_interface_default_function_preserves_comment_line(
         "def __default__():\fpayable",
         "def __default__(): (payable)",
         "def __default__(\n        # comment\n    ): payable",
+        "def __default__():\n        payable",
+        "def __\uff44efault__(): payable",
     ],
 )
 def test_interface_default_function_preserves_next_method(config, declaration: str) -> None:
@@ -111,6 +113,25 @@ def test_interface_default_function_preserves_next_method(config, declaration: s
     result = apply_rules(source, selected)
 
     assert result.source == "interface Receiver:\n    def ping() -> bool: view\n"
+
+
+def test_interface_default_function_keeps_default_only_interface(config) -> None:
+    source = """interface Receiver :
+    def __default__():
+        payable
+
+@external
+def answer() -> bool:
+    return True
+"""
+    selected = config(
+        source_version="0.3.10", target_version="0.5.0b1", select=frozenset({"VY123"})
+    )
+
+    result = apply_rules(source, selected)
+
+    assert result.source == source
+    assert not result.fixes
 
 
 def test_interface_default_function_ignores_docstrings(config) -> None:

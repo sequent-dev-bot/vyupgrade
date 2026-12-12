@@ -1158,33 +1158,47 @@ def _interface_default_function(
     rule_context: RuleContext,
 ) -> tuple[str, list[Fix], list[Diagnostic]]:
     source = rule_context.source
-    if "__default__" not in source:
+    if "interface" not in source:
         return source, [], []
 
+    statements = list(logical_statement_tokens(source))
     offsets = rule_context.line_offsets
-    interface_indent: int | None = None
+    interface_index: int | None = None
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
 
-    for statement in logical_statement_tokens(source):
+    for index, statement in enumerate(statements):
         first = statement[0]
-        start_row, indent = first.start
-        if interface_indent is not None and indent <= interface_indent:
-            interface_indent = None
-        if (
-            first.string == "interface"
-            and len(statement) >= 3
-            and statement[1].type == tokenize.NAME
-            and statement[-1].string == ":"
-        ):
-            interface_indent = indent
+        indent = _statement_indent(first)
+        if indent == 0:
+            interface_index = None
+            if (
+                first.string == "interface"
+                and len(statement) >= 3
+                and statement[1].type == tokenize.NAME
+                and statement[-1].string == ":"
+            ):
+                interface_index = index
             continue
-        if interface_indent is None or [token.string for token in statement[:3]] != [
-            "def", "__default__", "(",
-        ]:
+        if (
+            interface_index is None
+            or first.string != "def"
+            or len(statement) < 3
+            or statement[2].string != "("
+            or unicodedata.normalize("NFKC", statement[1].string) != "__default__"
+        ):
             continue
 
-        end_row = statement[-1].end[0]
+        next_index = index + 1
+        while next_index < len(statements) and _statement_indent(statements[next_index][0]) > indent:
+            next_index += 1
+        if index == interface_index + 1 and (
+            next_index == len(statements) or _statement_indent(statements[next_index][0]) == 0
+        ):
+            continue
+
+        start_row = first.start[0]
+        end_row = statements[next_index - 1][-1].end[0]
         start = offsets[start_row - 1]
         end = offsets[end_row] if end_row < len(offsets) else len(source)
         before = source[start:end].rstrip()
@@ -1199,6 +1213,10 @@ def _interface_default_function(
             )
         )
     return apply_edits(source, edits), fixes, []
+
+
+def _statement_indent(first: tokenize.TokenInfo) -> int:
+    return len(first.line[: first.start[1]].rsplit("\f", 1)[-1].expandtabs())
 
 
 RULES = (
