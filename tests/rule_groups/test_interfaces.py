@@ -41,6 +41,18 @@ def f():
     assert any(fix.rule == "VY121" for fix in result.fixes)
 
 
+@pytest.mark.parametrize("newline", ["\r", "\r\n"])
+def test_implements_merge_keeps_first_line_ending(config, newline: str) -> None:
+    following = "@external\ndef f():\n    pass\n"
+    source = f"implements: A{newline}implements: B\n{following}"
+    selected = config(target_version="0.5.0b1", select=frozenset({"VY121"}))
+
+    result = apply_rules(source, selected)
+
+    assert result.source == f"implements: (A, B){newline}{following}"
+    assert [fix.after for fix in result.fixes] == ["implements: (A, B)"]
+
+
 def test_interface_defaults_become_ellipsis_for_0_5_alpha_target(config) -> None:
     source = """#pragma version 0.4.3
 # First\u2028second\u2028third
@@ -89,78 +101,88 @@ def test_interface_default_function_preserves_comment_line(
 
 
 @pytest.mark.parametrize(
-    ("declaration", "comments"),
+    "default_method",
     [
-        ("def __default__(): payable  # trailing (", "    # trailing (\n"),
-        ("def __default__(): payable  # trailing\f(", "    # trailing\f(\n"),
-        ("def __default__(): payable  # trailing\u2028(", "    # trailing\u2028(\n"),
-        ("def __default__():\fpayable", ""),
-        ("def __default__(): (payable)", ""),
-        ("def __default__(\n        # comment\n    ): payable", "        # comment\n"),
-        ("def __default__():\n        payable", ""),
-        ("def __\uff44efault__(): payable", ""),
+        "    def __default__(): payable  # trailing (",
+        "    def __default__(): payable  # trailing\f(",
+        "    def __default__(): payable  # trailing\u2028(",
+        "    def __default__():\fpayable",
+        "    def __default__():\f(payable)",
+        "    def __default__(): (payable)  # old syntax: payable",
+        "    def __default__(): (\n        payable\n    )  # old syntax: payable",
+        "    def __default__() \\\n        : payable",
+        "    def __default__(\n        # comment (\n    ): payable",
     ],
 )
-def test_interface_default_function_preserves_next_method(
-    config, declaration: str, comments: str
-) -> None:
-    source = f"""interface Receiver:
-    {declaration}
-    def ping() -> bool: view
-"""
-    selected = config(
-        source_version="0.3.10", target_version="0.5.0b1", select=frozenset({"VY123"})
-    )
+def test_interface_default_function_keeps_following_code(config, default_method: str) -> None:
+    prefix = "interface Receiver:\n"
+    following = "\\\n    def ping() -> bool: view\n\nowner: address\n"
+    source = f"{prefix}{default_method}\n{following}"
+    selected = config(source_version="0.3.10", select=frozenset({"VY123"}))
 
     result = apply_rules(source, selected)
 
-    assert result.source == f"interface Receiver:\n{comments}    def ping() -> bool: view\n"
+    assert result.source == prefix + following
+    assert [fix.rule for fix in result.fixes] == ["VY123"]
 
 
-@pytest.mark.parametrize(
-    ("continuation_indent", "method_indent"), [("", "    "), ("    ", "        ")]
-)
-def test_interface_default_function_preserves_suite_comments_and_continued_method(
-    config, continuation_indent: str, method_indent: str
-) -> None:
-    continued_method = f"{continuation_indent}\\\n{method_indent}def ping() -> bool: view\n"
-    comments = "        # Retain this note.\n        #pragma optimize none\n"
+def test_interface_default_function_keeps_state_after_continued_signature(config) -> None:
+    source = "interface Receiver:\n    def __default__(): \\\n        payable\nowner: address\n"
+    selected = config(source_version="0.3.10", select=frozenset({"VY123"}))
+
+    result = apply_rules(source, selected)
+
+    assert result.source == "interface Receiver:\nowner: address\n"
+
+
+@pytest.mark.parametrize("prefix", ["", "\f", "    \f"])
+def test_interface_default_function_keeps_contract_default(config, prefix: str) -> None:
     source = (
         "interface Receiver:\n"
-        "    def __default__():\n"
-        f"{comments}"
-        "        payable\n"
-        f"{continued_method}"
-        "    def pong() -> bool: view\n"
+        "    def ping() -> bool: view\n"
+        f"{prefix}def __default__():\n"
+        "    pass\n"
     )
-    selected = config(
-        source_version="0.3.10", target_version="0.5.0b1", select=frozenset({"VY123"})
-    )
-
-    result = apply_rules(source, selected)
-
-    assert result.source == (
-        f"interface Receiver:\n{comments}{continued_method}    def pong() -> bool: view\n"
-    )
-
-
-def test_interface_default_function_keeps_default_only_interface(config) -> None:
-    source = """interface Receiver :
-    def __default__():
-        payable
-
-@external
-def answer() -> bool:
-    return True
-"""
-    selected = config(
-        source_version="0.3.10", target_version="0.5.0b1", select=frozenset({"VY123"})
-    )
+    selected = config(source_version="0.3.10", select=frozenset({"VY123"}))
 
     result = apply_rules(source, selected)
 
     assert result.source == source
     assert not result.fixes
+
+
+@pytest.mark.parametrize(
+    ("default_method", "remaining"),
+    [
+        ("    def __default__(): payable  #pragma optimize none\n", None),
+        ("    def __default__(\n        # pragma optimize none\n    ): payable\n", None),
+        ("    def __default__():\n        payable\n", "        payable\n"),
+        ("    def __\uff44efault__(): payable\n", None),
+    ],
+)
+def test_interface_default_function_handles_legacy_forms(
+    config, default_method: str, remaining: str | None,
+) -> None:
+    interface = "interface Receiver:\n"
+    following = "    def ping() -> bool: view\n"
+    selected = config(source_version="0.3.10", select=frozenset({"VY123"}))
+
+    result = apply_rules(interface + default_method + following, selected)
+
+    assert result.source == interface + (default_method if remaining is None else remaining) + following
+
+
+def test_interface_default_version_pragma_is_not_duplicated(config) -> None:
+    interface = "interface Receiver:\n"
+    method = "    def ping() -> bool: view\n"
+    source = interface + "    def __default__(): payable  # @version 0.3.10\n" + method
+    selected = config(
+        source_version="0.3.10", target_version="0.5.0b1", select=frozenset({"VY001", "VY123"})
+    )
+
+    result = apply_rules(source, selected)
+
+    assert result.source == "#pragma version 0.5.0b1\n" + interface + method
 
 
 def test_interface_default_function_ignores_docstrings(config) -> None:

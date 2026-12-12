@@ -10,8 +10,6 @@ from functools import lru_cache
 
 IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _LONE_CR = re.compile(r"\r(?!\n)")
-_LEADING_CONTINUATION = re.compile(r"(?m)^[ \t\f]*\\\r?$")
-_LEADING_WHITESPACE = re.compile(r"(?m)^[ \t\f]+")
 
 
 @dataclass(frozen=True)
@@ -47,63 +45,22 @@ def lone_cr_as_lf(source: str) -> str:
     return _LONE_CR.sub("\n", source) if "\r" in source else source
 
 
-@dataclass(frozen=True)
-class LogicalStatement:
-    tokens: list[tokenize.TokenInfo]
-    comments: list[tokenize.TokenInfo]
-    start_row: int
-    end_row: int
-
-    def indentation(self, lines: list[str]) -> int:
-        first_code_row = self.tokens[0].start[0]
-        for line in lines[self.start_row - 1 : first_code_row]:
-            prefix = line[: len(line) - len(line.lstrip(" \t\f"))]
-            indent = prefix.rsplit("\f", 1)[-1]
-            if indent:
-                return len(indent.expandtabs())
-        return 0
-
-
-def source_statements(source: str) -> Iterator[LogicalStatement]:
-    """Yield complete statements and the comments up to their terminating newline."""
-    lexical = lone_cr_as_lf(source)
-    if _LEADING_CONTINUATION.search(lexical):
-        # Python 3.11 tokenize uses a leading continuation's physical indentation.
-        # Reset indentation only for tokenization, without moving any source offsets.
-        mask = code_mask(lexical)
-        lexical = _LEADING_WHITESPACE.sub(
-            lambda match: "\f" * len(match[0]) if mask[match.start()] else match[0],
-            lexical,
-        )
-    return _source_statements(lexical)
-
-
-def _source_statements(lexical: str) -> Iterator[LogicalStatement]:
-    statement: list[tokenize.TokenInfo] = []
-    comments: list[tokenize.TokenInfo] = []
-    start_row = 1
+def logical_statement_tokens(source: str) -> Iterator[list[tokenize.TokenInfo]]:
+    """Yield the code tokens of each complete logical statement."""
+    statement = []
     try:
-        for token in tokenize.generate_tokens(io.StringIO(lexical).readline):
-            if token.type in {tokenize.NEWLINE, tokenize.NL}:
-                if token.type == tokenize.NEWLINE and statement:
-                    yield LogicalStatement(statement, comments, start_row, token.start[0])
+        for token in tokenize.generate_tokens(io.StringIO(lone_cr_as_lf(source)).readline):
+            if token.type == tokenize.NEWLINE:
+                if statement:
+                    yield statement
                     statement = []
-                    comments = []
-                if not statement:
-                    start_row = token.start[0] + 1
-            elif token.type == tokenize.COMMENT:
-                comments.append(token)
-            elif token.type not in {tokenize.INDENT, tokenize.DEDENT, tokenize.ENDMARKER}:
+            elif token.type not in {
+                tokenize.NL, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT, tokenize.ENDMARKER,
+            }:
                 statement.append(token)
     except (IndentationError, tokenize.TokenError):
         # Rule-only callers may supply incomplete source.
         return
-
-
-def logical_statement_tokens(source: str) -> Iterator[list[tokenize.TokenInfo]]:
-    """Yield the code tokens of each complete logical statement."""
-    for statement in _source_statements(lone_cr_as_lf(source)):
-        yield statement.tokens
 
 
 def logical_statements(source: str) -> Iterator[tuple[tokenize.TokenInfo, tokenize.TokenInfo]]:

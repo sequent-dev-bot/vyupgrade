@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import re
 import tokenize
 import unicodedata
@@ -16,7 +17,6 @@ from ..rule_helpers import (
 )
 from ..rule_registry import Rule, RuleContext, crossing, target_floor
 from ..source import (
-    LogicalStatement,
     TextEdit,
     apply_edits,
     code_identifiers,
@@ -27,7 +27,6 @@ from ..source import (
     lone_cr_as_lf,
     replace_identifier,
     source_lines,
-    source_statements,
     span_is_code,
     split_top_level_arg_spans,
 )
@@ -1069,7 +1068,7 @@ def _implements_tuple(rule_context: RuleContext) -> tuple[str, list[Fix], list[D
     after_value = unique_names[0] if len(unique_names) == 1 else f"({', '.join(unique_names)})"
     first_index = declarations[0][0]
     first_line = lines[first_index]
-    newline = "\n" if first_line.endswith("\n") else ""
+    newline = first_line[len(first_line.rstrip("\r\n")):]
     replacement = f"{first_indent}implements: {after_value}{newline}"
     edits = [
         TextEdit(offsets[first_index], offsets[first_index] + len(first_line), replacement),
@@ -1084,7 +1083,7 @@ def _implements_tuple(rule_context: RuleContext) -> tuple[str, list[Fix], list[D
             first_index + 1,
             "merged implements declarations",
             "implements",
-            replacement.rstrip("\n"),
+            replacement.rstrip("\r\n"),
         )
     ], []
 
@@ -1160,76 +1159,93 @@ def _interface_default_function(
     rule_context: RuleContext,
 ) -> tuple[str, list[Fix], list[Diagnostic]]:
     source = rule_context.source
-    if "interface" not in source:
-        return source, [], []
-
-    statements = list(source_statements(source))
     lines = source_lines(source)
     offsets = rule_context.line_offsets
-    interface_index: int | None = None
+    mask = rule_context.code_mask
+    interface_indent: int | None = None
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
+    index = 0
 
-    for index, statement in enumerate(statements):
-        tokens = statement.tokens
-        indent = statement.indentation(lines)
-        if indent == 0:
-            interface_index = None
-            if (
-                tokens[0].string == "interface"
-                and len(tokens) >= 3
-                and tokens[1].type == tokenize.NAME
-                and tokens[-1].string == ":"
-            ):
-                interface_index = index
+    while index < len(lines):
+        line = lines[index]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            index += 1
             continue
-        if (
-            interface_index is None
-            or tokens[0].string != "def"
-            or len(tokens) < 3
-            or tokens[2].string != "("
-            or unicodedata.normalize("NFKC", tokens[1].string) != "__default__"
-        ):
+        if not _line_match_starts_outside_string(source, mask, offsets[index]):
+            index += 1
             continue
-
-        next_index = index + 1
-        while next_index < len(statements) and statements[next_index].indentation(lines) > indent:
-            next_index += 1
-        if index == interface_index + 1 and (
-            next_index == len(statements) or statements[next_index].indentation(lines) == 0
-        ):
+        prefix = line[:len(line) - len(line.lstrip(" \t\f"))]
+        indent = len(prefix.rsplit("\f", 1)[-1].expandtabs())
+        header = line.split("#", 1)[0].strip()
+        if re.match(r"interface\s+[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?:\s*$", header):
+            interface_indent = indent
+            index += 1
+            continue
+        if interface_indent is not None and indent <= interface_indent:
+            interface_indent = None
+        if interface_indent is None or not re.match(r"def\s+__default__\s*\(", stripped):
+            index += 1
             continue
 
-        start_row = statement.start_row
-        end_row = statements[next_index - 1].end_row
-        start = offsets[start_row - 1]
-        end = offsets[end_row] if end_row < len(offsets) else len(source)
-        replacement = _preserved_statement_comments(lines, statements[index:next_index])
-        edits.append(TextEdit(start, end, replacement))
+        start_index = index
+        index += 1
+        header_end = _interface_header_end(lines, offsets, mask, start_index)
+        if header_end is None:
+            continue
+        index = header_end
+        start = offsets[start_index]
+        end = offsets[index] if index < len(offsets) else len(source)
+        header_source = source[start:end]
+        if _header_has_non_version_pragma(header_source):
+            continue
+        edits.append(TextEdit(start, end, ""))
         fixes.append(
             Fix(
                 "VY123",
-                start_row,
+                start_index + 1,
                 "removed interface default function",
-                source[start:end].rstrip(),
-                replacement.rstrip(),
+                header_source.rstrip(),
+                "",
             )
         )
     return apply_edits(source, edits), fixes, []
 
 
-def _preserved_statement_comments(lines: list[str], statements: list[LogicalStatement]) -> str:
-    start_row = statements[0].start_row
-    comments: list[str] = []
-    for statement in statements:
-        for token in statement.comments:
-            row, column = token.start
-            if row < start_row:
-                continue
-            line = lines[row - 1]
-            indent = len(line) - len(line.lstrip(" \t\f"))
-            comments.append(line[:indent] + line[column:])
-    return "".join(comments)
+def _interface_header_end(
+    lines: list[str], offsets: list[int], mask: list[bool], start: int
+) -> int | None:
+    parts: list[str] = []
+    depth = 0
+    for row in range(start, len(lines)):
+        line = lines[row]
+        offset = offsets[row]
+        code = "".join(
+            char if in_code else " "
+            for char, in_code in zip(line, mask[offset:offset + len(line)], strict=True)
+        ).rstrip()
+        depth += code.count("(") - code.count(")")
+        parts.append(code.removesuffix("\\"))
+        if depth <= 0 and not code.endswith("\\"):
+            if depth == 0 and re.search(r":\s*(?:\w+|\(\s*\w+\s*\))?$", "\n".join(parts)):
+                return row + 1
+            return None
+    return None
+
+
+def _header_has_non_version_pragma(header: str) -> bool:
+    if "pragma " not in header:
+        return False
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(lone_cr_as_lf(header)).readline):
+            if token.type == tokenize.COMMENT and re.match(
+                r"pragma (?!\s*version )", token.string[1:].strip()
+            ):
+                return True
+    except (IndentationError, tokenize.TokenError):
+        return True
+    return False
 
 
 RULES = (
