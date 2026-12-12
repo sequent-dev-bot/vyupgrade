@@ -88,6 +88,21 @@ def test_interface_default_function_preserves_comment_line(
     assert [fix.line for fix in result.fixes] == [3]
 
 
+@pytest.mark.parametrize("separator", [" ", "\f", "\u2028"])
+def test_interface_default_function_ignores_parenthesis_in_comment(config, separator: str) -> None:
+    source = f"""interface Receiver:
+    def __default__(): payable  # trailing{separator}(
+    def ping() -> bool: view
+"""
+    selected = config(
+        source_version="0.3.10", target_version="0.5.0b1", select=frozenset({"VY123"})
+    )
+
+    result = apply_rules(source, selected)
+
+    assert result.source == "interface Receiver:\n    def ping() -> bool: view\n"
+
+
 def test_interface_default_function_ignores_docstrings(config) -> None:
     source = '''#pragma version ^0.3.0
 """

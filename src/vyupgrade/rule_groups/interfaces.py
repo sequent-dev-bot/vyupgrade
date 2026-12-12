@@ -1188,11 +1188,20 @@ def _interface_default_function(
             continue
 
         start_index = index
-        header_lines = [line]
-        index += 1
-        while index < len(lines) and not _interface_header_complete("".join(header_lines)):
-            header_lines.append(lines[index])
+        depth = 0
+        while index < len(lines):
+            line = lines[index]
+            offset = offsets[index]
+            code = "".join(
+                char if is_code else " "
+                for char, is_code in zip(line, mask[offset : offset + len(line)], strict=True)
+            ).rstrip()
+            depth += code.count("(") - code.count(")")
             index += 1
+            if depth == 0 and re.search(r":[ \t]*(?:\w+)?$", code):
+                break
+        else:
+            continue
         start = offsets[start_index]
         end = offsets[index] if index < len(offsets) else len(source)
         before = source[start:end].rstrip()
@@ -1207,16 +1216,6 @@ def _interface_default_function(
             )
         )
     return apply_edits(source, edits), fixes, []
-
-
-def _interface_header_complete(header: str) -> bool:
-    depth = 0
-    for char in header:
-        if char == "(":
-            depth += 1
-        elif char == ")":
-            depth -= 1
-    return depth == 0 and bool(re.search(r":[ \t]*(?:\w+\s*)?(?:#.*)?$", header.rstrip()))
 
 
 RULES = (
