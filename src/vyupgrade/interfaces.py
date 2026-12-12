@@ -109,6 +109,9 @@ def _top_level_interface_blocks(source: str) -> list[_InterfaceBlock]:
         end = offsets[end_index] if end_index < len(offsets) else len(source)
         if any(start <= offset < end for offset in pragmas):
             continue
+        if end_index < len(lines) and re.match(r"[ \t]*\f", lines[end_index]):
+            # Vyper can reject the dedent if the indented block preceding it is removed.
+            continue
         body_start = offsets[body_start_index] if body_start_index < len(offsets) else end
         blocks.append(_InterfaceBlock(match.group(1), start, end, source[body_start:end]))
     return blocks

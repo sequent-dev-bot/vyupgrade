@@ -67,6 +67,20 @@ def test_real_cli_splits_continued_interface(tmp_path: Path, newline: str) -> No
     assert contract.with_name("Token.vyi").read_bytes() == stub.encode()
 
 
+def test_real_cli_keeps_interface_before_form_feed_dedent(tmp_path: Path) -> None:
+    contract = tmp_path / "Main.vy"
+    body = "interface Token:\n    def ping() -> uint256: pure\n    \fstatus: bool\n"
+    contract.write_bytes(("#pragma version 0.4.3\n" + body).encode())
+
+    assert main([
+        str(contract), "--split-interfaces", "--source-version", "0.4.3",
+        "--target-version", "0.5.0b1", "--select", "VY001,VY120", "--write",
+    ]) == 0
+
+    assert contract.read_bytes().endswith(body.encode())
+    assert not contract.with_name("Token.vyi").exists()
+
+
 def test_real_legacy_source_error_uses_original_project_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

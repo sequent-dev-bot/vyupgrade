@@ -80,13 +80,13 @@ def test_split_interface_mutability_stub(
         "    ): pure\f",
         "    def receive():  # accepts funds",
         "        payable  # any amount",
-        "    \fstatus: bool",
+        "status: bool",
         "",
     ]
 
     result = split_interfaces_to_vyi(newline.join(source_lines), tmp_path / "Main.vy")
 
-    assert result.source == f"import Token\n    \fstatus: bool{newline}"
+    assert result.source == f"import Token\nstatus: bool{newline}"
     assert result.generated[0].path == tmp_path / "Token.vyi"
     assert result.generated[0].source == (
         f"@pure\n@external\ndef ping({newline}"
