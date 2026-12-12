@@ -43,9 +43,15 @@ def test_real_cli_splits_continued_interface(tmp_path: Path, newline: str) -> No
         "interface Token:\n"
         "\f    def ping() -> (\n"
         "# return component types\n"
+        "  # column two\n"
         "        uint256, bool\n"
         "    ): pure\f\n"
-        "    def receive(): payable\n"
+        "# next method\n"
+        "    def\tquote_price() -> uint256: \\\n"
+        "        view\n"
+        "    def receive():  # accepts funds\n"
+        "        payable  # any amount\n"
+        "# storage\n"
         "\nstatus: bool\n"
         "\n@external\n@view\n"
         "def probe(token: Token) -> (uint256, bool):\n"
@@ -61,15 +67,22 @@ def test_real_cli_splits_continued_interface(tmp_path: Path, newline: str) -> No
     stub = (
         f"@pure\n@external\ndef ping() -> ({newline}"
         f"# return component types{newline}"
+        f"# column two{newline}"
         f"    uint256, bool{newline}"
-        "): ...\n@payable\n@external\ndef receive(): ...\n"
+        f"): ...\n# next method{newline}"
+        "@view\n@external\ndef\tquote_price() -> uint256: ...\n"
+        "@payable\n@external\ndef receive(): ...  # accepts funds\n# any amount\n"
     )
     assert contract.with_name("Token.vyi").read_bytes() == stub.encode()
+    rewritten = contract.read_bytes()
+    assert f"# storage{newline}".encode() in rewritten
+    assert f"import Token\nstatus: bool{newline}".encode() in rewritten
+    assert b"interface Token:" not in rewritten
 
 
 def test_real_cli_keeps_interface_before_form_feed_dedent(tmp_path: Path) -> None:
     contract = tmp_path / "Main.vy"
-    body = "interface Token:\n    def ping() -> uint256: pure\n    \fstatus: bool\n"
+    body = "interface Token:\n    def ping() -> uint256: pure\n# storage\n    \fstatus: bool\n"
     contract.write_bytes(("#pragma version 0.4.3\n" + body).encode())
 
     assert main([

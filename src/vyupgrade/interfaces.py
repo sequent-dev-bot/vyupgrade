@@ -20,8 +20,10 @@ from .source import (
 )
 
 
+_METHOD_DECLARATION = re.compile(r"def[ \t\f]+")
 _METHOD_SUFFIX = re.compile(
-    r":(?:[ \t\f]*(view|pure|payable|nonpayable))?([ \t\f]*#.*)?[ \t\f]*$"
+    r":(?:(?:[ \t\f]*\\(?:\r\n|\r|\n))*[ \t\f]*(view|pure|payable|nonpayable))?"
+    r"([ \t\f]*#[^\r\n]*)?[ \t\f]*$"
 )
 _FILE_PRAGMA = re.compile(r"#[^\S\r\n]*(?:pragma |@version)")
 
@@ -85,6 +87,12 @@ class _InterfaceBlock:
     body: str
 
 
+@dataclass(frozen=True)
+class _InterfaceBodyEnd:
+    block_end_row: int
+    next_code_row: int
+
+
 def _top_level_interface_blocks(source: str) -> list[_InterfaceBlock]:
     scan = scan_source(source)
     mask = scan.mask
@@ -104,21 +112,18 @@ def _top_level_interface_blocks(source: str) -> list[_InterfaceBlock]:
             index += 1
             continue
         body_start_index = index + 1
-        end_index = _interface_body_end(lines, offsets, mask, body_start_index)
-        index = end_index
-        end = offsets[end_index] if end_index < len(offsets) else len(source)
+        body_end = _interface_body_end(lines, offsets, mask, body_start_index)
+        index = body_end.next_code_row
+        end_row = body_end.block_end_row
+        end = offsets[end_row] if end_row < len(offsets) else len(source)
         if any(start <= offset < end for offset in pragmas):
             continue
-        if end_index < len(lines) and re.match(r"[ \t]*\f", lines[end_index]):
+        if index < len(lines) and re.match(r"[ \t]*\f", lines[index]):
             # Vyper can reject the dedent if the indented block preceding it is removed.
             continue
         body_start = offsets[body_start_index] if body_start_index < len(offsets) else end
         blocks.append(_InterfaceBlock(match.group(1), start, end, source[body_start:end]))
     return blocks
-
-
-def _is_outdented(line: str) -> bool:
-    return bool(line.strip()) and _indent_width(line) == 0
 
 
 def _indent_width(line: str) -> int:
@@ -128,19 +133,33 @@ def _indent_width(line: str) -> int:
 
 def _interface_body_end(
     lines: list[str], offsets: list[int], mask: list[bool], start: int
-) -> int:
+) -> _InterfaceBodyEnd:
     depth = 0
     continued = False
+    trailing_comment = None
+    next_code_row = len(lines)
     for row in range(start, len(lines)):
         line = lines[row]
-        if not (depth or continued) and _is_outdented(line):
-            return row
+        if not (depth or continued):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            outdented = _indent_width(line) == 0
+            if stripped.startswith("#"):
+                if outdented and trailing_comment is None:
+                    trailing_comment = row
+                continue
+            if outdented:
+                next_code_row = row
+                break
+            trailing_comment = None
         offset = offsets[row]
         code = "".join(char for col, char in enumerate(line) if mask[offset + col])
         depth += sum(code.count(char) for char in "([{")
         depth -= sum(code.count(char) for char in ")]}")
         continued = code.rstrip().endswith("\\")
-    return len(lines)
+    end_row = trailing_comment if trailing_comment is not None else next_code_row
+    return _InterfaceBodyEnd(end_row, next_code_row)
 
 
 def _existing_imports(source: str) -> set[str]:
@@ -175,7 +194,7 @@ def _interface_body_to_vyi(body: str) -> str:
             output.append(line)
             index += 1
             continue
-        if not stripped.startswith("def "):
+        if not _METHOD_DECLARATION.match(stripped):
             output.append(line)
             index += 1
             continue
@@ -183,9 +202,8 @@ def _interface_body_to_vyi(body: str) -> str:
         header = ""
         suffix = None
         while suffix is None and index < len(lines):
-            last_row_start = len(header)
             header += lines[index]
-            suffix = _interface_def_suffix(header, last_row_start)
+            suffix = _interface_def_suffix(header)
             index += 1
 
         if suffix is None:
@@ -212,7 +230,7 @@ def _interface_body_to_vyi(body: str) -> str:
 def _dedented_interface_lines(body: str) -> list[str]:
     lines = source_lines(body)
     for line in lines:
-        if line.lstrip(" \t\f").startswith("def "):
+        if _METHOD_DECLARATION.match(line.lstrip(" \t\f")):
             width = _indent_width(line)
             break
     else:
@@ -227,13 +245,11 @@ def _dedented_interface_lines(body: str) -> list[str]:
     ]
 
 
-def _interface_def_suffix(header: str, last_row_start: int) -> re.Match[str] | None:
+def _interface_def_suffix(header: str) -> re.Match[str] | None:
     close_index = find_matching(header, header.find("("))
     if close_index is None:
         return None
-    suffix = _METHOD_SUFFIX.search(
-        header, max(last_row_start, close_index + 1), len(header.rstrip("\r\n"))
-    )
+    suffix = _METHOD_SUFFIX.search(header, close_index + 1, len(header.rstrip("\r\n")))
     if suffix is not None and code_mask(header)[suffix.start()]:
         return suffix
     return None
