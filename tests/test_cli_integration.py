@@ -113,6 +113,27 @@ def test_real_cli_leaves_unrecognized_interface_inline(
     _assert_cli_keeps_interface_inline(tmp_path, newline, body)
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"], ids=["LF", "CR", "CRLF"])
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "@external\n",
+        "@(\n    external\n)\n",
+        "\\\n",
+        "@external\n  \\\n# interface comment\n\n",
+        "@external\ndef before():\n    pass\n  \f@external\n",
+    ],
+)
+def test_real_cli_keeps_interface_with_declaration_prefix_inline(
+    tmp_path: Path, newline: str, prefix: str
+) -> None:
+    body = (
+        prefix + "interface Token:\n    def ping(): view\n"
+        "\n@external\ndef after():\n    pass\n"
+    )
+    _assert_cli_keeps_interface_inline(tmp_path, newline, body)
+
+
 def _assert_cli_keeps_interface_inline(tmp_path: Path, newline: str, body: str) -> None:
     contract = tmp_path / "Main.vy"
     report_path = tmp_path / "report.json"
@@ -137,8 +158,9 @@ def _assert_cli_keeps_interface_inline(tmp_path: Path, newline: str, body: str) 
     [
         ("interface Stay:", '    def pong():\n        """\nx "beef"\n        """\n        view\n'),
         ("interface Stay:  #pragma optimize gas", "    def pong(): view\n"),
+        ("@external\n\\\ninterface Stay:", "    def pong(): view\n"),
     ],
-    ids=["docstring", "pragma"],
+    ids=["docstring", "pragma", "decorator"],
 )
 def test_real_cli_can_extract_a_sibling_of_a_declined_interface(
     tmp_path: Path, newline: str, header: str, second_method: str

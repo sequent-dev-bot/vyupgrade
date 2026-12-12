@@ -132,6 +132,54 @@ def test_split_interface_leaves_incomplete_block_inline(tmp_path: Path, signatur
 
 @pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"], ids=["LF", "CR", "CRLF"])
 @pytest.mark.parametrize(
+    "prefix",
+    [
+        "@external\n",
+        "@external\n@view\n# interface comment\n\n",
+        "@(\n    external\n)\n",
+        "@external \\\n",
+        "\\\n",
+        "@external\n  \\\n# interface comment\n\n",
+        "@external\ndef f():\n    pass\n  \f@external\n",
+    ],
+)
+def test_split_interface_leaves_declaration_with_prefix_inline(
+    tmp_path: Path, newline: str, prefix: str
+) -> None:
+    source = (prefix + "interface Token:\n    def ping(): view\n").replace("\n", newline)
+
+    result = split_interfaces_to_vyi(source, tmp_path / "Main.vy")
+
+    assert result.source == source
+    assert not result.generated
+    assert not result.fixes
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"], ids=["LF", "CR", "CRLF"])
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "@external\ndef f():\n    pass\n",
+        '"""\n@external\n"""\n',
+        "@external\ndef f():\n    pass \\\n# comment\n",
+        '"""module docstring""" \\\n\n',
+    ],
+)
+def test_split_interface_accepts_header_after_completed_statement(
+    tmp_path: Path, newline: str, prefix: str
+) -> None:
+    source = (prefix + "interface Token:\n    def ping(): view\n").replace("\n", newline)
+
+    result = split_interfaces_to_vyi(source, tmp_path / "Main.vy")
+
+    assert prefix.replace("\n", newline) in result.source
+    assert [(file.path.name, file.source) for file in result.generated] == [
+        ("Token.vyi", "@view\n@external\ndef ping(): ...\n")
+    ]
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"], ids=["LF", "CR", "CRLF"])
+@pytest.mark.parametrize(
     "method",
     [
         "    def (): view",
@@ -146,6 +194,7 @@ def test_split_interface_leaves_incomplete_block_inline(tmp_path: Path, signatur
         '    def ping(a: String[4] = "\x00"): view',
         "    def ping(): view; pass",
         "    def ping():\n        view\n        pass",
+        "    def\\\n        ping(): view",
         "    def ping(): vi\\\new",
         "    def ping():\n\tview",
         "  def ping():\n\tview",

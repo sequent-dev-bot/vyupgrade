@@ -125,6 +125,10 @@ class _SourceRows:
         offset = self.offsets[row]
         return row < len(self.lines) and offset > 0 and not self.mask[offset - 1]
 
+    def continues(self, row: int, line: str) -> bool:
+        end = self.offsets[row] + len(line)
+        return line.endswith("\\") and end < self.offsets[row + 1] and self.mask[end - 1]
+
     def logical_line(self, start: int) -> _LogicalLine | None:
         stack: list[str] = []
         closing_delimiters = DELIMITER_CLOSERS.values()
@@ -140,9 +144,8 @@ class _SourceRows:
                     stack.append(DELIMITER_CLOSERS[char])
                 elif char in closing_delimiters and (not stack or char != stack.pop()):
                     return None
-            last_char = offset + len(line) - 1
-            if line.endswith("\\") and self.mask[last_char] and last_char + 1 < row_end:
-                continuations.append(TextEdit(last_char, row_end, " "))
+            if self.continues(row, line):
+                continuations.append(TextEdit(offset + len(line) - 1, row_end, " "))
                 continue
             if not stack and not self.starts_in_string(row + 1):
                 return _LogicalLine(row + 1, continuations)
@@ -161,16 +164,33 @@ def _top_level_interface_blocks(source: str) -> list[_InterfaceBlock]:
     rows = _SourceRows(source, lines, offsets, scan.mask)
     blocks: list[_InterfaceBlock] = []
     index = 0
+    pending_decorator = False
+    continued = False
     while index < len(lines):
-        line = lines[index]
+        line = lines[index].rstrip("\r\n")
         start = offsets[index]
         match = re.match(
             r"interface[ \t]+([A-Za-z_][A-Za-z0-9_]*)(?:[ \t]*\([^)]*\))?[ \t]*:[ \t]*(?:#.*)?$",
-            line.rstrip("\r\n"),
+            line,
         )
         if match is None or not span_is_code(scan.mask, start, start + match.end(1)):
+            content = line.lstrip(" \t\f")
+            content_start = start + len(line) - len(content)
+            if content.startswith("@") and scan.mask[content_start]:
+                decorator = rows.logical_line(index)
+                if decorator is None:
+                    break
+                pending_decorator = True
+                continued = False
+                index = decorator.end_row
+                continue
+            continued = rows.continues(index, line)
+            if content and not content.startswith("#") and not (content == "\\" and continued):
+                pending_decorator = False
             index += 1
             continue
+        has_prefix = pending_decorator or continued
+        pending_decorator = continued = False
         body_start_index = index + 1
         body_end = _interface_body_end(rows, body_start_index)
         if body_end is None:
@@ -178,7 +198,7 @@ def _top_level_interface_blocks(source: str) -> list[_InterfaceBlock]:
         index = body_end.next_code_row
         end_row = body_end.block_end_row
         end = offsets[end_row]
-        if any(start <= offset < end for offset in pragmas):
+        if has_prefix or any(start <= offset < end for offset in pragmas):
             continue
         if index < len(lines) and re.match(r"[ \t]*\f", lines[index]):
             # Vyper can reject the dedent if the indented block preceding it is removed.
