@@ -15,6 +15,7 @@ from .source import (
     line_number,
     line_offsets as line_offsets,
     line_starts_in_code,
+    source_lines,
     span_is_code,
 )
 from .versions import MigrationContext, VyperVersion
@@ -133,7 +134,7 @@ def implemented_interface_names(source: str) -> set[str]:
 
 
 def insert_import(source: str, line: str) -> str:
-    lines = source.splitlines(keepends=True)
+    lines = source_lines(source)
     insert_at = _import_prelude_end(source, lines)
     while insert_at < len(lines) and lines[insert_at].startswith("import "):
         insert_at += 1
@@ -181,7 +182,7 @@ def remove_constructor_decorators(
     message: str,
     add_deploy: bool = False,
 ) -> tuple[str, list[Fix], list[Fix]]:
-    lines = source.splitlines(keepends=True)
+    lines = source_lines(source)
     mask = code_mask(source)
     offsets = line_offsets(source)
     fixes: list[Fix] = []

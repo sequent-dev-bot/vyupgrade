@@ -20,6 +20,7 @@ from ..source import (
     find_matching,
     line_number,
     logical_statements,
+    source_lines,
     split_top_level_arg_spans,
     span_is_code,
 )
@@ -202,7 +203,7 @@ def _statement_arithmetic_spans(
         tree = ast.parse(statement)
     except (SyntaxError, ValueError, RecursionError):
         return
-    lines = statement.splitlines(keepends=True)
+    lines = source_lines(statement)
     offsets = line_offsets(statement)
 
     def offset(row: int, byte_column: int) -> int:

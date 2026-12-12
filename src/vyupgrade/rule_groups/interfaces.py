@@ -25,8 +25,9 @@ from ..source import (
     logical_statement_tokens,
     lone_cr_as_lf,
     replace_identifier,
-    split_top_level_arg_spans,
+    source_lines,
     span_is_code,
+    split_top_level_arg_spans,
 )
 from .external_call_helpers import external_call_matches
 from .legacy_interfaces import IMPORT_RENAMES
@@ -412,7 +413,7 @@ def _implemented_view_mutability(
     view_methods = _implemented_interface_methods(source, facts, "view")
     if not view_methods:
         return source, [], []
-    lines = source.splitlines(keepends=True)
+    lines = source_lines(source)
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
     for function_line, decorators in facts.function_decorators.items():
@@ -462,7 +463,7 @@ def _implemented_payable_mutability(
     }
     if not payable_methods:
         return source, [], []
-    lines = source.splitlines(keepends=True)
+    lines = source_lines(source)
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
     diagnostics: list[Diagnostic] = []
@@ -522,7 +523,7 @@ def _pure_immutable_reads(rule_context: RuleContext) -> tuple[str, list[Fix], li
     pure_read_names = immutable_names | facts.flags_or_enums
     mask = rule_context.code_mask
     line_offsets = rule_context.line_offsets
-    lines = source.splitlines(keepends=True)
+    lines = source_lines(source)
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
     for function_line, decorators in facts.function_decorators.items():
@@ -591,7 +592,7 @@ def _view_log_mutability(rule_context: RuleContext) -> tuple[str, list[Fix], lis
     facts = rule_context.facts
     mask = rule_context.code_mask
     line_offsets = rule_context.line_offsets
-    lines = source.splitlines(keepends=True)
+    lines = source_lines(source)
     impure_lines = {
         function_line
         for function_line in facts.function_names
@@ -1038,7 +1039,7 @@ def _absolute_relative_imports(
 
 def _implements_tuple(rule_context: RuleContext) -> tuple[str, list[Fix], list[Diagnostic]]:
     source = rule_context.source
-    lines = source.splitlines(keepends=True)
+    lines = source_lines(source)
     offsets = _line_offsets(source)
     mask = rule_context.code_mask
     declarations: list[tuple[int, str, str]] = []
@@ -1098,7 +1099,7 @@ def _interface_default_ellipsis(
     rule_context: RuleContext,
 ) -> tuple[str, list[Fix], list[Diagnostic]]:
     source = rule_context.source
-    lines = source.splitlines(keepends=True)
+    lines = source_lines(source)
     offsets = _line_offsets(source)
     mask = rule_context.code_mask
     interface_indent: int | None = None
@@ -1157,7 +1158,7 @@ def _interface_default_function(
     rule_context: RuleContext,
 ) -> tuple[str, list[Fix], list[Diagnostic]]:
     source = rule_context.source
-    lines = source.splitlines(keepends=True)
+    lines = source_lines(source)
     offsets = _line_offsets(source)
     mask = rule_context.code_mask
     interface_indent: int | None = None

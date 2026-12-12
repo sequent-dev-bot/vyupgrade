@@ -9,6 +9,7 @@ from vyupgrade.rules import apply_rules
 
 def test_implements_declarations_merge_for_0_5_alpha_target(config) -> None:
     source = """#pragma version 0.4.3
+# First\u2028second\u2028third
 implements: IERC20
 implements: IERC4626
 
@@ -42,6 +43,7 @@ def f():
 
 def test_interface_defaults_become_ellipsis_for_0_5_alpha_target(config) -> None:
     source = """#pragma version 0.4.3
+# First\u2028second\u2028third
 interface Vault:
     def deposit(amount: uint256 = 0, receiver: address = msg.sender): nonpayable
 """
@@ -65,6 +67,25 @@ interface PayableReceiver:
     assert "def __default__" not in result.source
     assert "def ping() -> bool: view" in result.source
     assert any(fix.rule == "VY123" for fix in result.fixes)
+
+
+@pytest.mark.parametrize("separator", ["\f", "\u2028"])
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_interface_default_function_preserves_comment_line(
+    config, separator: str, newline: str
+) -> None:
+    comment = f"# First{separator}second{separator}third"
+    interface = "interface Receiver:"
+    method = "    def ping() -> bool: view"
+    source = newline.join((comment, interface, "    def __default__(): payable", method))
+    selected = config(
+        source_version="0.3.10", target_version="0.5.0b1", select=frozenset({"VY123"})
+    )
+
+    result = apply_rules(source, selected)
+
+    assert result.source == newline.join((comment, interface, method))
+    assert [fix.line for fix in result.fixes] == [3]
 
 
 def test_interface_default_function_ignores_docstrings(config) -> None:
@@ -460,6 +481,7 @@ def test_legacy_implemented_erc4626_stub_uses_abi_type_for_interface_getter(conf
 
 def test_pure_local_interface_view_implementation_becomes_view(config) -> None:
     source = """# @version 0.3.3
+# First\u2028second\u2028third
 interface ERC165:
     def supportsInterface(interface_id: bytes4) -> bool: view
 
@@ -719,6 +741,7 @@ def receiveFlashLoan(tokens: DynArray[address, 1], data: Bytes[32]):
 
 def test_shared_payable_interface_requires_opt_in_to_accept_eth(config) -> None:
     source = """# @version 0.3.10
+# First\u2028second\u2028third
 interface Receiver:
     def receiveFunds(): payable
 
@@ -763,6 +786,7 @@ def run(dest: address):
 
 def test_pure_function_reading_immutable_becomes_view(config) -> None:
     source = """# @version 0.3.10
+# First\u2028second\u2028third
 TARGET: immutable(address)
 
 @external
@@ -870,6 +894,7 @@ def add_one(i: int128) -> int128:
 
 def test_view_function_emitting_log_becomes_nonpayable(config) -> None:
     source = """# @version 0.3.10
+# First\u2028second\u2028third
 event Redemption:
     amount: uint256
 

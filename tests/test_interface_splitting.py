@@ -7,11 +7,13 @@ from vyupgrade.interfaces import split_interfaces_to_vyi
 
 def test_split_interface_import_follows_module_docstring(tmp_path: Path) -> None:
     source = '''#pragma version 0.4.3
+# First\u2028second
 """
 @title Example
 """
 
 interface Token:
+    # First\fsecond
     def balanceOf(owner: address) -> uint256: view
 
 @external
@@ -23,6 +25,7 @@ def f(token: Token, owner: address) -> uint256:
 
     assert result.source.startswith(
         '''#pragma version 0.4.3
+# First\u2028second
 """
 @title Example
 """
@@ -31,6 +34,9 @@ import Token
 '''
     )
     assert result.generated[0].path == tmp_path / "Token.vyi"
+    assert result.generated[0].source.startswith(
+        "# First\fsecond\n@view\n@external\ndef balanceOf"
+    )
 
 
 def test_split_interface_keeps_blank_lines_inside_strings(tmp_path: Path) -> None:

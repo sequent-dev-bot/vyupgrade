@@ -6,7 +6,16 @@ from pathlib import Path
 
 from .models import Fix, GeneratedFile
 from .rule_helpers import insert_import
-from .source import TextEdit, apply_edits, code_mask, find_matching, line_number, span_is_code
+from .source import (
+    TextEdit,
+    apply_edits,
+    code_mask,
+    find_matching,
+    line_number,
+    line_offsets,
+    source_lines,
+    span_is_code,
+)
 
 
 @dataclass(frozen=True)
@@ -70,8 +79,8 @@ class _InterfaceBlock:
 
 def _top_level_interface_blocks(source: str) -> list[_InterfaceBlock]:
     mask = code_mask(source)
-    offsets = _line_offsets(source)
-    lines = source.splitlines(keepends=True)
+    offsets = line_offsets(source)
+    lines = source_lines(source)
     blocks: list[_InterfaceBlock] = []
     index = 0
     while index < len(lines):
@@ -103,13 +112,6 @@ def _top_level_interface_blocks(source: str) -> list[_InterfaceBlock]:
     return blocks
 
 
-def _line_offsets(source: str) -> list[int]:
-    offsets = [0]
-    for match in re.finditer("\n", source):
-        offsets.append(match.end())
-    return offsets
-
-
 def _existing_imports(source: str) -> set[str]:
     names: set[str] = set()
     mask = code_mask(source)
@@ -131,7 +133,7 @@ def _insert_imports(source: str, imports: list[str]) -> str:
 
 
 def _interface_body_to_vyi(body: str) -> str:
-    lines = _dedent_interface_body(body).splitlines(keepends=True)
+    lines = source_lines(_dedent_interface_body(body))
     output: list[str] = []
     index = 0
     while index < len(lines):
@@ -171,7 +173,7 @@ def _interface_body_to_vyi(body: str) -> str:
 
 
 def _dedent_interface_body(body: str) -> str:
-    lines = body.splitlines(keepends=True)
+    lines = source_lines(body)
     indents = [len(line) - len(line.lstrip(" \t")) for line in lines if line.strip()]
     width = min(indents) if indents else 0
     return "".join(line[width:] if len(line) >= width else line for line in lines)
