@@ -5,6 +5,7 @@ import tokenize
 from collections.abc import Iterator
 from dataclasses import dataclass
 from keyword import iskeyword
+from unicodedata import normalize
 
 from ..analysis import (
     SourceFacts,
@@ -35,6 +36,17 @@ from .numeric_types import (
     is_signed_integer_type as _is_signed_integer_type,
     is_unsigned_integer_type as _is_unsigned_integer_type,
 )
+
+
+_RANGE_COMPARISONS = frozenset({"<", "<=", ">", ">=", "==", "!="})
+_RANGE_ADDITION = frozenset({"+", "-"})
+_RANGE_OPERAND_START = _RANGE_COMPARISONS | {
+    None, "(", "[", "{", ":", ",", ";", "=", "assert", "return", "if", "elif", "else", "not",
+    "and", "or",
+}
+_RANGE_OPERAND_END = _RANGE_COMPARISONS | {
+    None, ")", "]", "}", ":", ",", ";", "if", "else", "and", "or",
+}
 
 
 @dataclass(frozen=True)
@@ -769,7 +781,7 @@ def _ungroup_storage_receivers(statement: list[tokenize.TokenInfo]) -> list[toke
             start = receiver - group_count
             if (
                 start >= 0
-                and tokens[receiver].string == "self"
+                and normalize("NFKC", tokens[receiver].string) == "self"
                 and all(group.string == "(" for group in tokens[start:receiver])
             ):
                 before = tokens[start - 1] if start else None
@@ -783,9 +795,15 @@ def _ungroup_storage_receivers(statement: list[tokenize.TokenInfo]) -> list[toke
     return tokens
 
 
+@dataclass(frozen=True)
+class _RangeOperand:
+    name: str
+    boundary: str | None
+
+
 def _adjacent_range_operand(
     tokens: list[tokenize.TokenInfo], *, reverse: bool = False
-) -> str | None:
+) -> _RangeOperand | None:
     if not tokens or tokens[0].type != tokenize.NAME:
         return None
     end = 1
@@ -794,14 +812,14 @@ def _adjacent_range_operand(
         if len(tokens) < 3 or tokens[2].type != tokenize.NAME:
             return None
         receiver, field = (tokens[2].string, name) if reverse else (name, tokens[2].string)
-        if receiver != "self":
+        if normalize("NFKC", receiver) != "self":
             return None
         name = f"self.{field}"
         end = 3
-    boundary = {"."} if reverse else {".", "[", "("}
-    if len(tokens) > end and tokens[end].string in boundary:
+    boundary = tokens[end].string if len(tokens) > end else None
+    if boundary in ({"."} if reverse else {".", "[", "("}):
         return None
-    return name
+    return _RangeOperand(name, boundary)
 
 
 def _narrow_unsigned_range_loop_operand_type(
@@ -813,23 +831,35 @@ def _narrow_unsigned_range_loop_operand_type(
 ) -> str | None:
     candidate_types: set[str] = set()
     facts = context.facts
+    header_types = facts.vars_at_line(line, inferred_loop_types)
     for body_statement in _loop_body_statements(context, line, body_start):
         statement = _ungroup_storage_receivers(body_statement)
         for index, operator in enumerate(statement):
-            if operator.string not in {"<", "<=", ">", ">=", "==", "!=", "-", "+"}:
+            additive = operator.string in _RANGE_ADDITION
+            if not additive and operator.string not in _RANGE_COMPARISONS:
                 continue
             left = _adjacent_range_operand(statement[max(0, index - 4) : index][::-1], reverse=True)
             right = _adjacent_range_operand(statement[index + 1 : index + 5])
-            if left != loop_var and right != loop_var:
+            if left is None or right is None:
                 continue
-            peer = right if left == loop_var else left
-            if peer is None or peer == loop_var:
+            left_is_iter = normalize("NFKC", left.name) == loop_var
+            right_is_iter = normalize("NFKC", right.name) == loop_var
+            if left_is_iter == right_is_iter:
                 continue
-            if peer.startswith("self."):
-                type_name = facts.storage_vars.get(peer.removeprefix("self."))
+            peer = right if left_is_iter else left
+            if peer.name.startswith("self."):
+                field = peer.name.removeprefix("self.")
+                type_name = facts.storage_vars.get(normalize("NFKC", field))
+                complete = left.boundary in _RANGE_OPERAND_START and (
+                    right.boundary in _RANGE_OPERAND_END
+                    or (additive and right.boundary in _RANGE_ADDITION)
+                )
+                # Preserve the old hint for compound expressions when the types agree.
+                if not complete and header_types.get(field) != type_name:
+                    continue
             else:
                 statement_line = line + operator.start[0] - 1
-                type_name = facts.vars_at_line(statement_line, inferred_loop_types).get(peer)
+                type_name = facts.vars_at_line(statement_line, inferred_loop_types).get(peer.name)
             if type_name is not None and is_integer_type(type_name):
                 normalized = normalize_type(type_name)
                 if _is_narrow_unsigned_integer_type(normalized):

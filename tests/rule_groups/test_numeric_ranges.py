@@ -735,20 +735,29 @@ def f(start: uint256):
     assert "for i: int128 in range(self.start, self.start + 3, bound=3):" in result.source
 
 
-def test_range_max_value_cast_uses_storage_start_type(config) -> None:
-    source = """# @version 0.3.10
-start: uint16
+@pytest.mark.parametrize(
+    ("start_type", "delta", "expected_delta", "bound"),
+    [
+        ("uint8", "max_value(uint8)", "max_value(uint8)", 255),
+        ("uint16", "(max_value(uint8) - 254)", "(convert(max_value(uint8), uint16) - 254)", 1),
+    ],
+)
+def test_range_max_value_cast_uses_storage_start_type(
+    config, start_type: str, delta: str, expected_delta: str, bound: int
+) -> None:
+    source = f"""# @version 0.3.10
+start: {start_type}
 
 @external
 def f(start: uint256):
-    for i in range(self.start, self.start + max_value(uint8)):
+    for i in range(self.start, self.start + {delta}):
         pass
 """
 
     result = apply_rules(source, config())
 
     assert (
-        "for i: uint16 in range(self.start, self.start + convert(max_value(uint8), uint16), bound=255):"
+        f"for i: {start_type} in range(self.start, self.start + {expected_delta}, bound={bound}):"
         in result.source
     )
 
@@ -772,7 +781,8 @@ def f(limit: uint8):
 
 
 @pytest.mark.parametrize(
-    "comparison", ["i < self.limit", "i < (self).limit", "((self)).limit > i"]
+    "comparison",
+    ["i < self.limit", "i < (self).limit", "((self)).limit > i", "(s\uff45lf).lim\uff49t > \uff49"],
 )
 def test_literal_range_uses_narrow_storage_peer(config, comparison: str) -> None:
     source = f"""# @version 0.3.10
@@ -781,6 +791,39 @@ limit: uint8
 @external
 @view
 def f(limit: uint256):
+    for i in range(3):
+        assert {comparison}
+"""
+
+    result = apply_rules(source, config())
+
+    assert "for i: uint8 in range(3):" in result.source
+
+
+def test_literal_range_does_not_take_the_shift_count_type(config) -> None:
+    source = """# @version 0.3.10
+limit: uint8
+
+@external
+@view
+def f(limit: uint256, x: uint256):
+    for i in range(300):
+        assert x << self.limit > i
+"""
+
+    result = apply_rules(source, config())
+
+    assert "for i: uint256 in range(300):" in result.source
+
+
+@pytest.mark.parametrize("comparison", ["x + self.limit > i", "i < self.limit + x"])
+def test_literal_range_preserves_narrow_sum_peer(config, comparison: str) -> None:
+    source = f"""# @version 0.3.10
+limit: uint8
+
+@external
+@view
+def f(x: uint8):
     for i in range(3):
         assert {comparison}
 """
