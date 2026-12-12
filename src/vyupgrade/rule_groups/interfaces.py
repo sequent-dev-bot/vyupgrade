@@ -16,6 +16,7 @@ from ..rule_helpers import (
 )
 from ..rule_registry import Rule, RuleContext, crossing, target_floor
 from ..source import (
+    LogicalStatement,
     TextEdit,
     apply_edits,
     code_identifiers,
@@ -26,6 +27,7 @@ from ..source import (
     lone_cr_as_lf,
     replace_identifier,
     source_lines,
+    source_statements,
     span_is_code,
     split_top_level_arg_spans,
 )
@@ -1161,62 +1163,72 @@ def _interface_default_function(
     if "interface" not in source:
         return source, [], []
 
-    statements = list(logical_statement_tokens(source))
+    statements = list(source_statements(source))
+    lines = source_lines(source)
     offsets = rule_context.line_offsets
     interface_index: int | None = None
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
 
     for index, statement in enumerate(statements):
-        first = statement[0]
-        indent = _statement_indent(first)
-        if indent == 0:
+        tokens = statement.tokens
+        if statement.depth == 0:
             interface_index = None
             if (
-                first.string == "interface"
-                and len(statement) >= 3
-                and statement[1].type == tokenize.NAME
-                and statement[-1].string == ":"
+                tokens[0].string == "interface"
+                and len(tokens) >= 3
+                and tokens[1].type == tokenize.NAME
+                and tokens[-1].string == ":"
             ):
                 interface_index = index
             continue
         if (
             interface_index is None
-            or first.string != "def"
-            or len(statement) < 3
-            or statement[2].string != "("
-            or unicodedata.normalize("NFKC", statement[1].string) != "__default__"
+            or tokens[0].string != "def"
+            or len(tokens) < 3
+            or tokens[2].string != "("
+            or unicodedata.normalize("NFKC", tokens[1].string) != "__default__"
         ):
             continue
 
         next_index = index + 1
-        while next_index < len(statements) and _statement_indent(statements[next_index][0]) > indent:
+        while next_index < len(statements) and statements[next_index].depth > statement.depth:
             next_index += 1
         if index == interface_index + 1 and (
-            next_index == len(statements) or _statement_indent(statements[next_index][0]) == 0
+            next_index == len(statements) or statements[next_index].depth == 0
         ):
             continue
 
-        start_row = first.start[0]
-        end_row = statements[next_index - 1][-1].end[0]
+        start_row = statement.start_row
+        end_row = statements[next_index - 1].end_row
         start = offsets[start_row - 1]
         end = offsets[end_row] if end_row < len(offsets) else len(source)
-        before = source[start:end].rstrip()
-        edits.append(TextEdit(start, end, ""))
+        replacement = _preserved_statement_comments(lines, statements[index:next_index])
+        edits.append(TextEdit(start, end, replacement))
         fixes.append(
             Fix(
                 "VY123",
                 start_row,
                 "removed interface default function",
-                before,
-                "",
+                source[start:end].rstrip(),
+                replacement.rstrip(),
             )
         )
     return apply_edits(source, edits), fixes, []
 
 
-def _statement_indent(first: tokenize.TokenInfo) -> int:
-    return len(first.line[: first.start[1]].rsplit("\f", 1)[-1].expandtabs())
+def _preserved_statement_comments(lines: list[str], statements: list[LogicalStatement]) -> str:
+    start_row = statements[0].start_row
+    comments: list[str] = []
+    for statement in statements:
+        for token in statement.comments:
+            row, column = token.start
+            if row < start_row:
+                continue
+            line = lines[row - 1]
+            indent = len(line) - len(line.lstrip(" \t\f"))
+            comments.append(line[:indent] + line[column:])
+    return "".join(comments)
 
 
 RULES = (

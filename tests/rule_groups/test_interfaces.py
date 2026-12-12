@@ -89,19 +89,21 @@ def test_interface_default_function_preserves_comment_line(
 
 
 @pytest.mark.parametrize(
-    "declaration",
+    ("declaration", "comments"),
     [
-        "def __default__(): payable  # trailing (",
-        "def __default__(): payable  # trailing\f(",
-        "def __default__(): payable  # trailing\u2028(",
-        "def __default__():\fpayable",
-        "def __default__(): (payable)",
-        "def __default__(\n        # comment\n    ): payable",
-        "def __default__():\n        payable",
-        "def __\uff44efault__(): payable",
+        ("def __default__(): payable  # trailing (", "    # trailing (\n"),
+        ("def __default__(): payable  # trailing\f(", "    # trailing\f(\n"),
+        ("def __default__(): payable  # trailing\u2028(", "    # trailing\u2028(\n"),
+        ("def __default__():\fpayable", ""),
+        ("def __default__(): (payable)", ""),
+        ("def __default__(\n        # comment\n    ): payable", "        # comment\n"),
+        ("def __default__():\n        payable", ""),
+        ("def __\uff44efault__(): payable", ""),
     ],
 )
-def test_interface_default_function_preserves_next_method(config, declaration: str) -> None:
+def test_interface_default_function_preserves_next_method(
+    config, declaration: str, comments: str
+) -> None:
     source = f"""interface Receiver:
     {declaration}
     def ping() -> bool: view
@@ -112,7 +114,29 @@ def test_interface_default_function_preserves_next_method(config, declaration: s
 
     result = apply_rules(source, selected)
 
-    assert result.source == "interface Receiver:\n    def ping() -> bool: view\n"
+    assert result.source == f"interface Receiver:\n{comments}    def ping() -> bool: view\n"
+
+
+def test_interface_default_function_preserves_suite_comments_and_continued_method(config) -> None:
+    continued_method = "    \\\n        def ping() -> bool: view\n"
+    comments = "        # Retain this note.\n        #pragma optimize none\n"
+    source = (
+        "interface Receiver:\n"
+        "    def __default__():\n"
+        f"{comments}"
+        "        payable\n"
+        f"{continued_method}"
+        "    def pong() -> bool: view\n"
+    )
+    selected = config(
+        source_version="0.3.10", target_version="0.5.0b1", select=frozenset({"VY123"})
+    )
+
+    result = apply_rules(source, selected)
+
+    assert result.source == (
+        f"interface Receiver:\n{comments}{continued_method}    def pong() -> bool: view\n"
+    )
 
 
 def test_interface_default_function_keeps_default_only_interface(config) -> None:
