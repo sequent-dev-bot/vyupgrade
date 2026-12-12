@@ -252,3 +252,40 @@ def test_split_interface_checks_bounded_block_syntax(
             f"@pure\n@external\ndef ping(): ...\n{blank}"
             "@view\n@external\ndef pong(): ...\n"
         )
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"], ids=["LF", "CR", "CRLF"])
+@pytest.mark.parametrize(
+    ("literal", "extracts"),
+    [
+        ('x r"beef"', True),
+        ('x u"beef"', True),
+        ('x \\\n"beef"', True),
+        ('x """beef"""', True),
+        ('x "be" "ef"', True),
+        ('x f"beef"', False),
+        ('x rf"beef"', False),
+        ('x b"beef"', False),
+        ('x rb"beef"', False),
+        ('x # comment\n"beef"', False),
+        ('x\n"beef"', False),
+        ('s.x "beef"', False),
+    ],
+)
+def test_split_interface_adapts_hex_literal_tokens(
+    tmp_path: Path, newline: str, literal: str, extracts: bool
+) -> None:
+    signature = f"def ping(a: Bytes[2] = {literal}):".replace("\n", f"{newline}    ")
+    comment = '  # example: x "beef"'
+    source = f"interface Token:{newline}    {signature} view{comment}{newline}"
+
+    result = split_interfaces_to_vyi(source, tmp_path / "Main.vy")
+
+    if extracts:
+        assert result.source == "import Token\n"
+        stub = signature.replace(f"{newline}    ", newline)
+        assert result.generated[0].source == f"@view\n@external\n{stub} ...{comment}\n"
+    else:
+        assert result.source == source
+        assert not result.generated
+        assert not result.fixes

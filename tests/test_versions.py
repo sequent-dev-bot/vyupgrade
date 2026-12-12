@@ -94,6 +94,10 @@ VERSION: constant(String[32]) = "# pragma version 0.4.2"
         ("pragma \tversion 0.4.3", "0.4.3"),
         ("pragma version \t0.4.3", "0.4.3"),
         ("@version \t0.4.3", "0.4.3"),
+        ("\u2003pragma version 0.4.3", "0.4.3"),
+        ("pragma \fversion 0.4.3", "0.4.3"),
+        ("pragma version \v0.4.3\u2003", "0.4.3"),
+        ("pragma version \f\v\u2003", None),
     ],
 )
 def test_infer_pragma_requires_compiler_separators(directive: str, expected: str | None) -> None:

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import ast
 import re
+import tokenize
 from dataclasses import dataclass
+from io import StringIO
+from itertools import pairwise
 from pathlib import Path
 
 from .models import Fix, GeneratedFile
@@ -28,7 +31,6 @@ _METHOD_SUFFIX = re.compile(
 )
 _MUTABILITY = {"view", "pure", "payable", "nonpayable"}
 _FILE_PRAGMA = re.compile(r"#[^\S\r\n]*(?:pragma |@version)")
-_HEX_STRING_PREFIX = re.compile(r"""(?<![\w.])x(?=[ \t\f]*["'])""")
 
 
 @dataclass(frozen=True)
@@ -336,15 +338,10 @@ def _interface_method(rows: _SourceRows, start: int, end: int) -> _InterfaceMeth
 def _is_complete_interface(
     rows: _SourceRows, start: int, end: int, name: str, mutabilities: list[str]
 ) -> bool:
-    # Keep offsets aligned with the original code mask.
     scratch = "class    " + rows.source[start + len("interface") : end]
-    scratch = _HEX_STRING_PREFIX.sub(
-        lambda match: " " if rows.mask[start + match.start()] else match.group(),
-        scratch,
-    )
     try:
-        tree = ast.parse(scratch, feature_version=(3, 11))
-    except (SyntaxError, ValueError, RecursionError):
+        tree = ast.parse(_blank_hex_prefixes(scratch), feature_version=(3, 11))
+    except (tokenize.TokenError, SyntaxError, ValueError, RecursionError):
         return False
     match tree.body:
         case [ast.ClassDef(name=parsed_name, body=methods, decorator_list=[])]:
@@ -357,6 +354,27 @@ def _is_complete_interface(
                 )
             )
     return False
+
+
+def _blank_hex_prefixes(scratch: str) -> str:
+    # Let ast.parse reject null bytes. The Python 3.12 tokenizer can raise SystemError.
+    if "\x00" in scratch:
+        return scratch
+    scratch = lone_cr_as_lf(scratch)
+    offsets = line_offsets(scratch)
+    tokens = tokenize.generate_tokens(StringIO(scratch).readline)
+    edits: list[TextEdit] = []
+    for prefix, literal in pairwise(tokens):
+        if (
+            prefix.type == tokenize.NAME
+            and prefix.string == "x"
+            and literal.type == tokenize.STRING
+            and literal.string.lstrip("rRuU").startswith(("'", '"'))
+        ):
+            row, column = prefix.start
+            offset = offsets[row - 1] + column
+            edits.append(TextEdit(offset, offset + 1, " "))
+    return apply_edits(scratch, edits)
 
 
 def _is_interface_method(method: ast.stmt, mutability: str) -> bool:

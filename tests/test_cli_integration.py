@@ -39,6 +39,12 @@ def _tree_sha256(root: Path) -> str:
 def test_real_cli_splits_continued_interface(tmp_path: Path, newline: str) -> None:
     contract = tmp_path / "Main.vy"
     report_path = tmp_path / "report.json"
+    contract_body = (
+        "status: bool\n"
+        "\n@external\n@view\n"
+        "def probe(token: Token) -> (uint256, bool):\n"
+        "    return staticcall token.ping(1)\n"
+    )
     source = (
         "#pragma version 0.4.3\n"
         "interface Token:\n"
@@ -50,16 +56,14 @@ def test_real_cli_splits_continued_interface(tmp_path: Path, newline: str) -> No
         "        uint256, bool\n"
         "    ): pure\f\n"
         "# next method\n"
-        '    def\tquote_price(key: Bytes[2] = x "beef") -> uint256: \\\n'
+        '    def\tquote_price(key: Bytes[2] = x r"beef", prefix: Bytes[2] = x \\\n'
+        '        "beef") -> uint256: \\\n'
         "        view\n"
         "    def receive():  # accepts funds\n"
         "   \t payable \\\n"
         "        # any amount\n"
         "# storage\n"
-        "\nstatus: bool\n"
-        "\n@external\n@view\n"
-        "def probe(token: Token) -> (uint256, bool):\n"
-        "    return staticcall token.ping(1)\n"
+        "\n" + contract_body
     )
     contract.write_bytes(source.replace("\n", newline).encode())
 
@@ -77,14 +81,15 @@ def test_real_cli_splits_continued_interface(tmp_path: Path, newline: str) -> No
         f"# column two{newline}"
         f"    uint256, bool{newline}"
         f"): ...\n# next method{newline}"
-        '@view\n@external\ndef\tquote_price(key: Bytes[2] = x "beef") -> uint256: ...\n'
+        '@view\n@external\ndef\tquote_price(key: Bytes[2] = x r"beef", '
+        f'prefix: Bytes[2] = x \\{newline}'
+        '    "beef") -> uint256: ...\n'
         "@payable\n@external\ndef receive(): ...  # accepts funds\n# any amount\n"
     )
     assert contract.with_name("Token.vyi").read_bytes() == stub.encode()
-    rewritten = contract.read_bytes()
-    assert f"# storage{newline}".encode() in rewritten
-    assert f"import Token\nstatus: bool{newline}".encode() in rewritten
-    assert b"interface Token:" not in rewritten
+    prelude = newline.join(["#pragma version 0.5.0b1", "# storage", "", ""])
+    expected = prelude + "import Token\n" + contract_body.replace("\n", newline)
+    assert contract.read_bytes() == expected.encode()
     files = json.loads(report_path.read_text())["files"]
     assert files[0]["validation"]["abi_equal"] is True
 
@@ -130,7 +135,7 @@ def _assert_cli_keeps_interface_inline(tmp_path: Path, newline: str, body: str) 
 @pytest.mark.parametrize(
     ("header", "second_method"),
     [
-        ("interface Stay:", '    def pong():\n        """\ndoc\n        """\n        view\n'),
+        ("interface Stay:", '    def pong():\n        """\nx "beef"\n        """\n        view\n'),
         ("interface Stay:  #pragma optimize gas", "    def pong(): view\n"),
     ],
     ids=["docstring", "pragma"],
@@ -205,6 +210,31 @@ def test_real_cli_rejects_malformed_interface_declaration(
     file = json.loads(report_path.read_text())["files"][0]
     assert file["source_error_type"] == "SyntaxException"
     assert not any(fix["rule"] == "VY120" for fix in file["fixes"])
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"], ids=["LF", "CR", "CRLF"])
+@pytest.mark.parametrize(
+    ("directive", "indent"),
+    [
+        ("#pragma \fversion 0.4.3", ""),
+        ("#\u2003pragma version 0.4.3", ""),
+        ("#pragma version \v0.4.3", ""),
+        ("\f#pragma version 0.4.3", "\f"),
+    ],
+)
+def test_real_cli_rewrites_version_pragma_whitespace(
+    tmp_path: Path, newline: str, directive: str, indent: str
+) -> None:
+    contract = tmp_path / "Main.vy"
+    contract.write_bytes(newline.join([directive, "status: bool", ""]).encode())
+
+    assert main([
+        str(contract), "--source-version", "0.4.3", "--target-version", "0.5.0b1",
+        "--select", "VY001", "--write",
+    ]) == 0
+
+    expected = newline.join([f"{indent}#pragma version 0.5.0b1", "status: bool", ""])
+    assert contract.read_bytes() == expected.encode()
 
 
 def test_real_legacy_source_error_uses_original_project_path(
