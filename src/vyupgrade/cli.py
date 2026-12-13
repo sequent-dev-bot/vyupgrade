@@ -62,6 +62,9 @@ def main(
     if network_timeout is None:
         print("--network-timeout must be a positive number of seconds", file=sys.stderr)
         return 4
+    if args.compiler_workers < 1:
+        print("--compiler-workers must be a positive integer", file=sys.stderr)
+        return 4
     config = Config(
         paths=tuple(paths),
         target_version=args.target_version or pyproject.target_version,
@@ -92,6 +95,7 @@ def main(
             Path(path) for path in (args.compiler_search_paths or pyproject.compiler_search_paths)
         ),
         compiler_timeout=compiler_timeout,
+        compiler_workers=args.compiler_workers,
         network_timeout=network_timeout,
         compiler_hooks=compiler_hooks,
         enable_decimals=args.enable_decimals,
@@ -358,6 +362,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--source-python")
     parser.add_argument("--target-python")
     parser.add_argument("--compiler-search-paths", nargs="*", default=[])
+    parser.add_argument(
+        "--compiler-workers",
+        type=int,
+        default=Config.compiler_workers,
+        help="parallel original-source compiles (default %(default)s)",
+    )
     parser.add_argument(
         "--compiler-timeout",
         help=(
