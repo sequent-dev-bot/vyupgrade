@@ -57,6 +57,10 @@
   default is one worker, and migration results keep their input order.
 - Share `--compiler-timeout` between an explicit compiler's version probe and
   compilation. Reuse successful probes within each compilation batch.
+- Added opt-in support for Vyper `0.5.0b3` as a source and target compiler.
+  Projects that pin `vyper==0.5.0b3` no longer fail the source compile with a
+  compiler coherence error, and sources whose pragma requires `0.5.0b3`, such as
+  `~=0.5.0b3`, are no longer reported as unsupported.
 
 ## 0.11.0 - 2026-11-18
 
