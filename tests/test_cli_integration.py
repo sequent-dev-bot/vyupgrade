@@ -2011,6 +2011,73 @@ def test_real_project_library_module_validates_through_its_project_consumer(
     assert "0.4.3" in next(output.rglob("token.vy")).read_text()
 
 
+@pytest.mark.parametrize("consumer_kind", ["initializes", "transitive", "imports_only"])
+def test_real_project_library_module_with_two_uses_requires_an_initializing_consumer(
+    tmp_path: Path, consumer_kind: str,
+) -> None:
+    version = "0.5.0b2"
+    for name in ("balance", "supply"):
+        (tmp_path / f"{name}.vy").write_text(f"#pragma version {version}\nvalue: uint256\n")
+    library = tmp_path / "library.vy"
+    library.write_text(f"""#pragma version {version}
+from . import balance
+from . import supply
+uses: balance
+uses: supply
+
+@external
+@view
+def total() -> uint256:
+    return balance.value + supply.value
+
+@internal
+@pure
+def answer() -> uint256:
+    return 42
+""")
+    root = tmp_path / "main.vy"
+    initializing_source = f"""#pragma version {version}
+from . import balance
+from . import supply
+from . import library as lib
+initializes: balance
+initializes: supply
+initializes: lib[balance := balance, supply := supply]
+exports: lib.total
+"""
+    if consumer_kind == "transitive":
+        (tmp_path / "bridge.vy").write_text(initializing_source)
+        root.write_text(f"#pragma version {version}\nfrom . import bridge\ninitializes: bridge\n")
+    elif consumer_kind == "imports_only":
+        root.write_text(f"""#pragma version {version}
+from . import library as lib
+
+@external
+@pure
+def answer() -> uint256:
+    return lib.answer()
+""")
+    else:
+        root.write_text(initializing_source)
+    report = tmp_path / "report.json"
+
+    code = main([str(root), str(library), "--target-version", version, "--report-json", str(report)])
+
+    files = _project_files(report)
+    validation = files[library]["validation"]
+    assert files[root]["validation"]["decision"]["status"] == "passed"
+    if consumer_kind == "imports_only":
+        assert validation["mode"] == "direct"
+        assert validation["consumer_roots"] == []
+        assert files[library]["source_error_type"] == "VyperException"
+        assert code == 2
+        return
+    assert validation["mode"] == "consumer-roots"
+    assert validation["consumer_roots"] == [str(root)]
+    assert validation["decision"]["status"] == "passed"
+    assert code == 0
+
+
 def test_real_project_library_module_interfaces_split_in_its_consumer_scope(tmp_path: Path) -> None:
     project = tmp_path / "project"
     _write_library_module_project(
@@ -3173,6 +3240,32 @@ print('{"ast_type": "Module", "body": []}')
     assert payload["compiler_started"] is True
     assert payload["failure_origin"] is None
     assert payload["resolved_compiler"] == "0.4.3"
+
+
+def test_real_compiler_adapter_reports_stateless_import_as_loaded(tmp_path: Path) -> None:
+    helper = tmp_path / "helper.vy"
+    helper.write_text("@internal\n@pure\ndef answer() -> uint256:\n    return 42\n")
+    root = tmp_path / "root.vy"
+    root.write_text(
+        "from . import helper\n\n@external\n@pure\ndef answer() -> uint256:\n"
+        "    return helper.answer()\n"
+    )
+    result_path = tmp_path / "result.json"
+    runner = Path(__file__).parents[1] / "src" / "vyupgrade" / "compiler_runner.py"
+    subprocess.run(
+        [
+            str(find_uv_bin()), "run", "--no-project", "--with", "vyper==0.4.3", "python",
+            str(runner), str(result_path), "5", "managed", "", "--source-validation",
+            "vyper", "-f", "abi,method_identifiers,layout,bytecode,ast", str(root),
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+
+    payload = json.loads(result_path.read_text(encoding="utf-8"))
+    assert payload["returncode"] == 0, payload
+    assert str(helper.resolve()) in payload["loaded_sources"]
+    assert payload["initialized_sources"] == []
 
 
 def test_managed_compiler_timeout_does_not_require_posix_alarms(tmp_path: Path) -> None:
