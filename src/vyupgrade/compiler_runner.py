@@ -201,7 +201,7 @@ def main() -> None:
             "stdout": process["stdout"],
             "stderr": process["stderr"],
             "rewrite_evidence": process.get("rewrite_evidence"),
-            "loaded_sources": process.get("loaded_sources"),
+            "initialized_sources": process.get("initialized_sources"),
             **evidence,
         },
     )
@@ -313,9 +313,9 @@ def _completed_worker_result(output: str, evidence_format: str | None) -> dict |
         evidence = metadata.get("evidence")
         if evidence_format and isinstance(evidence, dict):
             result["rewrite_evidence"] = {evidence_format: evidence}
-        loaded = metadata.get("loaded_sources")
-        if isinstance(loaded, list) and all(isinstance(path, str) for path in loaded):
-            result["loaded_sources"] = loaded
+        initialized = metadata.get("initialized_sources")
+        if isinstance(initialized, list) and all(isinstance(path, str) for path in initialized):
+            result["initialized_sources"] = initialized
     return result
 
 
@@ -326,10 +326,9 @@ def _managed_compiler_worker(command: list[str], evidence_format: str | None) ->
     if len(captured) != 1 or required["returncode"] != 0:
         return
     metadata = {}
-    # Every file the compile loaded, the entry and its imports. Before 0.4 there is no input bundle.
-    source_ids = getattr(getattr(captured[0], "input_bundle", None), "_source_ids", None)
-    if isinstance(source_ids, dict):
-        metadata["loaded_sources"] = sorted(str(Path(path).resolve()) for path in source_ids)
+    initialized = _initialized_source_paths(captured[0])
+    if initialized is not None:
+        metadata["initialized_sources"] = initialized
     if evidence_format:
         try:
             # Optional printers must never leak diagnostics into the required CLI
@@ -343,6 +342,21 @@ def _managed_compiler_worker(command: list[str], evidence_format: str | None) ->
             pass
     if metadata:
         print(json.dumps(metadata), flush=True)
+
+
+def _initialized_source_paths(data: CompilerData) -> list[str] | None:
+    # AST-only and pre-0.4 compiles have no cached compilation target.
+    if "compilation_target" not in vars(data):
+        return None
+    try:
+        analysis = importlib.import_module("vyper.semantics.analysis.global_")
+        target = data.compilation_target._metadata["type"]
+        return sorted(
+            str(Path(module.decl_node.resolved_path).resolve())
+            for module in analysis._collect_initialized_modules_r(target)
+        )
+    except (ImportError, AttributeError, KeyError, TypeError):
+        return None
 
 
 @contextlib.contextmanager
