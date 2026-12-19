@@ -36,8 +36,8 @@
   with `--source-vyper`, the standalone failure remains.
 - Parenthesize legacy `flag` declarations when crossing Vyper 0.4.0 (`VY093`),
   preserving storage names and compiler-generated getters.
-- Add Python hooks for customizing compiler environment provisioning and
-  wrapping compiler adapter launches.
+- Add Python hooks for provisioning compiler environments from a typed request
+  and wrapping compiler adapter launches.
 - Rewrite integer division with call operands such as `abs(a) / abs(b)`
   using Vyper 0.3.10 compiler evidence (`VY050`).
 - Allow `--allow-storage-layout-change` to waive an unparseable source layout

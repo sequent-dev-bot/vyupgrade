@@ -15,7 +15,7 @@ import tomllib
 import unicodedata
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field as dataclass_field, replace
 from functools import cache
@@ -217,17 +217,34 @@ class CompilerAdapterInvocation:
         )
 
 
+@dataclass(frozen=True)
+class CompilerEnvironmentRequest:
+    """The compiler virtualenv to populate and its remaining provisioning budget."""
+
+    environment: Path
+    project: Path | None
+    python: str | None
+    frozen: bool
+    no_default_groups: bool
+    groups: tuple[str, ...]
+    extras: tuple[str, ...]
+    overlay_requirements: tuple[str, ...]
+    uv: str
+    cwd: Path | None
+    timeout: float
+
+
 @dataclass(frozen=True, eq=False)
 class CompilerHooks:
     """Optional execution hooks for Python callers.
 
     Parallel original-source compiles can call both hooks on multiple threads.
-    Provisioning is serialized for a given environment, and its steps are
-    iterated on the calling thread. Different environments and adapter launches
+    Provisioning is serialized for a given environment and runs on the
+    calling thread. Different environments and adapter launches
     can overlap, so callers must synchronize any state shared across invocations.
     """
 
-    provisioning_steps: Callable[[Path, list[list[str]]], Iterable[Sequence[str]]] | None = None
+    provision_environment: Callable[[CompilerEnvironmentRequest], None] | None = None
     run_adapter: Callable[[CompilerAdapterInvocation], subprocess.CompletedProcess[str]] | None = None
 
     def _provisioning_namespace(self) -> str:
@@ -812,10 +829,10 @@ def compile_target_source(
             suffix=".vy",
             delete=False,
         )
-    with tmp:
-        tmp.write(source)
-        tmp_path = Path(tmp.name)
+    tmp_path = Path(tmp.name)
     try:
+        with tmp:
+            tmp.write(source)
         result = _run_compile(
             command,
             tmp_path,
@@ -824,9 +841,12 @@ def compile_target_source(
             suppress_warnings=suppress_warnings,
             environment_path=path,
         )
-        return _restore_compile_error_paths(result, {path.resolve(): tmp_path}, path)
+        result = _restore_compile_error_paths(result, {path.resolve(): tmp_path}, path)
     finally:
-        tmp_path.unlink(missing_ok=True)
+        cleanup_error = _remove_temporary_files(tmp_path)
+    if cleanup_error is not None:
+        raise cleanup_error
+    return result
 
 
 def _compile_target_interface(
@@ -871,7 +891,13 @@ def _compile_target_interface(
                 f"#pragma version {config.target_version}\n"
                 f"import {interface_path.stem} as InterfaceUnderTest\n"
             )
-        interface_identity = _content_identity(environment_path, content_path=interface_path)
+        original_interface = environment_path.resolve()
+        identity = _content_identity(environment_path, content_path=interface_path)
+    except OSError as exc:
+        return CompileResult(
+            "failed", stderr=f"could not create interface validation harness: {exc}"
+        )
+    else:
         result = _run_compile(
             command,
             harness_path,
@@ -881,18 +907,26 @@ def _compile_target_interface(
             environment_path=environment_path,
         )
         if result.compiler_started:
-            result = replace(result, validated_sources=(interface_identity,))
-        return _restore_compile_error_paths(
-            result, {environment_path.resolve(): interface_path}, environment_path
-        )
-    except OSError as exc:
-        return CompileResult(
-            "failed", stderr=f"could not create interface validation harness: {exc}"
+            result = replace(result, validated_sources=(identity,))
+        result = _restore_compile_error_paths(
+            result, {original_interface: interface_path}, environment_path
         )
     finally:
-        interface_path.unlink(missing_ok=True)
-        if harness_path is not None:
-            harness_path.unlink(missing_ok=True)
+        cleanup_error = _remove_temporary_files(interface_path, harness_path)
+    if cleanup_error is not None:
+        raise cleanup_error
+    return result
+
+
+def _remove_temporary_files(*paths: Path | None) -> OSError | None:
+    first_error = None
+    for path in paths:
+        if path is not None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                first_error = first_error or exc
+    return first_error
 
 
 def compile_target_archive(
@@ -902,34 +936,37 @@ def compile_target_archive(
     overlay: TargetOverlay,
     output: Path,
 ) -> CompileResult:
-    staged = overlay.paths.get(path.resolve())
-    if staged is None:
-        return CompileResult(
-            "failed", stderr=f"archive entry was not staged in target overlay: {path}"
-        )
+    try:
+        staged = overlay.paths.get(path.resolve())
+        if staged is None:
+            return CompileResult(
+                "failed", stderr=f"archive entry was not staged in target overlay: {path}"
+            )
 
-    command, suppress_warnings = _prepare_command(
-        config.target_vyper, config.target_version, config.target_python
-    )
-    compile_config = _target_compile_config(source, config)
-    compile_config = replace(
-        compile_config,
-        compiler_search_paths=_overlay_search_paths(overlay, compile_config.compiler_search_paths),
-    )
-    tmp_out = output.with_name(f".{output.name}.vyupgrade-{os.getpid()}-{uuid4().hex}")
-    full = [
-        *command,
-        "-f",
-        "archive",
-        "-o",
-        str(tmp_out),
-        *_compiler_search_path_args(command, staged, compile_config, ()),
-    ]
-    if compile_config.enable_decimals:
-        full.append("--enable-decimals")
-    if suppress_warnings:
-        full.extend(["-W", "none"])
-    full.append(str(staged.relative_to(overlay.root)))
+        command, suppress_warnings = _prepare_command(
+            config.target_vyper, config.target_version, config.target_python
+        )
+        compile_config = _target_compile_config(source, config)
+        compile_config = replace(
+            compile_config,
+            compiler_search_paths=_overlay_search_paths(overlay, compile_config.compiler_search_paths),
+        )
+        tmp_out = output.with_name(f".{output.name}.vyupgrade-{os.getpid()}-{uuid4().hex}")
+        full = [
+            *command,
+            "-f",
+            "archive",
+            "-o",
+            str(tmp_out),
+            *_compiler_search_path_args(command, staged, compile_config, ()),
+        ]
+        if compile_config.enable_decimals:
+            full.append("--enable-decimals")
+        if suppress_warnings:
+            full.extend(["-W", "none"])
+        full.append(str(staged.relative_to(overlay.root)))
+    except OSError as exc:
+        return CompileResult("failed", stderr=str(exc))
 
     try:
         process = _run_compiler_process(
@@ -941,7 +978,25 @@ def compile_target_archive(
             network_timeout=config.network_timeout,
             compiler_hooks=config.compiler_hooks,
             cwd=overlay.root,
+            source_text=source,
         )
+        result = _publish_target_archive(process, path, staged, overlay, tmp_out, output)
+    finally:
+        cleanup_error = _remove_temporary_files(tmp_out)
+    if cleanup_error is not None and result.status == "passed":
+        return replace(result, status="failed", artifacts=None, failure_origin="adapter", stderr=str(cleanup_error))
+    return result
+
+
+def _publish_target_archive(
+    process: _CompilerProcess,
+    path: Path,
+    staged: Path,
+    overlay: TargetOverlay,
+    temporary_archive: Path,
+    output: Path,
+) -> CompileResult:
+    try:
         if process.compiler_started:
             process = replace(
                 process,
@@ -958,29 +1013,29 @@ def compile_target_archive(
                 process.stderr.strip() or process.stdout.strip(),
             )
             return _restore_compile_error_paths(failure, overlay.paths, path, cwd=overlay.root)
-        if not tmp_out.is_file():
+        if not temporary_archive.is_file():
             return _failed_compile_result(
                 replace(process, failure_origin="adapter"),
                 "target compiler did not produce archive output",
             )
-        os.replace(tmp_out, output)
-        return CompileResult(
-            "passed",
-            artifacts={"archive": str(output)},
-            stderr=process.stderr.strip() or None,
-            command=process.command,
-            resolved_compiler=process.resolved_compiler,
-            dependency_context=process.context,
-            compiler_started=process.compiler_started,
-            compiler_identity=process.compiler_identity,
-            compiler_authority=process.compiler_authority,
-            compiler_declarations=process.compiler_declarations,
-            completion_status=process.completion_status,
-            exit_status=process.exit_status,
-            validated_sources=process.validated_sources,
-        )
-    finally:
-        tmp_out.unlink(missing_ok=True)
+        os.replace(temporary_archive, output)
+    except OSError as exc:
+        return _failed_compile_result(replace(process, failure_origin="adapter"), str(exc))
+    return CompileResult(
+        "passed",
+        artifacts={"archive": str(output)},
+        stderr=process.stderr.strip() or None,
+        command=process.command,
+        resolved_compiler=process.resolved_compiler,
+        dependency_context=process.context,
+        compiler_started=process.compiler_started,
+        compiler_identity=process.compiler_identity,
+        compiler_authority=process.compiler_authority,
+        compiler_declarations=process.compiler_declarations,
+        completion_status=process.completion_status,
+        exit_status=process.exit_status,
+        validated_sources=process.validated_sources,
+    )
 
 
 def resolve_import_closure(
@@ -1056,17 +1111,30 @@ def target_overlay(
     if not resolved_sources:
         yield None
         return
-    with tempfile.TemporaryDirectory(prefix="vyupgrade-target-") as tmp:
+    with _temporary_directory("vyupgrade-target-") as root:
         overlay = materialize_target_overlay(
             resolved_sources,
             target_version,
-            Path(tmp),
+            root,
             search_paths,
             include_dependencies=include_dependencies,
             snapshot=snapshot,
         )
         assert overlay is not None
         yield overlay
+
+
+@contextmanager
+def _temporary_directory(prefix: str) -> Iterator[Path]:
+    directory = tempfile.TemporaryDirectory(prefix=prefix)
+    try:
+        yield Path(directory.name)
+    except BaseException:
+        with suppress(OSError):
+            directory.cleanup()
+        raise
+    else:
+        directory.cleanup()
 
 
 def materialize_target_overlay(
@@ -2485,11 +2553,9 @@ def _supports_search_paths(command: list[str]) -> bool:
 
 
 def _command_vyper_version(command: list[str]) -> str | None:
-    for index, arg in enumerate(command):
-        if arg == "--with" and index + 1 < len(command):
-            package = command[index + 1]
-            if package.startswith("vyper=="):
-                return package.removeprefix("vyper==")
+    for package in _uv_option_values(command, "--with"):
+        if package.startswith("vyper=="):
+            return package.removeprefix("vyper==")
     return None
 
 
@@ -2517,61 +2583,73 @@ def _run_compiler_process(
     source_text: str | None = None,
     requested_evidence: tuple[str, ...] = (),
 ) -> _CompilerProcess:
-    pyproject = _nearest_pyproject(path.parent)
-    marker_environment: Mapping[str, str] | None = None
-    if pyproject is not None:
+    prepared = ExitStack()
+    context = DependencyContext(mode="isolated")
+    try:
         try:
-            marker_environment = _project_marker_environment(
+            pyproject = _nearest_pyproject(path.parent)
+            marker_environment: Mapping[str, str] | None = None
+            if pyproject is not None:
+                context = DependencyContext(mode="project", project_root=str(pyproject.parent))
+                try:
+                    marker_environment = _project_marker_environment(
+                        pyproject,
+                        command,
+                        python_pin=python_pin,
+                        pin_name="source" if project_compiler else "target",
+                        timeout=network_timeout,
+                    )
+                except ProjectEnvironmentError:
+                    project = _project_data(pyproject).get("project")
+                    constraint = project.get("requires-python") if isinstance(project, dict) else None
+                    context = DependencyContext(
+                        mode="project",
+                        project_root=str(_owning_uv_workspace(pyproject).parent.resolve()),
+                        python_constraint=constraint if isinstance(constraint, str) else None,
+                    )
+                    raise
+            project_declares_vyper = project_compiler and _project_declares_vyper(
                 pyproject,
-                command,
-                python_pin=python_pin,
-                pin_name="source" if project_compiler else "target",
-                timeout=network_timeout,
+                marker_environment,
             )
-        except ProjectEnvironmentError as exc:
-            project = _project_data(pyproject).get("project")
-            constraint = project.get("requires-python") if isinstance(project, dict) else None
+            source_spec = infer_pragma(
+                source_text if source_text is not None else path.read_text(encoding="utf-8")
+            )
+            declarations = _compiler_declarations(
+                command,
+                path,
+                project_compiler=project_compiler,
+                marker_environment=marker_environment,
+                source_spec=source_spec,
+            )
+            coherence = _compiler_coherence(source_spec) if project_declares_vyper else ""
+            full, context = prepared.enter_context(
+                _declared_project_environment(
+                    command,
+                    path,
+                    project_compiler=project_compiler,
+                    marker_environment=marker_environment,
+                    python_pin=python_pin,
+                    network_timeout=network_timeout,
+                    source_spec=source_spec,
+                )
+            )
+            authority = _compiler_authority(
+                command,
+                path,
+                project_compiler=project_compiler,
+                locked=context.lockfile is not None,
+                marker_environment=marker_environment,
+                source_spec=source_spec,
+            )
+        except (OSError, ProjectEnvironmentError) as exc:
             return _CompilerProcess(
                 command=command,
-                context=DependencyContext(
-                    mode="project",
-                    project_root=str(_owning_uv_workspace(pyproject).parent.resolve()),
-                    python_constraint=constraint if isinstance(constraint, str) else None,
-                ),
+                context=context,
                 failure_origin="environment",
                 error=str(exc),
-                compiler_authority="fixed-target" if not project_compiler else "default",
+                compiler_authority="default" if project_compiler else "fixed-target",
             )
-    project_declares_vyper = project_compiler and _project_declares_vyper(
-        pyproject,
-        marker_environment,
-    )
-    source_spec = infer_pragma(source_text if source_text is not None else path.read_text(encoding="utf-8"))
-    declarations = _compiler_declarations(
-        command,
-        path,
-        project_compiler=project_compiler,
-        marker_environment=marker_environment,
-        source_spec=source_spec,
-    )
-    coherence = _compiler_coherence(source_spec) if project_declares_vyper else ""
-    with _declared_project_environment(
-        command,
-        path,
-        project_compiler=project_compiler,
-        marker_environment=marker_environment,
-        python_pin=python_pin,
-        network_timeout=network_timeout,
-        source_spec=source_spec,
-    ) as (full, context):
-        authority = _compiler_authority(
-            command,
-            path,
-            project_compiler=project_compiler,
-            locked=context.lockfile is not None,
-            marker_environment=marker_environment,
-            source_spec=source_spec,
-        )
         try:
             adapter_python = _provision_environment(
                 full,
@@ -2596,7 +2674,7 @@ def _run_compiler_process(
                 or runner_command[:2] == ["python", str(Path(__file__).with_name("legacy_vyper.py"))]
             )
         )
-        return _run_compiler_adapter(
+        result = _run_compiler_adapter(
             full,
             context,
             managed_compiler=managed_compiler,
@@ -2610,6 +2688,26 @@ def _run_compiler_process(
             cwd=cwd,
             run_adapter=compiler_hooks.run_adapter if compiler_hooks is not None else None,
         )
+    finally:
+        try:
+            prepared.close()
+        except OSError as exc:
+            cleanup_error = exc
+        else:
+            cleanup_error = None
+    if cleanup_error is not None:
+        return _compiler_cleanup_failure(
+            result, "environment", f"could not remove compiler project mirror: {cleanup_error}"
+        )
+    return result
+
+
+def _compiler_cleanup_failure(
+    result: _CompilerProcess, origin: FailureOrigin, detail: str
+) -> _CompilerProcess:
+    if result.returncode != 0:
+        return result
+    return replace(result, returncode=None, failure_origin=origin, error=detail)
 
 
 def _provision_environment(
@@ -2624,63 +2722,98 @@ def _provision_environment(
     if not _is_uv_run_command(command):
         return None
     key = _compiler_environment_key(command, context)
-    provisioning_steps = None
-    if compiler_hooks is not None and compiler_hooks.provisioning_steps is not None:
-        provisioning_steps = compiler_hooks.provisioning_steps
+    provision_environment = None
+    if compiler_hooks is not None and compiler_hooks.provision_environment is not None:
+        provision_environment = compiler_hooks.provision_environment
         key = f"{compiler_hooks._provisioning_namespace()}-{key}"
     environment = _COMPILER_ENVIRONMENT_ROOT / key
     adapter_python = _environment_python(environment)
     lock = _provisioning_lock(key)
+    timeout_error = f"compiler environment provisioning timed out after {network_timeout:g} seconds"
     deadline = time.monotonic() + network_timeout
     if not lock.acquire(timeout=network_timeout):
-        raise ProjectEnvironmentError(
-            f"compiler environment provisioning timed out after {network_timeout:g} seconds"
-        )
+        raise ProjectEnvironmentError(timeout_error)
     try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ProjectEnvironmentError(timeout_error)
         with _PROVISIONING_LOCKS_LOCK:
             if key in _PROVISIONED_ENVIRONMENTS:
                 return adapter_python
-        environment.parent.mkdir(parents=True, exist_ok=True)
-        variables = _environment_variables(environment)
-        default_steps = _environment_provisioning_commands(command, environment)
-        steps = default_steps if provisioning_steps is None else provisioning_steps(environment, default_steps)
-        for provision_command in steps:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise ProjectEnvironmentError(
-                    f"compiler environment provisioning timed out after {network_timeout:g} seconds"
-                )
-            try:
-                process = subprocess.run(
-                    provision_command,
-                    cwd=cwd,
-                    capture_output=True,
-                    text=True,
-                    timeout=remaining,
-                    env=variables,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise ProjectEnvironmentError(
-                    f"compiler environment provisioning timed out after {network_timeout:g} seconds"
-                ) from exc
-            except OSError as exc:
-                raise ProjectEnvironmentError(
-                    f"compiler environment provisioning failed to start: {exc}"
-                ) from exc
-            if process.returncode != 0:
-                detail = process.stderr.strip() or process.stdout.strip() or "uv exited unsuccessfully"
-                raise ProjectEnvironmentError(
-                    f"could not provision compiler environment: {detail}"
-                )
-        if provisioning_steps is not None and time.monotonic() >= deadline:
-            raise ProjectEnvironmentError(
-                f"compiler environment provisioning timed out after {network_timeout:g} seconds"
+        try:
+            environment.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ProjectEnvironmentError(f"could not create compiler environment directory: {exc}") from exc
+        if provision_environment is None:
+            _run_environment_provisioning(
+                command, environment, cwd=cwd, deadline=deadline, timeout_error=timeout_error
             )
+        else:
+            provision_environment(
+                _compiler_environment_request(command, environment, cwd=cwd, timeout=remaining)
+            )
+            if time.monotonic() >= deadline:
+                raise ProjectEnvironmentError(timeout_error)
+            if not adapter_python.is_file() or not os.access(adapter_python, os.X_OK):
+                raise ProjectEnvironmentError(f"compiler provisioning did not create an executable: {adapter_python}")
         with _PROVISIONING_LOCKS_LOCK:
             _PROVISIONED_ENVIRONMENTS.add(key)
         return adapter_python
     finally:
         lock.release()
+
+
+def _compiler_environment_request(
+    command: list[str], environment: Path, *, cwd: Path | None, timeout: float
+) -> CompilerEnvironmentRequest:
+    options = command[2 : _uv_run_command_index(command)]
+    project = _uv_option_value(options, "--project")
+    return CompilerEnvironmentRequest(
+        environment=environment,
+        project=Path(project) if project is not None else None,
+        python=_uv_option_value(options, "--python"),
+        frozen="--frozen" in options,
+        no_default_groups="--no-default-groups" in options,
+        groups=_uv_option_values(options, "--group"),
+        extras=_uv_option_values(options, "--extra"),
+        overlay_requirements=_uv_option_values(options, "--with"),
+        uv=command[0],
+        cwd=cwd,
+        timeout=timeout,
+    )
+
+
+def _run_environment_provisioning(
+    command: list[str],
+    environment: Path,
+    *,
+    cwd: Path | None,
+    deadline: float,
+    timeout_error: str,
+) -> None:
+    variables = _environment_variables(environment)
+    for provision_command in _environment_provisioning_commands(command, environment):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ProjectEnvironmentError(timeout_error)
+        try:
+            process = subprocess.run(
+                provision_command,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=remaining,
+                env=variables,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ProjectEnvironmentError(timeout_error) from exc
+        except OSError as exc:
+            raise ProjectEnvironmentError(
+                f"compiler environment provisioning failed to start: {exc}"
+            ) from exc
+        if process.returncode != 0:
+            detail = process.stderr.strip() or process.stdout.strip() or "uv exited unsuccessfully"
+            raise ProjectEnvironmentError(f"could not provision compiler environment: {detail}")
 
 
 def _compiler_environment_key(command: list[str], context: DependencyContext) -> str:
@@ -2765,11 +2898,7 @@ def _environment_provisioning_commands(
                 *_uv_dependency_selection(options),
             ]
         )
-    install_arguments = [
-        options[index + 1]
-        for index, option in enumerate(options[:-1])
-        if option == "--with"
-    ]
+    install_arguments = _uv_option_values(options, "--with")
     assert all(
         requirement in {"typed-ast", PKG_RESOURCES_REQUIREMENT}
         or (
@@ -2830,6 +2959,108 @@ def _run_compiler_adapter(
             id(run_adapter) if run_adapter is not None else None,
         )
         hint = versions.read(location)
+    completed: _CompilerProcess | None = None
+    try:
+        with _compiler_adapter_result_path() as result_path:
+            invocation = CompilerAdapterInvocation(
+                interpreter=str(adapter_python or sys.executable),
+                runner=Path(__file__).with_name("compiler_runner.py"),
+                result_path=result_path,
+                arguments=(
+                    f"{compiler_timeout:g}",
+                    "managed" if managed_compiler else "explicit",
+                    coherence_spec or "",
+                    *hint,
+                    *((SOURCE_VALIDATION_ARGUMENT,) if source_compiler else ()),
+                    *(
+                        ("--source-evidence", ",".join(requested_evidence))
+                        if managed_compiler and requested_evidence
+                        else ()
+                    ),
+                    *runner_command,
+                ),
+                cwd=cwd,
+                env=adapter_environment,
+                timeout=compiler_timeout + ADAPTER_TIMEOUT_GRACE_SECONDS,
+            )
+            try:
+                process = invocation.run() if run_adapter is None else run_adapter(invocation)
+            except subprocess.TimeoutExpired:
+                payload = _compiler_runner_result(result_path)
+                return _CompilerProcess(
+                    command=command,
+                    context=_context_with_resolved_packages(context, payload),
+                    resolved_compiler=_payload_string(payload, "resolved_compiler"),
+                    compiler_started=payload is not None,
+                    failure_origin="timeout",
+                    error=f"compiler timed out after {compiler_timeout:g} seconds",
+                    compiler_identity=_payload_compiler_identity(payload),
+                    compiler_authority=compiler_authority,
+                    compiler_declarations=compiler_declarations,
+                    completion_status="timed-out",
+                )
+            except OSError as exc:
+                return _CompilerProcess(
+                    command=command,
+                    context=context,
+                    failure_origin="environment" if _is_uv_run_command(command) else "launch",
+                    error=f"compiler environment failed to start: {exc}",
+                    compiler_authority=compiler_authority,
+                    compiler_declarations=compiler_declarations,
+                )
+
+            payload = _compiler_runner_result(result_path)
+            if payload is None or payload.get("state") != "complete":
+                wrapper_error = (process.stderr or "").strip() or (process.stdout or "").strip()
+                signaled = process.returncode < 0
+                failure_origin: FailureOrigin
+                if signaled:
+                    failure_origin = "compiler-internal"
+                elif payload is None and _is_uv_run_command(command) and process.returncode != 0:
+                    failure_origin = "environment"
+                else:
+                    failure_origin = "adapter"
+                return _CompilerProcess(
+                    command=command,
+                    context=_context_with_resolved_packages(context, payload),
+                    compiler_started=payload is not None,
+                    failure_origin=failure_origin,
+                    error=wrapper_error or "compiler adapter returned no result",
+                    compiler_identity=_payload_compiler_identity(payload),
+                    compiler_authority=compiler_authority,
+                    compiler_declarations=compiler_declarations,
+                    completion_status="signaled" if signaled else "adapter-failed",
+                    exit_status=ExitStatus(
+                        process.returncode,
+                        -process.returncode if signaled else None,
+                    ),
+                )
+            completed = _compiler_process_from_payload(
+                command,
+                context,
+                payload,
+                compiler_authority=compiler_authority,
+                compiler_declarations=compiler_declarations,
+            )
+            if versions is not None and location is not None and completed.compiler_identity is not None:
+                versions.remember(location, completed.compiler_identity)
+            return completed
+    except OSError as exc:
+        detail = f"could not handle compiler adapter result file: {exc}"
+        if completed is not None:
+            return _compiler_cleanup_failure(completed, "adapter", detail)
+        return _CompilerProcess(
+            command=command,
+            context=context,
+            failure_origin="adapter",
+            error=detail,
+            compiler_authority=compiler_authority,
+            compiler_declarations=compiler_declarations,
+        )
+
+
+@contextmanager
+def _compiler_adapter_result_path() -> Iterator[Path]:
     result_file = tempfile.NamedTemporaryFile(
         prefix="vyupgrade-compiler-result-",
         suffix=".json",
@@ -2838,92 +3069,12 @@ def _run_compiler_adapter(
     result_path = Path(result_file.name)
     result_file.close()
     result_path.unlink()
-    invocation = CompilerAdapterInvocation(
-        interpreter=str(adapter_python or sys.executable),
-        runner=Path(__file__).with_name("compiler_runner.py"),
-        result_path=result_path,
-        arguments=(
-            f"{compiler_timeout:g}",
-            "managed" if managed_compiler else "explicit",
-            coherence_spec or "",
-            *hint,
-            *((SOURCE_VALIDATION_ARGUMENT,) if source_compiler else ()),
-            *(
-                ("--source-evidence", ",".join(requested_evidence))
-                if managed_compiler and requested_evidence
-                else ()
-            ),
-            *runner_command,
-        ),
-        cwd=cwd,
-        env=adapter_environment,
-        timeout=compiler_timeout + ADAPTER_TIMEOUT_GRACE_SECONDS,
-    )
     try:
-        try:
-            process = invocation.run() if run_adapter is None else run_adapter(invocation)
-        except subprocess.TimeoutExpired:
-            payload = _compiler_runner_result(result_path)
-            return _CompilerProcess(
-                command=command,
-                context=_context_with_resolved_packages(context, payload),
-                resolved_compiler=_payload_string(payload, "resolved_compiler"),
-                compiler_started=payload is not None,
-                failure_origin="timeout",
-                error=f"compiler timed out after {compiler_timeout:g} seconds",
-                compiler_identity=_payload_compiler_identity(payload),
-                compiler_authority=compiler_authority,
-                compiler_declarations=compiler_declarations,
-                completion_status="timed-out",
-            )
-        except OSError as exc:
-            return _CompilerProcess(
-                command=command,
-                context=context,
-                failure_origin="environment" if _is_uv_run_command(command) else "launch",
-                error=f"compiler environment failed to start: {exc}",
-                compiler_authority=compiler_authority,
-                compiler_declarations=compiler_declarations,
-            )
-
-        payload = _compiler_runner_result(result_path)
-        if payload is None or payload.get("state") != "complete":
-            wrapper_error = (process.stderr or "").strip() or (process.stdout or "").strip()
-            signaled = process.returncode < 0
-            return _CompilerProcess(
-                command=command,
-                context=_context_with_resolved_packages(context, payload),
-                compiler_started=payload is not None,
-                failure_origin=(
-                    "compiler-internal"
-                    if signaled
-                    else "environment"
-                    if payload is None and _is_uv_run_command(command) and process.returncode != 0
-                    else "adapter"
-                ),
-                error=wrapper_error or "compiler adapter returned no result",
-                compiler_identity=_payload_compiler_identity(payload),
-                compiler_authority=compiler_authority,
-                compiler_declarations=compiler_declarations,
-                completion_status="signaled" if signaled else "adapter-failed",
-                exit_status=ExitStatus(
-                    process.returncode,
-                    -process.returncode if signaled else None,
-                ),
-            )
-        compiled = _compiler_process_from_payload(
-            command,
-            context,
-            payload,
-            compiler_authority=compiler_authority,
-            compiler_declarations=compiler_declarations,
-        )
-        if versions is not None and location is not None and compiled.compiler_identity is not None:
-            versions.remember(location, compiled.compiler_identity)
-        return compiled
+        yield result_path
     finally:
-        result_path.unlink(missing_ok=True)
-
+        cleanup_error = _remove_temporary_files(result_path)
+    if cleanup_error is not None:
+        raise cleanup_error
 
 
 def _compiler_runner_command(command: list[str]) -> list[str]:
@@ -3325,10 +3476,10 @@ def _project_workspace(manifest: Path, *, timeout: float) -> Iterator[_ProjectWo
         yield _ProjectWorkspace(root, _content_identity(lockfile))
         return
 
-    with tempfile.TemporaryDirectory(prefix="vyupgrade-project-") as directory:
+    with _temporary_directory("vyupgrade-project-") as directory:
         mirror = _mirror_declared_project(
             root,
-            Path(directory),
+            directory,
             _declared_relative_source_paths(manifest, _project_data(manifest)),
         )
         identity = (
@@ -3487,6 +3638,10 @@ def _uv_option_value(command: Sequence[str], option: str) -> str | None:
     except ValueError:
         return None
     return command[index + 1] if index + 1 < len(command) else None
+
+
+def _uv_option_values(command: Sequence[str], option: str) -> tuple[str, ...]:
+    return tuple(value for argument, value in pairwise(command) if argument == option)
 
 
 def _project_data(pyproject: Path) -> dict[str, object]:
@@ -3682,7 +3837,7 @@ def _uv_run_command_index(command: Sequence[str]) -> int:
 
 
 def _is_uv_run_command(command: Sequence[str]) -> bool:
-    return len(command) >= 3 and Path(command[0]).name == "uv" and command[1] == "run"
+    return len(command) >= 3 and Path(command[0]).name.lower() in {"uv", "uv.exe"} and command[1] == "run"
 
 
 def _project_has_vyper_requirement(pyproject: Path) -> bool:

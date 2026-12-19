@@ -1,5 +1,5 @@
 from __future__ import annotations
-from collections.abc import Iterator
+
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from json import loads
@@ -18,6 +18,7 @@ from vyupgrade.compiler import (
     ARCHIVE_TARGET_FLOOR,
     CompileResult,
     CompilerAdapterInvocation,
+    CompilerEnvironmentRequest,
     CompilerHooks,
     OverlayLayoutConflictError,
     TargetOverlay,
@@ -553,6 +554,13 @@ dev-dependencies = ["vyper==0.4.1"]
     monkeypatch.setattr("vyupgrade.compiler._PROVISIONED_ENVIRONMENTS", set())
     monkeypatch.setattr("vyupgrade.compiler._PROVISIONING_LOCKS", {})
     calls: list[list[str]] = []
+    requests: list[CompilerEnvironmentRequest] = []
+
+    def provision(request: CompilerEnvironmentRequest) -> None:
+        requests.append(request)
+        python = compiler._environment_python(request.environment)
+        python.parent.mkdir(parents=True)
+        python.symlink_to(sys.executable)
 
     def fake_run(command, **_kwargs):
         calls.append(command)
@@ -565,6 +573,13 @@ dev-dependencies = ["vyper==0.4.1"]
     ) as (prepared, context):
         monkeypatch.setattr("vyupgrade.compiler.subprocess.run", fake_run)
         _provision_environment(prepared, context=context, network_timeout=5.0, cwd=None)
+        _provision_environment(
+            prepared,
+            context=context,
+            network_timeout=5.0,
+            cwd=tmp_path,
+            compiler_hooks=CompilerHooks(provision_environment=provision),
+        )
         environment_root = prepared[prepared.index("--project") + 1]
 
     selection = ["--no-default-groups", "--extra", "compile", "--group", "test", "--group", "dev"]
@@ -588,6 +603,12 @@ dev-dependencies = ["vyper==0.4.1"]
             *selection,
         ]
     ]
+    (request,) = requests
+    assert request.project == Path(environment_root)
+    assert request.cwd == tmp_path
+    assert request.no_default_groups
+    assert request.groups == ("test", "dev")
+    assert request.extras == ("compile",)
 
 
 def test_declared_project_environment_uses_existing_lock_without_mutating_project(
@@ -925,8 +946,10 @@ def _managed_command(contract: Path, version: str = "0.4.1") -> list[str]:
     ]
 
 
-def _isolated_contract(tmp_path, monkeypatch) -> Path:
-    contract = tmp_path / "contract.vy"
+def _isolated_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, suffix: str = ".vy"
+) -> Path:
+    contract = tmp_path / f"contract{suffix}"
     contract.write_text("#pragma version 0.4.1\n", encoding="utf-8")
     monkeypatch.setattr("vyupgrade.compiler._nearest_pyproject", lambda _path: None)
     monkeypatch.setattr("vyupgrade.compiler._COMPILER_ENVIRONMENT_ROOT", tmp_path / "environments")
@@ -1221,6 +1244,46 @@ def test_duplicate_uv_provisioning_waits_and_coalesces(tmp_path, monkeypatch) ->
     assert [call[1] for call in calls] == ["venv", "pip"]
 
 
+def test_typed_provisioning_coalesces_by_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    contract = _isolated_contract(tmp_path, monkeypatch)
+    context = DependencyContext(mode="isolated")
+    first_command = _managed_command(contract, "0.4.1")
+    second_command = _managed_command(contract, "0.4.3")
+    first_started = threading.Event()
+    release_first = threading.Event()
+    requests: list[CompilerEnvironmentRequest] = []
+
+    def provision(request: CompilerEnvironmentRequest) -> None:
+        requests.append(request)
+        if request.overlay_requirements == ("vyper==0.4.1",):
+            first_started.set()
+            assert release_first.wait(timeout=5)
+        python = compiler._environment_python(request.environment)
+        python.parent.mkdir(parents=True, exist_ok=True)
+        python.touch()
+        python.chmod(0o700)
+
+    hooks = CompilerHooks(provision_environment=provision)
+
+    def start(command: list[str]) -> Path | None:
+        return _provision_environment(command, context=context, network_timeout=5.0, cwd=None, compiler_hooks=hooks)
+
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        first = executor.submit(start, first_command)
+        try:
+            assert first_started.wait(timeout=5)
+            duplicate = executor.submit(start, first_command)
+            second = executor.submit(start, second_command)
+            other_python = second.result(timeout=5)
+            assert not first.done()
+        finally:
+            release_first.set()
+        assert first.result(timeout=5) == duplicate.result(timeout=5)
+        assert first.result() != other_python
+
+    assert [request.overlay_requirements for request in requests] == [("vyper==0.4.1",), ("vyper==0.4.3",)]
+
+
 def test_duplicate_uv_provisioning_wait_respects_network_timeout(
     tmp_path, monkeypatch
 ) -> None:
@@ -1270,9 +1333,7 @@ def test_provisioning_hook_can_refuse_environment(tmp_path: Path) -> None:
     contract = tmp_path / "contract.vy"
     contract.write_text("#pragma version 0.4.3\n")
 
-    def refuse(environment: Path, steps: list[list[str]]) -> Iterator[list[str]]:
-        yield steps[0]
-        assert (environment / "pyvenv.cfg").is_file()
+    def refuse(request: CompilerEnvironmentRequest) -> None:
         raise ProjectEnvironmentError("wheel policy refused the environment")
 
     def unexpected(invocation: CompilerAdapterInvocation) -> subprocess.CompletedProcess[str]:
@@ -1281,13 +1342,104 @@ def test_provisioning_hook_can_refuse_environment(tmp_path: Path) -> None:
     config = Config(
         paths=(contract,),
         source_python=sys.executable,
-        compiler_hooks=CompilerHooks(provisioning_steps=refuse, run_adapter=unexpected),
+        compiler_hooks=CompilerHooks(provision_environment=refuse, run_adapter=unexpected),
     )
     for _ in range(2):
         result = compile_source_file(contract, config, "0.4.3")
         assert result.failure_origin == "environment"
         assert "wheel policy refused" in (result.stderr or "")
         assert not result.compiler_started
+
+
+@pytest.mark.parametrize("executable", ["uv", "uv.exe"])
+def test_hook_can_retry_when_it_does_not_create_an_interpreter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, executable: str
+) -> None:
+    contract = _isolated_contract(tmp_path, monkeypatch)
+    command = _managed_command(contract)
+    command[0] = str(tmp_path / executable)
+    context = DependencyContext(mode="isolated")
+    requests: list[CompilerEnvironmentRequest] = []
+
+    def provision(request: CompilerEnvironmentRequest) -> None:
+        requests.append(request)
+        if len(requests) == 2:
+            python = compiler._environment_python(request.environment)
+            python.parent.mkdir(parents=True)
+            python.symlink_to(sys.executable)
+
+    hooks = CompilerHooks(provision_environment=provision)
+    with pytest.raises(ProjectEnvironmentError, match="did not create an executable"):
+        _provision_environment(command, context=context, network_timeout=5, cwd=None, compiler_hooks=hooks)
+    python = _provision_environment(command, context=context, network_timeout=5, cwd=None, compiler_hooks=hooks)
+
+    assert python == compiler._environment_python(requests[1].environment)
+    assert requests[0].environment == requests[1].environment
+
+
+@pytest.mark.parametrize(
+    ("suffix", "validate_target", "cleanup_fails"),
+    [(".vy", False, False), (".vy", True, True), (".vyi", True, False), (".vyi", True, True)],
+)
+def test_provisioning_hook_propagates_unexpected_error_without_caching(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    suffix: str,
+    validate_target: bool,
+    cleanup_fails: bool,
+) -> None:
+    contract = _isolated_contract(tmp_path, monkeypatch, suffix=suffix)
+    failure = OSError("provisioning infrastructure unavailable")
+
+    def provision(request: CompilerEnvironmentRequest) -> None:
+        raise failure
+
+    unlink = Path.unlink
+
+    def unlink_staged_source(path: Path, missing_ok: bool = False) -> None:
+        interface = path.name.startswith("vyupgrade_interface_") and path.suffix == ".vyi"
+        if interface or path.name.startswith(f".{contract.stem}.vyupgrade."):
+            raise PermissionError("could not remove staged source")
+        unlink(path, missing_ok=missing_ok)
+
+    if cleanup_fails:
+        monkeypatch.setattr(Path, "unlink", unlink_staged_source)
+
+    config = Config(paths=(contract,), compiler_hooks=CompilerHooks(provision_environment=provision))
+    with pytest.raises(OSError) as exc_info:
+        if validate_target:
+            compile_target_source(contract, contract.read_text(encoding="utf-8"), config)
+        else:
+            compile_source_file(contract, config, "0.4.1")
+
+    assert exc_info.value is failure
+    assert not compiler._PROVISIONED_ENVIRONMENTS
+    assert not list(tmp_path.glob("vyupgrade_interface_harness_*.vy"))
+
+
+@pytest.mark.parametrize("lock_acquired_at", [12.0, 15.0])
+def test_provisioning_hook_shares_deadline_with_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lock_acquired_at: float
+) -> None:
+    contract = _isolated_contract(tmp_path, monkeypatch)
+    ticks = iter((10.0, lock_acquired_at, 15.0))
+    monkeypatch.setattr(compiler.time, "monotonic", lambda: next(ticks))
+    budgets: list[float] = []
+
+    def provision(request: CompilerEnvironmentRequest) -> None:
+        budgets.append(request.timeout)
+
+    with pytest.raises(ProjectEnvironmentError, match="timed out"):
+        _provision_environment(
+            _managed_command(contract),
+            context=DependencyContext(mode="isolated"),
+            network_timeout=5.0,
+            cwd=None,
+            compiler_hooks=CompilerHooks(provision_environment=provision),
+        )
+
+    assert budgets == ([3.0] if lock_acquired_at == 12.0 else [])
+    assert not compiler._PROVISIONED_ENVIRONMENTS
 
 
 @pytest.mark.parametrize(
@@ -1311,6 +1463,70 @@ def test_adapter_hook_preserves_process_failures(
 
     assert result.failure_origin == origin
     assert not result.compiler_started
+
+
+def test_adapter_hook_preserves_exception_if_result_cleanup_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    contract = tmp_path / "contract.vy"
+    contract.write_text("#pragma version 0.4.3\n")
+    failure = RuntimeError("adapter unavailable")
+    unlink = Path.unlink
+    result_path: Path | None = None
+
+    def run(invocation: CompilerAdapterInvocation) -> subprocess.CompletedProcess[str]:
+        nonlocal result_path
+        result_path = invocation.result_path
+        raise failure
+
+    def unlink_result(path: Path, missing_ok: bool = False) -> None:
+        if path == result_path:
+            raise PermissionError("could not remove adapter result")
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink_result)
+    config = Config(paths=(contract,), source_vyper="vyper", compiler_hooks=CompilerHooks(run_adapter=run))
+
+    with pytest.raises(RuntimeError) as exc_info:
+        compile_source_file(contract, config, "0.4.3")
+
+    assert exc_info.value is failure
+
+
+def test_adapter_cleanup_failure_keeps_completed_compiler_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    contract = tmp_path / "contract.vy"
+    contract.write_text("#pragma version 0.4.3\n")
+    unlink = Path.unlink
+    result_path: Path | None = None
+
+    def run(invocation: CompilerAdapterInvocation) -> subprocess.CompletedProcess[str]:
+        nonlocal result_path
+        result_path = invocation.result_path
+        result_path.write_text(
+            '{"state":"complete","compiler_started":true,"returncode":0,"completion_status":"completed"}'
+        )
+        return subprocess.CompletedProcess(invocation.argv, 0, stdout="", stderr="")
+
+    def unlink_result(path: Path, missing_ok: bool = False) -> None:
+        if path == result_path:
+            raise PermissionError("could not remove adapter result")
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink_result)
+    config = Config(paths=(contract,), source_vyper="vyper", compiler_hooks=CompilerHooks(run_adapter=run))
+
+    try:
+        result = compile_source_file(contract, config, "0.4.3")
+    finally:
+        if result_path is not None:
+            unlink(result_path, missing_ok=True)
+
+    assert result.failure_origin == "adapter"
+    assert result.compiler_started
+    assert result.completion_status == "completed"
+    assert result.exit_status.code == 0
 
 
 def test_explicit_compiler_is_not_provisioned(tmp_path, monkeypatch) -> None:
@@ -5154,14 +5370,19 @@ def test_compile_target_archive_replaces_existing_output(tmp_path: Path, monkeyp
     assert list(tmp_path.glob(".out.vyz.vyupgrade-*")) == []
 
 
+@pytest.mark.parametrize("parent_is_file", [False, True])
 def test_compile_target_archive_cleans_temporary_output_on_failure(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parent_is_file: bool
 ) -> None:
     entry = tmp_path / "main.vy"
     staged = tmp_path / "overlay" / "main.vy"
     staged.parent.mkdir()
     staged.write_text("#pragma version 0.4.3\n")
-    output = tmp_path / "out.vyz"
+    parent = tmp_path
+    if parent_is_file:
+        parent = tmp_path / "file"
+        parent.touch()
+    output = parent / "out.vyz"
     overlay = TargetOverlay(
         staged.parent,
         {entry.resolve(): staged},
@@ -5170,7 +5391,8 @@ def test_compile_target_archive_cleans_temporary_output_on_failure(
     )
 
     def fake_run(command: list[str], *_args, **_kwargs):
-        Path(command[command.index("-o") + 1]).write_bytes(b"partial")
+        if not parent_is_file:
+            Path(command[command.index("-o") + 1]).write_bytes(b"partial")
         return _compiler_process(command, returncode=1, stdout="", stderr="archive failed")
 
     monkeypatch.setattr("vyupgrade.compiler._run_compiler_process", fake_run)
@@ -5184,6 +5406,10 @@ def test_compile_target_archive_cleans_temporary_output_on_failure(
     )
 
     assert result.status == "failed"
+    assert result.compiler_started
+    assert result.validated_sources == (
+        ContentIdentity(str(entry.resolve()), sha256(staged.read_bytes()).hexdigest()),
+    )
     assert result.stderr == "archive failed"
     assert not output.exists()
     assert list(tmp_path.glob(".out.vyz.vyupgrade-*")) == []
