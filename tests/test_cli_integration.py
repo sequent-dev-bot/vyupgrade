@@ -10,7 +10,6 @@ import subprocess
 import tomllib
 import zipfile
 import sys
-from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -24,7 +23,9 @@ from vyupgrade.cli import main
 from vyupgrade.compiler import (
     CompileResult,
     CompilerAdapterInvocation,
+    CompilerEnvironmentRequest,
     CompilerHooks,
+    OverlayLayoutConflictError,
     compare_artifact_details,
     compare_artifacts,
     compile_source_ast,
@@ -1481,6 +1482,20 @@ def balanceOf(owner: address) -> uint256: ...
     }]
 
 
+def test_cli_propagates_provisioning_error_during_target_validation(tmp_path: Path) -> None:
+    interface = tmp_path / "IToken.vyi"
+    interface.write_text("@external\ndef balanceOf(owner: address) -> uint256: ...\n", encoding="utf-8")
+    failure = OverlayLayoutConflictError("callback failed")
+
+    def provision(request: CompilerEnvironmentRequest) -> None:
+        raise failure
+
+    with pytest.raises(OverlayLayoutConflictError) as exc_info:
+        main([str(interface)], compiler_hooks=CompilerHooks(provision_environment=provision))
+
+    assert exc_info.value is failure
+
+
 def test_invalid_standalone_interface_is_not_written(tmp_path: Path) -> None:
     interface = tmp_path / "IBroken.vyi"
     original = "# @version 0.3.10\n@external\ndef broken(: ...\n"
@@ -2344,19 +2359,28 @@ def test_real_cli_compiler_hooks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     environments: list[Path] = []
     invocations: list[CompilerAdapterInvocation] = []
 
-    def provision(environment: Path, steps: list[list[str]]) -> Iterator[list[str]]:
-        environments.append(environment)
-        for step in steps:
-            if step[1:3] == ["pip", "install"]:
-                assert (environment / "pyvenv.cfg").is_file()
-                yield [*step, "--no-build"]
-            else:
-                yield step
-        yield [
-            sys.executable, "-I", "-c",
-            "from pathlib import Path; import sys; Path(sys.argv[1]).touch()",
-            str(environment / "checked"),
-        ]
+    def provision(request: CompilerEnvironmentRequest) -> None:
+        assert request.project is None
+        assert request.python == "3.11"
+        assert request.overlay_requirements == ("vyper==0.4.3",)
+        subprocess.run(
+            [request.uv, "venv", "--no-project", "--python", request.python, str(request.environment)],
+            cwd=request.cwd,
+            timeout=request.timeout,
+            check=True,
+        )
+        python = request.environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        subprocess.run(
+            [
+                request.uv, "pip", "install", "--no-build", "--python", str(python),
+                *request.overlay_requirements,
+            ],
+            cwd=request.cwd,
+            timeout=request.timeout,
+            check=True,
+        )
+        (request.environment / "checked").touch()
+        environments.append(request.environment)
 
     def run(invocation: CompilerAdapterInvocation) -> subprocess.CompletedProcess[str]:
         invocations.append(invocation)
@@ -2373,7 +2397,7 @@ def test_real_cli_compiler_hooks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     class ValueEqualHooks(CompilerHooks):
         pass
 
-    hooks = ValueEqualHooks(provisioning_steps=provision, run_adapter=run)
+    hooks = ValueEqualHooks(provision_environment=provision, run_adapter=run)
     assert main(
         [
             str(contract), "--include-dependencies", "--closure-archive", str(archive),
