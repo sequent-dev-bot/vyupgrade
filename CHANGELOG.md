@@ -60,6 +60,9 @@
   Projects that pin `vyper==0.5.0b3` no longer fail the source compile with a
   compiler coherence error, and sources whose pragma requires `0.5.0b3`, such as
   `~=0.5.0b3`, are no longer reported as unsupported.
+- Require explicit migration paths when passing multiple directories to
+  `--compiler-search-paths`. Set multiple search paths in `[tool.vyupgrade]`
+  when using configured migration paths.
 
 ## 0.11.0 - 2026-11-18
 

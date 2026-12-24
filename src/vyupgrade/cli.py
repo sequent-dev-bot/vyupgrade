@@ -38,6 +38,15 @@ def main(
     argv: list[str] | None = None, *, compiler_hooks: compiler.CompilerHooks | None = None
 ) -> int:
     args = _parser().parse_args(argv)
+    if not args.paths and any(len(group) > 1 for group in args.compiler_search_paths):
+        print(
+            "ambiguous --compiler-search-paths: put migration paths before the option or after "
+            "'--'. To use configured migration paths with multiple search paths, set "
+            "compiler-search-paths in [tool.vyupgrade].",
+            file=sys.stderr,
+        )
+        return 4
+    compiler_search_paths = args.compiler_search_paths[-1] if args.compiler_search_paths else []
     try:
         pyproject = load_project_config(
             Path(args.config) if args.config else Path("pyproject.toml"),
@@ -92,7 +101,7 @@ def main(
         source_python=args.source_python or pyproject.source_python,
         target_python=args.target_python or pyproject.target_python,
         compiler_search_paths=tuple(
-            Path(path) for path in (args.compiler_search_paths or pyproject.compiler_search_paths)
+            Path(path) for path in (compiler_search_paths or pyproject.compiler_search_paths)
         ),
         compiler_timeout=compiler_timeout,
         compiler_workers=args.compiler_workers,
@@ -361,7 +370,14 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--target-vyper")
     parser.add_argument("--source-python")
     parser.add_argument("--target-python")
-    parser.add_argument("--compiler-search-paths", nargs="*", default=[])
+    parser.add_argument(
+        "--compiler-search-paths",
+        action="append",
+        nargs="*",
+        default=[],
+        metavar="DIR",
+        help="extra compiler import directories; put migration paths before this option or after --",
+    )
     parser.add_argument(
         "--compiler-workers",
         type=int,
