@@ -4,7 +4,6 @@ import ast
 import re
 import tokenize
 from collections.abc import Iterator
-from itertools import pairwise
 
 from ..analysis import SourceFacts
 from ..ast_facts import CompilerSource, iter_nodes, node_span, root_ast
@@ -797,7 +796,7 @@ def _natspec_docstrings(source: str) -> Iterator[list[tokenize.TokenInfo]]:
             end -= 1
         literals = suite[start:end]
         if literals and all(
-            token.type == tokenize.STRING and token.string[0] in "\"'rRuU"
+            token.type == tokenize.STRING and token.string.lstrip("rRuU").startswith(('"', "'"))
             for token in literals
         ):
             yield literals
@@ -806,19 +805,10 @@ def _natspec_docstrings(source: str) -> Iterator[list[tokenize.TokenInfo]]:
 def _natspec_strictness(rule_context: RuleContext) -> tuple[str, list[Fix], list[Diagnostic]]:
     source = rule_context.source
     facts = rule_context.facts
-    lines = [
-        source[start:end]
-        for start, end in pairwise([*rule_context.line_offsets, len(source)])
-    ]
-    docstring_ends = {
-        token.start: docstring[-1].end[0]
-        for docstring in _natspec_docstrings(source)
-        for token in docstring
-    }
+    lines = source.splitlines(keepends=True)
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
     in_docstring = False
-    docstring_end = 0
     quote = ""
     doc_function_start: int | None = None
     seen_singleton_natspec_fields: set[str] = set()
@@ -827,18 +817,13 @@ def _natspec_strictness(rule_context: RuleContext) -> tuple[str, list[Fix], list
     for line_no, raw_line in enumerate(lines, start=1):
         line = raw_line.rstrip("\n")
         stripped = line.lstrip()
-        if not in_docstring or line_no > docstring_end:
-            in_docstring = False
-            start = line_no, len(line) - len(stripped)
-            if start in docstring_ends and stripped.startswith(('"""', "'''")):
-                docstring_end = docstring_ends[start]
+        if not in_docstring:
+            if stripped.startswith(('"""', "'''")):
                 quote = stripped[:3]
                 in_docstring = True
                 doc_function_start = _function_start_at_line(facts, line_no)
                 seen_singleton_natspec_fields = set()
-                reserved_natspec_tags = _natspec_tags_until_close(
-                    lines, line_no, docstring_end, quote
-                )
+                reserved_natspec_tags = _natspec_tags_until_close(lines, line_no, quote)
                 if stripped.count(quote) >= 2:
                     in_docstring = False
                     doc_function_start = None
@@ -906,7 +891,21 @@ def _natspec_strictness(rule_context: RuleContext) -> tuple[str, list[Fix], list
             edits.append(TextEdit(offset, offset + len(line), replacement))
             fixes.append(Fix("VY058", line_no, "updated NatSpec tag syntax", line, replacement))
         offset += len(raw_line)
-    return apply_edits(source, edits), fixes, []
+    # The line scan can mistake a runtime string for a docstring.
+    offsets = rule_context.line_offsets
+    docstring_rows = {
+        offsets[index]
+        for docstring in _natspec_docstrings(source)
+        for literal in docstring
+        for index in range(literal.start[0], literal.end[0])
+    }
+    docstring_edits: list[TextEdit] = []
+    docstring_fixes: list[Fix] = []
+    for edit, fix in zip(edits, fixes, strict=True):
+        if edit.start in docstring_rows:
+            docstring_edits.append(edit)
+            docstring_fixes.append(fix)
+    return apply_edits(source, docstring_edits), docstring_fixes, []
 
 
 _SINGLETON_NATSPEC_FIELDS = frozenset({"author", "title", "notice", "dev", "license"})
@@ -920,11 +919,9 @@ def _natspec_singleton_tag(line: str) -> str | None:
     return tag if tag in _SINGLETON_NATSPEC_FIELDS else None
 
 
-def _natspec_tags_until_close(
-    lines: list[str], start: int, end: int, quote: str
-) -> set[str]:
+def _natspec_tags_until_close(lines: list[str], start: int, quote: str) -> set[str]:
     tags: set[str] = set()
-    for raw_line in lines[start:end]:
+    for raw_line in lines[start:]:
         stripped = raw_line.lstrip()
         if stripped.startswith(quote):
             break
