@@ -893,16 +893,18 @@ def _natspec_strictness(rule_context: RuleContext) -> tuple[str, list[Fix], list
         offset += len(raw_line)
     # The line scan can mistake a runtime string for a docstring.
     offsets = rule_context.line_offsets
-    docstring_rows = {
-        offsets[index]
+    docstring_spans = [
+        (
+            offsets[literal.start[0] - 1] + literal.start[1],
+            offsets[literal.end[0] - 1] + literal.end[1],
+        )
         for docstring in _natspec_docstrings(source)
         for literal in docstring
-        for index in range(literal.start[0], literal.end[0])
-    }
+    ]
     docstring_edits: list[TextEdit] = []
     docstring_fixes: list[Fix] = []
     for edit, fix in zip(edits, fixes, strict=True):
-        if edit.start in docstring_rows:
+        if any(start <= edit.start < end for start, end in docstring_spans):
             docstring_edits.append(edit)
             docstring_fixes.append(fix)
     return apply_edits(source, docstring_edits), docstring_fixes, []

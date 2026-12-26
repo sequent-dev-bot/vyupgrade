@@ -188,6 +188,40 @@ def name() -> String[64]:
     assert result.source == source.replace("#pragma version 0.3.10", "#pragma version 0.4.3")
 
 
+@pytest.mark.parametrize("separator", ["\f", "\v", "\x85"])
+def test_natspec_strictness_rewrites_tag_after_separator(config, separator: str) -> None:
+    source = f'''#pragma version 0.3.10
+@external
+def name() -> String[64]:
+    """
+{separator}    @fork shanghai
+    """
+    return "x"
+'''
+
+    result = apply_rules(source, config(target_version="0.4.3"))
+
+    expected = source.replace("#pragma version 0.3.10", "#pragma version 0.4.3")
+    assert result.source == expected.replace("@fork shanghai", "@custom:fork shanghai")
+
+
+def test_natspec_strictness_only_rewrites_docstring_before_return(config) -> None:
+    source = '''#pragma version 0.3.10
+@external
+def name() -> String[64]:
+    """
+    @fork shanghai"""
+    return ("""
+        @fork shanghai
+    """)
+'''
+
+    result = apply_rules(source, config(target_version="0.4.3"))
+
+    expected = source.replace("#pragma version 0.3.10", "#pragma version 0.4.3")
+    assert result.source == expected.replace("@fork shanghai", "@custom:fork shanghai", 1)
+
+
 def test_natspec_strictness_customizes_duplicate_singleton_fields(config) -> None:
     source = '''# @version 0.3.10
 """
