@@ -760,95 +760,85 @@ def _reserved_local_names(rule_context: RuleContext) -> tuple[str, list[Fix], li
     return apply_edits(source, edits), fixes, []
 
 
+def _natspec_docstrings(source: str) -> Iterator[list[tokenize.TokenInfo]]:
+    first_statement = True
+    after_function_header = False
+    for statement in logical_statement_tokens(source):
+        first, last = statement[0], statement[-1]
+        in_docstring_position = first_statement or (after_function_header and first.start[1] > 0)
+        first_statement = False
+        after_function_header = first.string == "def" and first.start[1] == 0 and last.string == ":"
+        if not in_docstring_position:
+            continue
+
+        start, end = 0, len(statement)
+        while start < end and statement[start].string == "(" and statement[end - 1].string == ")":
+            start += 1
+            end -= 1
+        literals = statement[start:end]
+        if literals and all(
+            token.type == tokenize.STRING and token.string[0] in "\"'rRuU"
+            for token in literals
+        ):
+            yield literals
+
+
 def _natspec_strictness(rule_context: RuleContext) -> tuple[str, list[Fix], list[Diagnostic]]:
     source = rule_context.source
     facts = rule_context.facts
-    lines = source.splitlines(keepends=True)
+    offsets = rule_context.line_offsets
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
-    in_docstring = False
-    quote = ""
-    doc_function_start: int | None = None
-    seen_singleton_natspec_fields: set[str] = set()
-    reserved_natspec_tags: set[str] = set()
-    offset = 0
-    for line_no, raw_line in enumerate(lines, start=1):
-        line = raw_line.rstrip("\n")
-        stripped = line.lstrip()
-        if not in_docstring:
-            if stripped.startswith(('"""', "'''")):
-                quote = stripped[:3]
-                in_docstring = True
-                doc_function_start = _function_start_at_line(facts, line_no)
-                seen_singleton_natspec_fields = set()
-                reserved_natspec_tags = _natspec_tags_until_close(lines, line_no, quote)
-                if stripped.count(quote) >= 2:
-                    in_docstring = False
-                    doc_function_start = None
-                    seen_singleton_natspec_fields = set()
-                    reserved_natspec_tags = set()
-            offset += len(raw_line)
-            continue
+    for docstring in _natspec_docstrings(source):
+        function_start = _function_start_at_line(facts, docstring[0].start[0])
+        params = _function_param_names_at_start(facts, function_start)
+        seen_singleton_natspec_fields: set[str] = set()
+        reserved_natspec_tags: set[str] = set()
+        line_ends: dict[int, int] = {}
+        for token in docstring:
+            if not token.string.lstrip("rRuU").startswith(('"""', "'''")):
+                continue
+            for line_no in range(token.start[0] + 1, token.end[0] + 1):
+                start = offsets[line_no - 1]
+                end = (
+                    start + token.end[1] - 3
+                    if line_no == token.end[0]
+                    else offsets[line_no]
+                )
+                line_ends[line_no] = end
+                match = re.match(r"^\s*@(\S+)", source[start:end])
+                if match is not None:
+                    reserved_natspec_tags.add(match.group(1))
 
-        if stripped.startswith(quote):
-            in_docstring = False
-            doc_function_start = None
-            seen_singleton_natspec_fields = set()
-            reserved_natspec_tags = set()
-            offset += len(raw_line)
-            continue
-
-        singleton_tag = _natspec_singleton_tag(line)
-        if singleton_tag is not None and singleton_tag in seen_singleton_natspec_fields:
-            replacement = _duplicate_natspec_line_replacement(
-                line,
-                singleton_tag,
-                reserved_natspec_tags,
-            )
-            if replacement is None:
-                edits.append(TextEdit(offset, offset + len(raw_line), ""))
-                fixes.append(
-                    Fix(
-                        "VY058",
-                        line_no,
-                        "removed duplicate NatSpec field",
-                        line,
-                        "",
-                    )
+        for line_no, end in line_ends.items():
+            start = offsets[line_no - 1]
+            line = source[start:end].rstrip("\r\n")
+            singleton_tag = _natspec_singleton_tag(line)
+            if singleton_tag is not None and singleton_tag in seen_singleton_natspec_fields:
+                replacement = _duplicate_natspec_line_replacement(
+                    line, singleton_tag, reserved_natspec_tags
+                )
+                message = (
+                    "removed duplicate NatSpec field"
+                    if replacement is None
+                    else "rewrote duplicate NatSpec field as custom tag"
                 )
             else:
-                edits.append(TextEdit(offset, offset + len(line), replacement))
-                fixes.append(
-                    Fix(
-                        "VY058",
-                        line_no,
-                        "rewrote duplicate NatSpec field as custom tag",
-                        line,
-                        replacement,
-                    )
+                if singleton_tag is not None:
+                    seen_singleton_natspec_fields.add(singleton_tag)
+                replacement = _natspec_line_replacement(line, params)
+                message = (
+                    "removed NatSpec line for unknown function parameter"
+                    if replacement is None
+                    else "updated NatSpec tag syntax"
                 )
-            offset += len(raw_line)
-            continue
-        if singleton_tag is not None:
-            seen_singleton_natspec_fields.add(singleton_tag)
-
-        params = _function_param_names_at_start(facts, doc_function_start)
-        replacement = _natspec_line_replacement(line, params)
-        if replacement is None:
-            edits.append(TextEdit(offset, offset + len(raw_line), ""))
-            fixes.append(
-                Fix(
-                    "VY058",
-                    line_no,
-                    "removed NatSpec line for unknown function parameter",
-                    line,
-                    "",
-                )
-            )
-        elif replacement != line:
-            edits.append(TextEdit(offset, offset + len(line), replacement))
-            fixes.append(Fix("VY058", line_no, "updated NatSpec tag syntax", line, replacement))
-        offset += len(raw_line)
+            if replacement is None:
+                edits.append(TextEdit(start, end, ""))
+            elif replacement != line:
+                edits.append(TextEdit(start, start + len(line), replacement))
+            else:
+                continue
+            fixes.append(Fix("VY058", line_no, message, line, replacement or ""))
     return apply_edits(source, edits), fixes, []
 
 
@@ -861,18 +851,6 @@ def _natspec_singleton_tag(line: str) -> str | None:
         return None
     tag = match.group(1)
     return tag if tag in _SINGLETON_NATSPEC_FIELDS else None
-
-
-def _natspec_tags_until_close(lines: list[str], start: int, quote: str) -> set[str]:
-    tags: set[str] = set()
-    for raw_line in lines[start:]:
-        stripped = raw_line.lstrip()
-        if stripped.startswith(quote):
-            break
-        match = re.match(r"^\s*@(\S+)", raw_line)
-        if match is not None:
-            tags.add(match.group(1))
-    return tags
 
 
 def _next_custom_natspec_tag(tag: str, reserved: set[str]) -> str:
