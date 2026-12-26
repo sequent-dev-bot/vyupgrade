@@ -4,6 +4,7 @@ import ast
 import re
 import tokenize
 from collections.abc import Iterator
+from itertools import pairwise
 
 from ..analysis import SourceFacts
 from ..ast_facts import CompilerSource, iter_nodes, node_span, root_ast
@@ -813,7 +814,11 @@ def _natspec_strictness(rule_context: RuleContext) -> tuple[str, list[Fix], list
         params = _function_param_names_at_start(facts, function_start)
         seen_singleton_natspec_fields: set[str] = set()
         reserved_natspec_tags: set[str] = set()
-        continued_lines = {token.end[0] for token in docstring[:-1]}
+        continued_lines = {
+            previous.end[0]
+            for previous, following in pairwise(docstring)
+            if not re.match(r"""[rRuU]?(?:"{3}|'{3})[\r\n]""", following.string)
+        }
         line_ends: dict[int, int] = {}
         for token in docstring:
             if not token.string.lstrip("rRuU").startswith(('"""', "'''")):
