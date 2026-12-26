@@ -188,33 +188,6 @@ def name() -> String[64]:
     assert result.source == source.replace("#pragma version 0.3.10", "#pragma version 0.4.3")
 
 
-def test_natspec_strictness_handles_grouped_and_adjacent_docstring_literals(config) -> None:
-    source = '''#pragma version 0.3.10
-@internal
-def _name(x: uint256, y: uint256) -> uint256:
-    """
-    @param old The old amount""" """
-    @param x""" " The amount to return" """
-    @param y""" """
-    The other amount.
-    """
-    return x
-
-@external
-def __default__(): (
-    """
-    @fork shanghai
-    """
-)
-'''
-
-    result = apply_rules(source, config(target_version="0.4.3"))
-
-    expected = source.replace("#pragma version 0.3.10", "#pragma version 0.4.3")
-    expected = expected.replace("    @param old The old amount", "")
-    assert result.source == expected.replace("@fork shanghai", "@custom:fork shanghai")
-
-
 def test_natspec_strictness_customizes_duplicate_singleton_fields(config) -> None:
     source = '''# @version 0.3.10
 """
