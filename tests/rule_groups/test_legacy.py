@@ -191,10 +191,13 @@ def name() -> String[64]:
 def test_natspec_strictness_handles_grouped_and_adjacent_docstring_literals(config) -> None:
     source = '''#pragma version 0.3.10
 @internal
-def _name(x: uint256) -> uint256:
+def _name(x: uint256, y: uint256) -> uint256:
     """
     @param old The old amount""" """
-    @param x""" " The amount to return"
+    @param x""" " The amount to return" """
+    @param y""" """
+    The other amount.
+    """
     return x
 
 @external

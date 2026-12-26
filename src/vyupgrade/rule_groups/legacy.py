@@ -814,10 +814,10 @@ def _natspec_strictness(rule_context: RuleContext) -> tuple[str, list[Fix], list
         params = _function_param_names_at_start(facts, function_start)
         seen_singleton_natspec_fields: set[str] = set()
         reserved_natspec_tags: set[str] = set()
-        continued_lines = {
-            previous.end[0]
+        adjacent_literals = {
+            previous.end[0]: following.string
             for previous, following in pairwise(docstring)
-            if not re.match(r"""[rRuU]?(?:"{3}|'{3})[\r\n]""", following.string)
+            if previous.start[0] < previous.end[0]
         }
         line_ends: dict[int, int] = {}
         for token in docstring:
@@ -838,11 +838,14 @@ def _natspec_strictness(rule_context: RuleContext) -> tuple[str, list[Fix], list
         for line_no, end in line_ends.items():
             start = offsets[line_no - 1]
             line = source[start:end].rstrip("\r\n")
+            adjacent_literal = adjacent_literals.get(line_no)
             singleton_tag = _natspec_singleton_tag(line)
             if singleton_tag is not None and singleton_tag in seen_singleton_natspec_fields:
                 replacement = _duplicate_natspec_line_replacement(
                     line, singleton_tag, reserved_natspec_tags
                 )
+                if replacement is None and adjacent_literal is not None:
+                    continue
                 message = (
                     "removed duplicate NatSpec field"
                     if replacement is None
@@ -851,16 +854,15 @@ def _natspec_strictness(rule_context: RuleContext) -> tuple[str, list[Fix], list
             else:
                 if singleton_tag is not None:
                     seen_singleton_natspec_fields.add(singleton_tag)
-                replacement = _natspec_line_replacement(line, params)
+                replacement = _natspec_line_replacement(
+                    line, params, adjacent_literal=adjacent_literal
+                )
                 message = (
                     "removed NatSpec line for unknown function parameter"
                     if replacement is None
                     else "updated NatSpec tag syntax"
                 )
             if replacement is None:
-                # An adjacent literal may finish the tag's description.
-                if line_no in continued_lines:
-                    continue
                 edits.append(TextEdit(start, end, ""))
             elif replacement != line:
                 edits.append(TextEdit(start, start + len(line), replacement))
@@ -913,14 +915,24 @@ def _function_param_names_at_start(facts: SourceFacts, start: int | None) -> set
     return set(facts.function_params.get(name, {}))
 
 
-def _natspec_line_replacement(line: str, params: set[str] | None) -> str | None:
+def _natspec_line_replacement(
+    line: str, params: set[str] | None, *, adjacent_literal: str | None
+) -> str | None:
     param_match = re.match(r"^(\s*)@param\s+([A-Za-z_][A-Za-z0-9_]*)(:)?(\s+.*)?$", line)
     if param_match is not None and params is not None:
         name = param_match.group(2)
-        if name not in params or not (param_match.group(4) or "").strip():
+        description = param_match.group(4) or ""
+        if name not in params:
+            # Without a newline, the adjacent literal may finish the parameter name.
+            if adjacent_literal is not None and not re.match(
+                r"""[rRuU]?(?:"{3}|'{3})[\r\n]""", adjacent_literal
+            ):
+                return line
             return None
+        if not description.strip():
+            return line if adjacent_literal is not None else None
         if param_match.group(3):
-            return f"{param_match.group(1)}@param {name}{param_match.group(4) or ''}"
+            return f"{param_match.group(1)}@param {name}{description}"
         return line
     fork_match = re.match(r"^(\s*)@fork(\s+.*)?$", line)
     if fork_match is not None:
