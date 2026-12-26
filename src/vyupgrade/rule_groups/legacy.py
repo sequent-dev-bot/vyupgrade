@@ -760,22 +760,41 @@ def _reserved_local_names(rule_context: RuleContext) -> tuple[str, list[Fix], li
     return apply_edits(source, edits), fixes, []
 
 
+def _function_suite(tokens: list[tokenize.TokenInfo]) -> list[tokenize.TokenInfo] | None:
+    depth = 0
+    for index, token in enumerate(tokens):
+        if token.string in {"(", "[", "{"}:
+            depth += 1
+        elif token.string in {")", "]", "}"}:
+            depth -= 1
+        elif token.string == ":" and depth == 0:
+            return tokens[index + 1 :]
+    return None
+
+
 def _natspec_docstrings(source: str) -> Iterator[list[tokenize.TokenInfo]]:
     first_statement = True
     after_function_header = False
     for statement in logical_statement_tokens(source):
-        first, last = statement[0], statement[-1]
+        first = statement[0]
         in_docstring_position = first_statement or (after_function_header and first.start[1] > 0)
         first_statement = False
-        after_function_header = first.string == "def" and first.start[1] == 0 and last.string == ":"
-        if not in_docstring_position:
+        after_function_header = False
+        if first.string == "def" and first.start[1] == 0:
+            suite = _function_suite(statement)
+            if suite is None:
+                continue
+            after_function_header = not suite
+        elif in_docstring_position:
+            suite = statement
+        else:
             continue
 
-        start, end = 0, len(statement)
-        while start < end and statement[start].string == "(" and statement[end - 1].string == ")":
+        start, end = 0, len(suite)
+        while start < end and suite[start].string == "(" and suite[end - 1].string == ")":
             start += 1
             end -= 1
-        literals = statement[start:end]
+        literals = suite[start:end]
         if literals and all(
             token.type == tokenize.STRING and token.string[0] in "\"'rRuU"
             for token in literals
@@ -794,6 +813,7 @@ def _natspec_strictness(rule_context: RuleContext) -> tuple[str, list[Fix], list
         params = _function_param_names_at_start(facts, function_start)
         seen_singleton_natspec_fields: set[str] = set()
         reserved_natspec_tags: set[str] = set()
+        continued_lines = {token.end[0] for token in docstring[:-1]}
         line_ends: dict[int, int] = {}
         for token in docstring:
             if not token.string.lstrip("rRuU").startswith(('"""', "'''")):
@@ -833,6 +853,9 @@ def _natspec_strictness(rule_context: RuleContext) -> tuple[str, list[Fix], list
                     else "updated NatSpec tag syntax"
                 )
             if replacement is None:
+                # An adjacent literal may finish the tag's description.
+                if line_no in continued_lines:
+                    continue
                 edits.append(TextEdit(start, end, ""))
             elif replacement != line:
                 edits.append(TextEdit(start, start + len(line), replacement))
