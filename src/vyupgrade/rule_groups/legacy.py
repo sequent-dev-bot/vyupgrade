@@ -772,11 +772,16 @@ def _natspec_strictness(rule_context: RuleContext) -> tuple[str, list[Fix], list
     seen_singleton_natspec_fields: set[str] = set()
     reserved_natspec_tags: set[str] = set()
     offset = 0
+    bracket_depth = 0
     for line_no, raw_line in enumerate(lines, start=1):
         line = raw_line.rstrip("\n")
         stripped = line.lstrip()
         if not in_docstring:
-            if stripped.startswith(('"""', "'''")):
+            depth_at_line = bracket_depth
+            for index in range(offset, offset + len(raw_line)):
+                if rule_context.code_mask[index]:
+                    bracket_depth += (source[index] in "([{") - (source[index] in ")]}")
+            if depth_at_line == 0 and stripped.startswith(('"""', "'''")):
                 quote = stripped[:3]
                 in_docstring = True
                 doc_function_start = _function_start_at_line(facts, line_no)

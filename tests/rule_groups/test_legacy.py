@@ -172,6 +172,37 @@ def createMotion(
     assert any(fix.rule == "VY058" for fix in result.fixes)
 
 
+def test_natspec_strictness_preserves_returned_string(config) -> None:
+    source = '''#pragma version 0.3.10
+@external
+def name() -> String[64]:
+    return (
+        """
+        @fork shanghai
+        """
+    )
+'''
+
+    result = apply_rules(source, config(target_version="0.4.3"))
+
+    assert result.source == source.replace("#pragma version 0.3.10", "#pragma version 0.4.3")
+
+
+def test_natspec_strictness_rewrites_function_docstring(config) -> None:
+    source = '''#pragma version 0.3.10
+@external
+def name() -> String[64]:
+    """
+    @fork shanghai
+    """
+    return "x"
+'''
+
+    result = apply_rules(source, config(target_version="0.4.3"))
+
+    assert "@custom:fork shanghai" in result.source
+
+
 def test_natspec_strictness_customizes_duplicate_singleton_fields(config) -> None:
     source = '''# @version 0.3.10
 """
