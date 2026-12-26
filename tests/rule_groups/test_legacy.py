@@ -222,6 +222,34 @@ def name() -> String[64]:
     assert result.source == expected.replace("@fork shanghai", "@custom:fork shanghai", 1)
 
 
+def test_natspec_strictness_rewrites_module_docstring_after_bom(config) -> None:
+    source = '''\ufeff# SPDX-License-Identifier: MIT
+# @version 0.3.10
+"""
+@fork shanghai
+"""
+'''
+
+    result = apply_rules(source, config(target_version="0.4.3"))
+
+    assert "@custom:fork shanghai" in result.source
+
+
+def test_natspec_strictness_rewrites_inline_interface_method_docstring(config) -> None:
+    source = '''#pragma version 0.3.10
+interface Token:
+    def name() -> String[64]:
+        """
+        @fork shanghai
+        """
+        view
+'''
+
+    result = apply_rules(source, config(target_version="0.4.3"))
+
+    assert "@custom:fork shanghai" in result.source
+
+
 def test_natspec_strictness_customizes_duplicate_singleton_fields(config) -> None:
     source = '''# @version 0.3.10
 """

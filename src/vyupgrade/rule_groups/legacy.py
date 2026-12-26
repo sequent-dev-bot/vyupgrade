@@ -775,12 +775,17 @@ def _function_suite(tokens: list[tokenize.TokenInfo]) -> list[tokenize.TokenInfo
 def _natspec_docstrings(source: str) -> Iterator[list[tokenize.TokenInfo]]:
     first_statement = True
     after_function_header = False
-    for statement in logical_statement_tokens(source):
+    for tokens in logical_statement_tokens(source):
+        statement = tokens
+        if statement[0].start == (1, 0) and statement[0].string == "\ufeff":
+            statement = statement[1:]
+            if not statement:
+                continue
         first = statement[0]
         in_docstring_position = first_statement or (after_function_header and first.start[1] > 0)
         first_statement = False
         after_function_header = False
-        if first.string == "def" and first.start[1] == 0:
+        if first.string == "def":
             suite = _function_suite(statement)
             if suite is None:
                 continue
