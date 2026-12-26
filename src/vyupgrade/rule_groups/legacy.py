@@ -784,7 +784,7 @@ def _natspec_strictness(rule_context: RuleContext) -> tuple[str, list[Fix], list
                 continue
             if bracket_depth == 0 and source[index] in "([{":
                 previous = index - 1
-                while previous >= 0 and source[previous] in " \t":
+                while previous >= 0 and source[previous] in " \t\f\ufeff":
                     previous -= 1
                 bracket_starts_statement = previous < 0 or source[previous] in "\r\n:;"
             bracket_depth += (source[index] in "([{") - (source[index] in ")]}")

@@ -199,6 +199,11 @@ def name() -> String[64]:
         @fork shanghai
         """
     )''',
+        '''\f    (
+        """
+        @fork shanghai
+        """
+    )''',
     ],
 )
 def test_natspec_strictness_rewrites_function_docstring(config, docstring: str) -> None:
@@ -208,6 +213,20 @@ def name() -> String[64]:
 {docstring}
     return "x"
 """
+
+    result = apply_rules(source, config(target_version="0.4.3"))
+
+    assert "@custom:fork shanghai" in result.source
+
+
+def test_natspec_strictness_rewrites_grouped_module_docstring_after_bom(config) -> None:
+    source = '''\ufeff(
+    """
+    @fork shanghai
+    """
+)
+#pragma version 0.3.10
+'''
 
     result = apply_rules(source, config(target_version="0.4.3"))
 
