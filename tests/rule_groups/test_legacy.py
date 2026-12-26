@@ -188,15 +188,26 @@ def name() -> String[64]:
     assert result.source == source.replace("#pragma version 0.3.10", "#pragma version 0.4.3")
 
 
-def test_natspec_strictness_rewrites_function_docstring(config) -> None:
-    source = '''#pragma version 0.3.10
+@pytest.mark.parametrize(
+    "docstring",
+    [
+        '''    """
+    @fork shanghai
+    """''',
+        '''    (
+        """
+        @fork shanghai
+        """
+    )''',
+    ],
+)
+def test_natspec_strictness_rewrites_function_docstring(config, docstring: str) -> None:
+    source = f"""#pragma version 0.3.10
 @external
 def name() -> String[64]:
-    """
-    @fork shanghai
-    """
+{docstring}
     return "x"
-'''
+"""
 
     result = apply_rules(source, config(target_version="0.4.3"))
 
