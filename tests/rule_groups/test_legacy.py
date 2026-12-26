@@ -172,6 +172,24 @@ def createMotion(
     assert any(fix.rule == "VY058" for fix in result.fixes)
 
 
+def test_natspec_strictness_preserves_quotes_after_stale_param(config) -> None:
+    source = '''#pragma version 0.3.10
+@external
+def identity(x: uint256) -> uint256:
+    """
+    @notice Return the amount.
+    @param old obsolete"""  # keep
+    return x
+'''
+
+    result = apply_rules(source, config(target_version="0.4.3"))
+
+    expected = source.replace("#pragma version 0.3.10", "#pragma version 0.4.3")
+    assert result.source == expected.replace("@param old obsolete", "")
+    fixes = [fix for fix in result.fixes if fix.rule == "VY058"]
+    assert [(fix.before, fix.after) for fix in fixes] == [("@param old obsolete", "")]
+
+
 def test_natspec_strictness_preserves_returned_string(config) -> None:
     source = '''#pragma version 0.3.10
 @external

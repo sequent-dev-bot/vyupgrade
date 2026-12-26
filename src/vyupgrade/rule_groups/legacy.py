@@ -4,6 +4,7 @@ import ast
 import re
 import tokenize
 from collections.abc import Iterator
+from dataclasses import replace
 
 from ..analysis import SourceFacts
 from ..ast_facts import CompilerSource, iter_nodes, node_span, root_ast
@@ -898,18 +899,30 @@ def _natspec_strictness(rule_context: RuleContext) -> tuple[str, list[Fix], list
         offset += len(raw_line)
     # The line scan can mistake a runtime string for a docstring.
     offsets = rule_context.line_offsets
-    docstring_spans = [
-        (
-            offsets[literal.start[0] - 1] + literal.start[1],
-            offsets[literal.end[0] - 1] + literal.end[1],
-        )
-        for docstring in _natspec_docstrings(source)
-        for literal in docstring
-    ]
+    docstring_spans: list[tuple[int, int]] = []
+    closing_quotes: dict[int, int] = {}
+    for docstring in _natspec_docstrings(source):
+        for literal in docstring:
+            start = offsets[literal.start[0] - 1] + literal.start[1]
+            end = offsets[literal.end[0] - 1] + literal.end[1]
+            docstring_spans.append((start, end))
+            if literal is docstring[-1]:
+                quote_width = 3 if literal.string.lstrip("rRuU").startswith(('"""', "'''")) else 1
+                closing_quotes[end] = end - quote_width
     docstring_edits: list[TextEdit] = []
     docstring_fixes: list[Fix] = []
     for edit, fix in zip(edits, fixes, strict=True):
-        if any(start <= edit.start < end for start, end in docstring_spans):
+        literal_end = next((end for start, end in docstring_spans if start <= edit.start < end), None)
+        if literal_end is None:
+            continue
+        content_end = closing_quotes.get(literal_end)
+        if not edit.replacement and content_end is not None and edit.end > content_end:
+            before = source[edit.start:content_end]
+            tag = before.lstrip()
+            tag_start = content_end - len(tag)
+            docstring_edits.append(TextEdit(tag_start, content_end, ""))
+            docstring_fixes.append(replace(fix, before=tag))
+        else:
             docstring_edits.append(edit)
             docstring_fixes.append(fix)
     return apply_edits(source, docstring_edits), docstring_fixes, []
