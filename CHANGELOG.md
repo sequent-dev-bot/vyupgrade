@@ -63,6 +63,8 @@
 - Require explicit migration paths when passing multiple directories to
   `--compiler-search-paths`. Set multiple search paths in `[tool.vyupgrade]`
   when using configured migration paths.
+- JSON reports list each error a managed compiler from Vyper 0.2 on raised in
+  `compiler_output.errors`, with its exception type and message.
 
 ## 0.11.0 - 2026-11-18
 
