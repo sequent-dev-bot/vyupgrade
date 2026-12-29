@@ -69,17 +69,34 @@ def ignored_external_call_results(
     return apply_edits(source, edits), fixes, []
 
 
-def _call_keywords(context: RuleContext) -> Iterator[tuple[int, int, str]]:
+def _call_keywords(
+    context: RuleContext, *, include_wrapped: bool = False
+) -> Iterator[tuple[int, int, str, int | None]]:
     offsets = context.line_offsets
-    for statement in logical_statement_tokens(context.source):
+    source = context.source
+    for statement in logical_statement_tokens(source):
         for index, token in enumerate(statement[:-1]):
             if token.string not in {"extcall", "staticcall"}:
                 continue
             if index and statement[index - 1].string == ".":
                 continue
             row, column = token.start
+            keyword = offsets[row - 1] + column
             receiver_row, receiver_column = statement[index + 1].start
-            yield offsets[row - 1] + column, offsets[receiver_row - 1] + receiver_column, token.string
+            receiver = offsets[receiver_row - 1] + receiver_column
+            yield keyword, receiver, token.string, None
+            if not include_wrapped or source[receiver] != "(":
+                continue
+
+            starts = [offsets[row - 1] + column for row, column in (t.start for t in statement)]
+            close = find_matching(source, receiver)
+            if close not in starts:
+                continue
+            left, right = index + 1, starts.index(close)
+            while left + 1 < right and find_matching(source, starts[left]) == starts[right]:
+                left += 1
+                right -= 1
+                yield keyword, starts[left], token.string, starts[right]
 
 
 def _cast_method_opens(source: str, facts: SourceFacts) -> dict[int, int]:
@@ -192,7 +209,10 @@ def _external_call_keywords_once(
     text = lone_cr_as_lf(source)
     edits: list[TextEdit] = []
     mask = rule_context.code_mask
-    keywords = {receiver: (start, word) for start, receiver, word in _call_keywords(rule_context)}
+    keywords = {
+        (receiver, close): (start, word)
+        for start, receiver, word, close in _call_keywords(rule_context, include_wrapped=True)
+    }
     for start, end, target, method, cast_type in external_call_matches(source, facts):
         if not span_is_code(mask, start, min(start + 1, len(source))):
             continue
@@ -229,8 +249,11 @@ def _external_call_keywords_once(
         rule = "VY041" if keyword == "staticcall" else "VY040"
         if not rule_context.is_enabled(rule):
             continue
-        if start in keywords:
-            keyword_start, existing_keyword = keywords[start]
+        existing = keywords.get((start, None))
+        if existing is None and keywords:
+            existing = keywords.get((start, find_matching(source, end - 1)))
+        if existing is not None:
+            keyword_start, existing_keyword = existing
             if existing_keyword == keyword:
                 continue
             edits.append(TextEdit(keyword_start, keyword_start + len(existing_keyword), keyword))
@@ -268,7 +291,7 @@ def _external_call_subscripts(
     protected_lines = _claimed_rows(rule_context.facts, owned_functions)
     text = lone_cr_as_lf(source)
     cast_method_opens = _cast_method_opens(source, rule_context.facts)
-    for start, receiver, _ in _call_keywords(rule_context):
+    for start, receiver, _, _ in _call_keywords(rule_context):
         row = line_number(text, start)
         if row in protected_lines:
             continue

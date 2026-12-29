@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from vyupgrade.rules import apply_rules
 
 
@@ -684,16 +686,22 @@ def send(data: SwapData, i: uint256, receiver: address):
     assert "assert extcall data.coins[i].transfer(receiver, 1)" in result.source
 
 
-def test_staticcall_preserves_existing_keyword_across_comments(config) -> None:
-    source = """interface Vault:
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "(staticcall  # keyword\n        Vault(vault)  # receiver\n        .amount())",
+        "staticcall ((Vault(vault)).amount())",
+        "staticcall (Vault(vault)  # receiver\n        .amount())",
+    ],
+)
+def test_staticcall_preserves_existing_keyword(config, expression) -> None:
+    source = f"""interface Vault:
     def amount() -> uint256: view
 
 @external
 @view
 def f(vault: address) -> uint256:
-    return (staticcall  # keyword
-        Vault(vault)  # receiver
-        .amount())
+    return {expression}
 """
     settings = config(target_version="0.4.3", select=frozenset({"VY041", "VY042"}))
 

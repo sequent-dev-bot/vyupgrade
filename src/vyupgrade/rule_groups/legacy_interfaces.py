@@ -22,6 +22,7 @@ from ..source import (
     line_offsets,
     logical_statement_tokens,
     split_top_level_args,
+    split_top_level_arg_spans,
     span_is_code,
 )
 from ..versions import VyperVersion, known_versions_satisfying
@@ -187,26 +188,6 @@ def _cast_legacy_address_interface_calls(
         return source, []
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
-    mask = code_mask(source)
-    assignment_pattern = re.compile(
-        r"\bself\.(?P<name>\w+)\s*=\s*(?P<interface>\w+)\s*\((?P<address>[^()\n]+)\)"
-    )
-    for match in assignment_pattern.finditer(source):
-        name = match["name"]
-        interface = storage_interfaces.get(unicodedata.normalize("NFKC", name))
-        if interface != match["interface"] or not span_is_code(mask, match.start(), match.end()):
-            continue
-        replacement = f"self.{name} = {match['address'].strip()}"
-        edits.append(TextEdit(match.start(), match.end(), replacement))
-        fixes.append(
-            Fix(
-                "VY206",
-                line_number(source, match.start()),
-                "removed legacy interface cast in address assignment",
-                match.group(0),
-                replacement,
-            )
-        )
     offsets = line_offsets(source)
     for statement in logical_statement_tokens(source):
         for index, token in enumerate(statement[:-2]):
@@ -214,7 +195,15 @@ def _cast_legacy_address_interface_calls(
             if token.string != "self" or dot.string != ".":
                 continue
             interface = storage_interfaces.get(unicodedata.normalize("NFKC", name.string))
-            if interface is None or method_call_after_receiver(statement, index, index + 2) is None:
+            if interface is None:
+                continue
+            if index == 0:
+                assignment = _legacy_storage_assignment(source, statement, offsets, interface)
+                if assignment is not None:
+                    assignment_edits, fix = assignment
+                    edits.extend(assignment_edits)
+                    fixes.append(fix)
+            if method_call_after_receiver(statement, index, index + 2) is None:
                 continue
             row, column = token.start
             start = offsets[row - 1] + column
@@ -225,6 +214,55 @@ def _cast_legacy_address_interface_calls(
             edits.append(TextEdit(start, end, replacement))
             fixes.append(Fix("VY206", row, "cast legacy address interface call", receiver, replacement))
     return apply_edits(source, edits), fixes
+
+
+def _legacy_storage_assignment(
+    source: str, statement: list[tokenize.TokenInfo], offsets: list[int], interface: str
+) -> tuple[list[TextEdit], Fix] | None:
+    if len(statement) < 8 or statement[3].string != "=":
+        return None
+    rhs = statement[4:]
+    starts = [offsets[row - 1] + column for row, column in (token.start for token in rhs)]
+    left, right = 0, len(rhs) - 1
+    while left + 3 < right and find_matching(source, starts[left]) == starts[right]:
+        left += 1
+        right -= 1
+    cast = rhs[left]
+    if (
+        rhs[left + 1].string != "("
+        or unicodedata.normalize("NFKC", cast.string) != unicodedata.normalize("NFKC", interface)
+    ):
+        return None
+    open_paren, close_paren = starts[left + 1], starts[right]
+    if find_matching(source, open_paren) != close_paren:
+        return None
+
+    argument_index = right - 1
+    trailing_comma = close_paren
+    if rhs[argument_index].string == ",":
+        trailing_comma = starts[argument_index]
+        argument_index -= 1
+    args = split_top_level_arg_spans(source[open_paren + 1 : trailing_comma])
+    if not args or len(args) != 1:
+        return None
+
+    start, end = starts[left], close_paren + 1
+    before = source[start:end]
+    if "\r" in before or "\n" in before:
+        name_end = start + len(cast.string)
+        edits = [TextEdit(start, name_end, "")]
+        if trailing_comma < close_paren:
+            edits.append(TextEdit(trailing_comma, trailing_comma + 1, ""))
+            after = source[name_end:trailing_comma] + source[trailing_comma + 1 : end]
+        else:
+            after = source[name_end:end]
+    else:
+        arg_start = starts[left + 2]
+        arg_end_row, arg_end_column = rhs[argument_index].end
+        arg_end = offsets[arg_end_row - 1] + arg_end_column
+        edits = [TextEdit(start, arg_start, ""), TextEdit(arg_end, end, "")]
+        after = source[arg_start:arg_end]
+    return edits, Fix("VY206", cast.start[0], "removed legacy interface cast in address assignment", before, after)
 
 
 def _rewrite_value_call_interface_methods_payable(

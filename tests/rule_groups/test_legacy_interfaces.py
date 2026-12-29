@@ -28,6 +28,33 @@ def transfer(_to: address, _value: uint256):
     assert "ERC20m(self.token).transfer(_to, _value)" in result.source
 
 
+@pytest.mark.parametrize(
+    ("cast", "address"),
+    [
+        ("Vault(addr,)", "addr"),
+        ("Vault((addr))", "(addr)"),
+        ("Vault(  # destination\n        addr,  # keep\n    )", "(  # destination\n        addr  # keep\n    )"),
+        ("\N{FULLWIDTH LATIN CAPITAL LETTER V}ault(addr)", "addr"),
+    ],
+)
+def test_legacy_interface_storage_assignment_keeps_cast_argument(config, cast, address) -> None:
+    source = f"""contract Vault:
+    def amount() -> uint256: constant
+
+vault: public(Vault,)
+
+@public
+def f(addr: address):
+    self.vault = {cast}
+"""
+    settings = config(target_version="0.3.10", select=frozenset({"VY206"}))
+
+    result = apply_rules(source, settings)
+
+    assert "vault: public(address,)" in result.source
+    assert f"    self.vault = {address}\n" in result.source
+
+
 def test_legacy_map_rewrite_handles_nested_map_type(config) -> None:
     source = """allowances: map(address, map(address, uint256))
 """
