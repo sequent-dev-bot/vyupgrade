@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import re
+import tokenize
 from collections.abc import Iterable
+from keyword import iskeyword
 
 from ..analysis import SourceFacts
-from ..source import code_mask, find_matching, span_is_code
+from ..source import code_mask, find_matching, line_offsets, logical_statement_tokens, span_is_code
 
 
 def external_call_matches(
@@ -31,7 +33,7 @@ def external_call_matches(
     # receiver: in `ERC20(token).decimals()` the cast's argument list
     # `(token)` is not the receiver.
     outermost: dict[int, tuple[int, int, str, str, str | None]] = {}
-    for match in sorted(matches):
+    for match in sorted(matches, key=lambda match: match[0]):
         outermost.setdefault(match[1], match)
     return sorted(outermost.values())
 
@@ -96,26 +98,52 @@ def interface_cast_call_matches(
 ) -> list[tuple[int, int, str, str, str]]:
     matches: list[tuple[int, int, str, str, str]] = []
     mask = code_mask(source)
+    method_access = re.compile(r"(?:\s|\\)*\.([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+    groups = None
     for interface_name in sorted(interfaces, key=len, reverse=True):
         for match in re.finditer(rf"(?<![\w.]){re.escape(interface_name)}\s*\(", source):
-            open_index = source.find("(", match.start())
-            close = find_matching(source, open_index)
+            start = match.start()
+            close = find_matching(source, match.end() - 1)
             if close is None or not span_is_code(mask, match.start(), match.end()):
                 continue
-            tail = re.match(r"(?:\s|\\)*\.([A-Za-z_][A-Za-z0-9_]*)\s*\(", source[close + 1 :])
+            end = close + 1
+            tail = method_access.match(source, end)
             if tail is None:
-                continue
-            end = close + 1 + tail.end()
-            matches.append(
-                (
-                    match.start(),
-                    end,
-                    source[match.start() : close + 1],
-                    tail.group(1),
-                    interface_name,
-                )
-            )
+                if groups is None:
+                    groups = _grouping_parentheses(source)
+                while (start, end) in groups:
+                    start, end = groups[start, end]
+                tail = method_access.match(source, end)
+            if tail is not None:
+                matches.append((start, tail.end(), source[start:end], tail.group(1), interface_name))
     return matches
+
+
+def _grouping_parentheses(source: str) -> dict[tuple[int, int], tuple[int, int]]:
+    groups: dict[tuple[int, int], tuple[int, int]] = {}
+    offsets = line_offsets(source)
+    for statement in logical_statement_tokens(source):
+        starts = [offsets[row - 1] + column for row, column in (token.start for token in statement)]
+        token_indices = {start: index for index, start in enumerate(starts)}
+        for index, token in enumerate(statement):
+            if token.string != "(":
+                continue
+            if index:
+                previous = statement[index - 1]
+                if not (
+                    iskeyword(previous.string)
+                    or previous.string in {"extcall", "staticcall"}
+                    or (previous.type == tokenize.OP and previous.string not in {")", "]", "}", "."})
+                ):
+                    continue
+            start = starts[index]
+            close = find_matching(source, start)
+            close_index = token_indices.get(close) if close is not None else None
+            if close is None or close_index is None or close_index <= index + 1:
+                continue
+            row, column = statement[close_index - 1].end
+            groups[starts[index + 1], offsets[row - 1] + column] = (start, close + 1)
+    return groups
 
 
 def _parenthesized_external_call_matches(

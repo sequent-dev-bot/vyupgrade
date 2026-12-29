@@ -105,10 +105,16 @@ def _legacy_maps_and_interfaces(
 
         current = pattern.sub(mutability_repl, current)
         if legacy_source:
-            current, payable_fixes = _rewrite_value_call_interface_methods_payable(current)
-            fixes.extend(payable_fixes)
-            current, storage_fixes = _rewrite_legacy_interface_storage_vars(current)
+            mask = code_mask(current)
+            interfaces = {
+                match["interface"]
+                for match in re.finditer(_LINE_START + _INLINE_INTERFACE, current)
+                if span_is_code(mask, match.start(), match.end())
+            }
+            current, storage_fixes = _rewrite_legacy_interface_storage_vars(current, interfaces)
             fixes.extend(storage_fixes)
+            current, payable_fixes = _rewrite_value_call_interface_methods_payable(current, interfaces)
+            fixes.extend(payable_fixes)
     return current, fixes, []
 
 
@@ -206,13 +212,9 @@ def _cast_legacy_address_interface_calls(
     return apply_edits(source, edits), fixes
 
 
-def _rewrite_value_call_interface_methods_payable(source: str) -> tuple[str, list[Fix]]:
-    mask = code_mask(source)
-    interfaces = {
-        match["interface"]
-        for match in re.finditer(_LINE_START + _INLINE_INTERFACE, source)
-        if span_is_code(mask, match.start(), match.end())
-    }
+def _rewrite_value_call_interface_methods_payable(
+    source: str, interfaces: set[str]
+) -> tuple[str, list[Fix]]:
     methods: set[tuple[str, str]] = set()
     for _, end, _, method, interface in interface_cast_call_matches(source, interfaces):
         close = find_matching(source, end - 1)
@@ -223,6 +225,7 @@ def _rewrite_value_call_interface_methods_payable(source: str) -> tuple[str, lis
             methods.add((interface, method))
     if not methods:
         return source, []
+    mask = code_mask(source)
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
     interface = None
@@ -261,11 +264,9 @@ def _rewrite_value_call_interface_methods_payable(source: str) -> tuple[str, lis
     return apply_edits(source, edits), fixes
 
 
-def _rewrite_legacy_interface_storage_vars(source: str) -> tuple[str, list[Fix]]:
-    interfaces = {
-        match.group(1)
-        for match in re.finditer(r"^interface\s+([A-Za-z_][A-Za-z0-9_]*)\s*:", source, re.MULTILINE)
-    }
+def _rewrite_legacy_interface_storage_vars(
+    source: str, interfaces: set[str]
+) -> tuple[str, list[Fix]]:
     if not interfaces:
         return source, []
     fixes: list[Fix] = []
@@ -273,8 +274,10 @@ def _rewrite_legacy_interface_storage_vars(source: str) -> tuple[str, list[Fix]]
     storage_interfaces: dict[str, str] = {}
     mask = code_mask(source)
     pattern = re.compile(
-        r"^([ \t]*)([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(public\s*\(\s*)?([A-Za-z_][A-Za-z0-9_]*)(\s*\))?([ \t]*(?:#.*)?$)",
-        re.MULTILINE,
+        _LINE_START
+        + r"([ \t]*)([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(public\s*\(\s*)?"
+        r"([A-Za-z_][A-Za-z0-9_]*)(\s*\))?"
+        + f"({_LINE_TAIL})"
     )
     for match in pattern.finditer(source):
         if not span_is_code(mask, match.start(2), match.end(4)):
