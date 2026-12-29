@@ -133,10 +133,16 @@ token: address
 def test_legacy_interface_value_calls_rewrite_interface_payable(config, newline: str) -> None:
     example = '''"""
     def ethToTokenTransferInput(): nonpayable
+Other(addr).documented(value=amount)
 """
 '''.replace("\n", newline)
     interface = """contract Exchange():
     def ethToTokenTransferInput(min_tokens: uint256, deadline: timestamp, recipient: address) -> uint256: modifying
+
+contract Other:
+    def ethToTokenTransferInput(): modifying
+    def documented(): modifying
+    def commented(): modifying  # Other(addr).commented(value=amount)
 """
     source = "# @version 0.1.0b4\n" + example + interface.replace("\n", newline) + """
 @public
@@ -151,6 +157,12 @@ def f(exchange_addr: address, value: uint256):
         "def ethToTokenTransferInput(min_tokens: uint256, deadline: uint256, recipient: address) -> uint256: payable"
         in result.source
     )
+    assert (
+        "interface Other:\n"
+        "    def ethToTokenTransferInput(): nonpayable\n"
+        "    def documented(): nonpayable\n"
+        "    def commented(): nonpayable  # Other(addr).commented(value=amount)\n"
+    ).replace("\n", newline) in result.source
     assert "extcall Exchange(exchange_addr).ethToTokenTransferInput" in result.source
 
 

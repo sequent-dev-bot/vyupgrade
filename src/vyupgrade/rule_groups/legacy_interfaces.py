@@ -20,6 +20,8 @@ from ..source import (
     split_top_level_args,
     span_is_code,
 )
+from .external_call_helpers import interface_cast_call_matches
+from .legacy_call_helpers import argument_code
 
 
 IMPORT_RENAMES = {
@@ -33,6 +35,7 @@ IMPORT_RENAMES = {
 
 _LINE_START = r"(?:\A|(?<=[\r\n]))"
 _LINE_TAIL = r"[ \t]*(?:#[^\r\n]*)?(?=[\r\n]|\Z)"
+_INLINE_INTERFACE = r"interface[ \t]+(?P<interface>[A-Za-z_][A-Za-z0-9_]*)[ \t]*:"
 
 
 def _legacy_maps_and_interfaces(
@@ -204,28 +207,47 @@ def _cast_legacy_address_interface_calls(
 
 
 def _rewrite_value_call_interface_methods_payable(source: str) -> tuple[str, list[Fix]]:
-    methods = {
-        match.group(1)
-        for match in re.finditer(
-            r"\b[A-Za-z_][A-Za-z0-9_]*\s*\([^()\n]*\)\.([A-Za-z_][A-Za-z0-9_]*)\s*\([^()\n]*\bvalue\s*=",
-            source,
-        )
+    mask = code_mask(source)
+    interfaces = {
+        match["interface"]
+        for match in re.finditer(_LINE_START + _INLINE_INTERFACE, source)
+        if span_is_code(mask, match.start(), match.end())
     }
+    methods: set[tuple[str, str]] = set()
+    for _, end, _, method, interface in interface_cast_call_matches(source, interfaces):
+        close = find_matching(source, end - 1)
+        if close is None:
+            continue
+        args = split_top_level_args(source[end:close].replace("\r\n", "\n").replace("\r", "\n"))
+        if args and any(re.match(r"\s*value\s*=(?!=)", argument_code(arg)) for arg in args):
+            methods.add((interface, method))
     if not methods:
         return source, []
-    mask = code_mask(source)
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
+    interface = None
     for match in re.finditer(
-        _LINE_START
-        + r"([ \t]*def[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*\([^#\r\n]*\)"
-        r"[ \t]*(?:->[ \t]*[^:#\r\n]+)?[ \t]*:[ \t]*)(nonpayable)"
-        + f"({_LINE_TAIL})",
+        rf"{_LINE_START}(?:{_INLINE_INTERFACE}|[^\s#]|"
+        r"[ \t]+def[ \t]+(?P<method>[A-Za-z_][A-Za-z0-9_]*)[ \t]*\([^#\r\n]*\)"
+        r"[ \t]*(?:->[ \t]*[^:#\r\n]+)?[ \t]*:[ \t]*(?P<mode>nonpayable)"
+        + _LINE_TAIL
+        + ")",
         source,
     ):
-        if match.group(2) not in methods or not span_is_code(mask, match.start(3), match.end(3)):
+        if not _line_match_starts_outside_string(source, mask, match.start()):
             continue
-        replacement = f"{match.group(1)}payable{match.group(4)}"
+        if match["method"] is None:
+            interface = match["interface"]
+            continue
+        if (interface, match["method"]) not in methods or not span_is_code(
+            mask, match.start("mode"), match.end("mode")
+        ):
+            continue
+        replacement = (
+            source[match.start() : match.start("mode")]
+            + "payable"
+            + source[match.end("mode") : match.end()]
+        )
         edits.append(TextEdit(match.start(), match.end(), replacement))
         fixes.append(
             Fix(
