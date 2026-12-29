@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from .compiler import CompilerHooks, ImportClosure
+    from .versions import VyperVersion
 
 
 FailureOrigin = Literal[
@@ -448,10 +449,15 @@ class CompilerFacts:
     external_calls: dict[str, Any] | None = None
     sibling_imports: SiblingImportBindings = _NO_SIBLING_IMPORT_BINDINGS
     legacy_self_interface: LegacySelfInterface | None = None
+    compiler_version: VyperVersion | None = None
 
     @classmethod
     def from_artifacts(
-        cls, artifacts: dict[str, object] | None, *, sibling_imports: SiblingImportBindings | None = None
+        cls,
+        artifacts: dict[str, object] | None,
+        *,
+        sibling_imports: SiblingImportBindings | None = None,
+        compiler_version: VyperVersion | None = None,
     ) -> CompilerFacts:
         def output(name: str) -> dict[str, Any] | None:
             value = artifacts.get(name) if artifacts else None
@@ -469,6 +475,7 @@ class CompilerFacts:
             external_calls=legacy,
             sibling_imports=sibling_imports or _NO_SIBLING_IMPORT_BINDINGS,
             legacy_self_interface=self_interface,
+            compiler_version=compiler_version,
         )
 
 
