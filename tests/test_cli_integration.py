@@ -2160,6 +2160,54 @@ def answer() -> uint256:
     assert code == 0
 
 
+@pytest.mark.parametrize("statement", ["from . import café as token", "from . import \uff54\uff4f\uff4b\uff45\uff4e"])
+def test_real_project_library_module_consumer_can_use_a_non_ascii_import(
+    tmp_path: Path, statement: str
+) -> None:
+    root, ownable, token = _write_library_module_project(tmp_path / "project")
+    root.write_text(root.read_text().replace("from . import token", statement), encoding="utf-8")
+    if "café" in statement:
+        token = token.rename(token.with_name("café.vy"))
+    report = tmp_path / "report.json"
+
+    code = main(
+        [str(root), str(ownable), str(token), "--target-version", "0.4.3", "--report-json", str(report)]
+    )
+
+    validation = _project_files(report)[token]["validation"]
+    assert validation["consumer_roots"] == [str(root)]
+    assert validation["decision"]["status"] == "passed"
+    assert code == 0
+
+
+def test_real_project_library_module_loaded_outside_the_staged_tree_stays_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, ownable, token = _write_library_module_project(tmp_path / "project")
+    for path in (root, ownable, token):
+        source = path.read_text().replace("version 0.4.1", "version ^0.4.1")
+        path.write_text(source.replace("from . import", "import"))
+    # The staged tree holds only the link's target, so Vyper finds `token` in the working directory.
+    library = token.rename(token.with_name("token_impl.vy"))
+    token.symlink_to(library.name)
+    original = library.read_text()
+    monkeypatch.chdir(root.parent)
+    report = tmp_path / "report.json"
+
+    code = main(
+        [
+            str(root), str(ownable), str(library), "--target-version", "0.4.3", "--write",
+            "--report-json", str(report),
+        ]
+    )
+
+    validation = _project_files(report)[library]["validation"]
+    assert validation["consumer_roots"] == []
+    assert validation["decision"]["status"] == "blocked"
+    assert library.read_text() == original
+    assert code == 3
+
+
 def test_real_project_library_module_interfaces_split_in_its_consumer_scope(tmp_path: Path) -> None:
     project = tmp_path / "project"
     _write_library_module_project(
@@ -3357,6 +3405,32 @@ def test_real_compiler_adapter_reports_stateless_import_as_loaded(tmp_path: Path
     assert payload["returncode"] == 0, payload
     assert str(helper.resolve()) in payload["loaded_sources"]
     assert payload["initialized_sources"] == []
+
+
+@pytest.mark.parametrize("evidence_format", ["", "annotated_ast"])
+def test_real_managed_compiler_preserves_vyper_01_ast(
+    tmp_path: Path, evidence_format: str
+) -> None:
+    contract = tmp_path / "contract.vy"
+    contract.write_text("owner: public(address)\n", encoding="utf-8")
+    runner = Path(__file__).parents[1] / "src" / "vyupgrade" / "compiler_runner.py"
+
+    process = subprocess.run(
+        [
+            str(find_uv_bin()), "run", "--no-project", "--python", "3.8",
+            "--with", "vyper==0.1.0b17", "--with", "setuptools<82", "python",
+            str(runner), "--managed-compiler-worker", evidence_format,
+            "vyper", "-f", "ast", str(contract),
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    payload = json.loads(process.stdout.splitlines()[0])
+    assert payload["returncode"] == 0, payload["stderr"]
+    assert json.loads(payload["stdout"])["ast"]["ast_type"] == "Module"
 
 
 def test_managed_compiler_timeout_does_not_require_posix_alarms(tmp_path: Path) -> None:
