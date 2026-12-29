@@ -96,54 +96,71 @@ def _parenthesized_target_call_matches(
 def interface_cast_call_matches(
     source: str, interfaces: Iterable[str]
 ) -> list[tuple[int, int, str, str, str]]:
+    names = set(interfaces)
     matches: list[tuple[int, int, str, str, str]] = []
-    mask = code_mask(source)
-    method_access = re.compile(r"(?:\s|\\)*\.([A-Za-z_][A-Za-z0-9_]*)\s*\(")
-    groups = None
-    for interface_name in sorted(interfaces, key=len, reverse=True):
-        for match in re.finditer(rf"(?<![\w.]){re.escape(interface_name)}\s*\(", source):
-            start = match.start()
-            close = find_matching(source, match.end() - 1)
-            if close is None or not span_is_code(mask, match.start(), match.end()):
-                continue
-            end = close + 1
-            tail = method_access.match(source, end)
-            if tail is None:
-                if groups is None:
-                    groups = _grouping_parentheses(source)
-                while (start, end) in groups:
-                    start, end = groups[start, end]
-                tail = method_access.match(source, end)
-            if tail is not None:
-                matches.append((start, tail.end(), source[start:end], tail.group(1), interface_name))
-    return matches
-
-
-def _grouping_parentheses(source: str) -> dict[tuple[int, int], tuple[int, int]]:
-    groups: dict[tuple[int, int], tuple[int, int]] = {}
+    if not names:
+        return matches
     offsets = line_offsets(source)
     for statement in logical_statement_tokens(source):
         starts = [offsets[row - 1] + column for row, column in (token.start for token in statement)]
-        token_indices = {start: index for index, start in enumerate(starts)}
-        for index, token in enumerate(statement):
-            if token.string != "(":
+        indices = {start: index for index, start in enumerate(starts)}
+        for index, token in enumerate(statement[:-1]):
+            if token.string not in names or statement[index + 1].string != "(":
                 continue
-            if index:
-                previous = statement[index - 1]
-                if not (
-                    iskeyword(previous.string)
-                    or previous.string in {"extcall", "staticcall"}
-                    or (previous.type == tokenize.OP and previous.string not in {")", "]", "}", "."})
-                ):
-                    continue
-            start = starts[index]
-            close = find_matching(source, start)
-            close_index = token_indices.get(close) if close is not None else None
-            if close is None or close_index is None or close_index <= index + 1:
+            if index and statement[index - 1].string == ".":
                 continue
-            row, column = statement[close_index - 1].end
-            groups[starts[index + 1], offsets[row - 1] + column] = (start, close + 1)
-    return groups
+            close = find_matching(source, starts[index + 1])
+            if close is None or close not in indices:
+                continue
+            method = method_call_after_receiver(statement, index, indices[close])
+            if method is None:
+                continue
+            start, end, method_index = method
+            matches.append(
+                (
+                    starts[start],
+                    starts[method_index + 1] + 1,
+                    source[starts[start] : starts[end] + 1],
+                    statement[method_index].string,
+                    token.string,
+                )
+            )
+    return matches
+
+
+def method_call_after_receiver(
+    statement: list[tokenize.TokenInfo], start: int, end: int
+) -> tuple[int, int, int] | None:
+    """Return the inclusive receiver bounds and method index within the tokens."""
+    while (
+        start > 0
+        and end + 1 < len(statement)
+        and statement[start - 1].string == "("
+        and statement[end + 1].string == ")"
+        and _opens_group(statement, start - 1)
+    ):
+        start -= 1
+        end += 1
+    tail = statement[end + 1 : end + 4]
+    if (
+        len(tail) == 3
+        and tail[0].string == "."
+        and tail[1].type == tokenize.NAME
+        and tail[2].string == "("
+    ):
+        return start, end, end + 2
+    return None
+
+
+def _opens_group(statement: list[tokenize.TokenInfo], index: int) -> bool:
+    if index == 0:
+        return True
+    previous = statement[index - 1]
+    return (
+        iskeyword(previous.string)
+        or previous.string in {"extcall", "staticcall"}
+        or (previous.type == tokenize.OP and previous.string not in {")", "]", "}", "."})
+    )
 
 
 def _parenthesized_external_call_matches(

@@ -24,7 +24,7 @@ from ..source import (
     span_is_code,
 )
 from .compiler_calls import discard_assignment_name, proven_call_keywords
-from .external_call_helpers import external_call_matches
+from .external_call_helpers import external_call_matches, interface_cast_call_matches
 
 
 def ignored_external_call_results(
@@ -36,6 +36,7 @@ def ignored_external_call_results(
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
     offsets = rule_context.line_offsets
+    cast_method_opens = _cast_method_opens(source, facts)
     for statement in logical_statement_tokens(lone_cr_as_lf(source)):
         first = statement[0]
         if first.string != "staticcall" or len(statement) < 2:
@@ -46,7 +47,7 @@ def ignored_external_call_results(
         receiver = offsets[receiver_line - 1] + column
         last_line, column = statement[-1].end
         end = offsets[last_line - 1] + column
-        if external_call_expression_end(source, receiver) != end:
+        if external_call_expression_end(source, receiver, cast_method_opens.get(receiver)) != end:
             continue
         expression = source[start:end]
         typ = infer_expr_type(expression, facts.vars_at_line(line), facts)
@@ -67,7 +68,20 @@ def ignored_external_call_results(
     return apply_edits(source, edits), fixes, []
 
 
-def external_call_expression_end(source: str, start: int) -> int | None:
+def _cast_method_opens(source: str, facts: SourceFacts) -> dict[int, int]:
+    return {
+        start: end - 1
+        for start, end, _, _, _ in interface_cast_call_matches(source, facts.interfaces)
+    }
+
+
+def external_call_expression_end(
+    source: str, start: int, cast_method_open: int | None = None
+) -> int | None:
+    if cast_method_open is not None:
+        close = find_matching(source, cast_method_open)
+        return None if close is None else close + 1
+
     if source[start] == "(":
         target_close = find_matching(source, start)
         if target_close is not None:
@@ -245,13 +259,15 @@ def _external_call_subscripts(
     mask = rule_context.code_mask
     protected_lines = _claimed_rows(rule_context.facts, owned_functions)
     text = lone_cr_as_lf(source)
+    cast_method_opens = _cast_method_opens(source, rule_context.facts)
     for match in re.finditer(r"\b(?:staticcall|extcall)\s+", source):
         if not span_is_code(mask, match.start(), match.end()):
             continue
         row = line_number(text, match.start())
         if row in protected_lines:
             continue
-        expression_end = external_call_expression_end(source, match.end())
+        receiver = match.end()
+        expression_end = external_call_expression_end(source, receiver, cast_method_opens.get(receiver))
         if expression_end is None:
             continue
         if expression_end >= len(source) or source[expression_end] not in "[.":

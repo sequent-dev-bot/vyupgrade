@@ -197,3 +197,70 @@ def f(token: address) -> address:
     assert "factory: address" in result.source
     assert "assert self.factory != empty(address)" in result.source
     assert "staticcall Factory(self.factory).getExchange(token)" in result.source
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+@pytest.mark.parametrize(("target", "keyword"), [("0.3.10", ""), ("0.4.3", "extcall ")])
+def test_legacy_value_calls_across_receiver_and_storage_comments(
+    config, newline: str, target: str, keyword: str
+) -> None:
+    source = """contract Pool:
+    def deposit(): modifying
+
+contract Vault:
+    def deposit(): modifying
+
+vault: public(  # keep the type comment
+    Vault)
+
+@public
+@payable
+def f(pool: address):
+    ((Pool(pool))  # keep the cast comment
+        .deposit  # keep the method comment
+            (value=0))
+    (self.vault  # keep the storage receiver comment
+        .deposit(value=msg.value))
+"""
+    result = apply_rules(
+        source.replace("\n", newline),
+        config(target_version=target, select=frozenset({"VY040", "VY042", "VY206"})),
+    )
+
+    expected = (
+        source.replace("contract ", "interface ")
+        .replace(": modifying", ": payable")
+        .replace("    Vault)", "    address)")
+        .replace("((Pool(pool))", f"({keyword}(Pool(pool))")
+        .replace("(self.vault  #", f"({keyword}Vault(self.vault)  #")
+    )
+    assert result.source == expected.replace("\n", newline)
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_vy206_preserves_modern_interface_declarations(config, newline: str) -> None:
+    source = """interface Vault:
+    def amount() -> uint256: view
+
+implements: Vault
+
+struct Holder:
+    vault: Vault
+
+vault: Vault
+
+@external
+def set_vault(
+    vault: Vault
+):
+    self.vault = vault
+
+@external
+@view
+def amount() -> uint256:
+    return staticcall (self.vault).amount()
+""".replace("\n", newline)
+
+    result = apply_rules(source, config(target_version="0.4.3", select=frozenset({"VY206"})))
+
+    assert result.source == source

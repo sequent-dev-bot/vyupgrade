@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import tokenize
 
 from ..models import Diagnostic, Fix
 from ..rule_helpers import (
@@ -17,10 +18,12 @@ from ..source import (
     code_mask,
     find_matching,
     line_number,
+    line_offsets,
+    logical_statement_tokens,
     split_top_level_args,
     span_is_code,
 )
-from .external_call_helpers import interface_cast_call_matches
+from .external_call_helpers import interface_cast_call_matches, method_call_after_receiver
 from .legacy_call_helpers import argument_code
 
 
@@ -104,7 +107,12 @@ def _legacy_maps_and_interfaces(
             return after
 
         current = pattern.sub(mutability_repl, current)
-        if legacy_source:
+        has_legacy_evidence = (
+            context.source_floor is not None
+            or any(fix.rule == "VY206" for fix in fixes)
+            or any(fix.rule == "VY201" for fix in rule_context.prior_fixes)
+        )
+        if legacy_source and has_legacy_evidence:
             mask = code_mask(current)
             interfaces = {
                 match["interface"]
@@ -173,6 +181,8 @@ def _rewrite_legacy_address_interface_types(
 def _cast_legacy_address_interface_calls(
     source: str, storage_interfaces: dict[str, str]
 ) -> tuple[str, list[Fix]]:
+    if not storage_interfaces:
+        return source, []
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
     mask = code_mask(source)
@@ -194,21 +204,22 @@ def _cast_legacy_address_interface_calls(
                     replacement,
                 )
             )
-        pattern = re.compile(rf"\bself\.{re.escape(name)}\.([A-Za-z_][A-Za-z0-9_]*)\s*\(")
-        for match in pattern.finditer(source):
-            if not span_is_code(mask, match.start(), match.end()):
+    offsets = line_offsets(source)
+    for statement in logical_statement_tokens(source):
+        for index, token in enumerate(statement[:-2]):
+            dot, name = statement[index + 1 : index + 3]
+            if token.string != "self" or dot.string != "." or name.string not in storage_interfaces:
                 continue
-            replacement = f"{interface_name}(self.{name}).{match.group(1)}("
-            edits.append(TextEdit(match.start(), match.end(), replacement))
-            fixes.append(
-                Fix(
-                    "VY206",
-                    line_number(source, match.start()),
-                    "cast legacy address interface call",
-                    match.group(0),
-                    replacement,
-                )
-            )
+            if method_call_after_receiver(statement, index, index + 2) is None:
+                continue
+            row, column = token.start
+            start = offsets[row - 1] + column
+            end_row, end_column = name.end
+            end = offsets[end_row - 1] + end_column
+            receiver = source[start:end]
+            replacement = f"{storage_interfaces[name.string]}({receiver})"
+            edits.append(TextEdit(start, end, replacement))
+            fixes.append(Fix("VY206", row, "cast legacy address interface call", receiver, replacement))
     return apply_edits(source, edits), fixes
 
 
@@ -272,34 +283,33 @@ def _rewrite_legacy_interface_storage_vars(
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
     storage_interfaces: dict[str, str] = {}
-    mask = code_mask(source)
-    pattern = re.compile(
-        _LINE_START
-        + r"([ \t]*)([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(public\s*\(\s*)?"
-        r"([A-Za-z_][A-Za-z0-9_]*)(\s*\))?"
-        + f"({_LINE_TAIL})"
-    )
-    for match in pattern.finditer(source):
-        if not span_is_code(mask, match.start(2), match.end(4)):
+    offsets = line_offsets(source)
+    for statement in logical_statement_tokens(source):
+        if len(statement) < 3:
             continue
-        interface_name = match.group(4)
-        if interface_name not in interfaces:
+        name, colon, *annotation = statement
+        if (
+            name.start[1] != 0
+            or name.type != tokenize.NAME
+            or name.string in {"implements", "initializes", "uses", "exports"}
+            or colon.string != ":"
+        ):
             continue
-        storage_interfaces[match.group(2)] = interface_name
-        public_open = match.group(3) or ""
-        public_close = match.group(5) or ""
-        replacement = (
-            f"{match.group(1)}{match.group(2)}: {public_open}address{public_close}{match.group(6)}"
-        )
-        edits.append(TextEdit(match.start(), match.end(), replacement))
+        if (
+            len(annotation) == 4
+            and [token.string for token in annotation[:2]] == ["public", "("]
+            and annotation[-1].string == ")"
+        ):
+            annotation = annotation[2:3]
+        if len(annotation) != 1 or annotation[0].string not in interfaces:
+            continue
+        interface_type = annotation[0]
+        storage_interfaces[name.string] = interface_type.string
+        row, column = interface_type.start
+        start = offsets[row - 1] + column
+        edits.append(TextEdit(start, start + len(interface_type.string), "address"))
         fixes.append(
-            Fix(
-                "VY206",
-                line_number(source, match.start()),
-                "changed legacy interface storage type",
-                match.group(0),
-                replacement,
-            )
+            Fix("VY206", row, "changed legacy interface storage type", interface_type.string, "address")
         )
     current = apply_edits(source, edits)
     current, cast_fixes = _cast_legacy_address_interface_calls(current, storage_interfaces)
