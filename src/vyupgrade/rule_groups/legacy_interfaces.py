@@ -31,6 +31,9 @@ IMPORT_RENAMES = {
     "ERC1155": "IERC1155",
 }
 
+_LINE_START = r"(?:\A|(?<=[\r\n]))"
+_LINE_TAIL = r"[ \t]*(?:#[^\r\n]*)?(?=[\r\n]|\Z)"
+
 
 def _legacy_maps_and_interfaces(
     rule_context: RuleContext,
@@ -50,8 +53,8 @@ def _legacy_maps_and_interfaces(
             )
             fixes.extend(address_interface_fixes)
         pattern = re.compile(
-            r"^([ \t]*)contract[ \t]+([A-Za-z_][A-Za-z0-9_]*)(?:[ \t]*\([ \t]*\))?[ \t]*:",
-            re.MULTILINE,
+            _LINE_START
+            + r"([ \t]*)contract[ \t]+([A-Za-z_][A-Za-z0-9_]*)(?:[ \t]*\([ \t]*\))?[ \t]*:"
         )
         mask = code_mask(current)
 
@@ -73,13 +76,15 @@ def _legacy_maps_and_interfaces(
 
         current = pattern.sub(repl, current)
         pattern = re.compile(
-            r"^([ \t]*def[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*\([^#\n]*\)[ \t]*(?:->[ \t]*[^:#\n]+)?[ \t]*:[ \t]*)(constant|modifying)([ \t]*(?:#.*)?$)",
-            re.MULTILINE,
+            _LINE_START
+            + r"([ \t]*def[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*\([^#\r\n]*\)"
+            r"[ \t]*(?:->[ \t]*[^:#\r\n]+)?[ \t]*:[ \t]*)(constant|modifying)"
+            + f"({_LINE_TAIL})"
         )
         mutability_mask = code_mask(current)
 
         def mutability_repl(match: re.Match[str]) -> str:
-            if not _line_match_starts_outside_string(current, mutability_mask, match.start()):
+            if not span_is_code(mutability_mask, match.start(2), match.end(2)):
                 return match.group(0)
             before = match.group(0)
             after_keyword = "view" if match.group(2) == "constant" else "nonpayable"
@@ -208,16 +213,19 @@ def _rewrite_value_call_interface_methods_payable(source: str) -> tuple[str, lis
     }
     if not methods:
         return source, []
+    mask = code_mask(source)
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
     for match in re.finditer(
-        r"^([ \t]*def[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*\([^#\n]*\)[ \t]*(?:->[ \t]*[^:#\n]+)?[ \t]*:[ \t]*)nonpayable([ \t]*(?:#.*)?$)",
+        _LINE_START
+        + r"([ \t]*def[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*\([^#\r\n]*\)"
+        r"[ \t]*(?:->[ \t]*[^:#\r\n]+)?[ \t]*:[ \t]*)(nonpayable)"
+        + f"({_LINE_TAIL})",
         source,
-        re.MULTILINE,
     ):
-        if match.group(2) not in methods:
+        if match.group(2) not in methods or not span_is_code(mask, match.start(3), match.end(3)):
             continue
-        replacement = f"{match.group(1)}payable{match.group(3)}"
+        replacement = f"{match.group(1)}payable{match.group(4)}"
         edits.append(TextEdit(match.start(), match.end(), replacement))
         fixes.append(
             Fix(

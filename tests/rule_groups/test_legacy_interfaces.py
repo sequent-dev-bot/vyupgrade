@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from vyupgrade.rules import apply_rules
 
 
@@ -50,19 +52,31 @@ fixed_coins: address[2]
     assert "fixed_coins: address[2]" in result.source
 
 
-def test_legacy_interface_signature_mutability_rewrites(config) -> None:
-    source = """contract Controller():
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_legacy_interface_signature_mutability_rewrites(config, newline: str) -> None:
+    example = '''"""
+contract Example:
+    def read() -> address: constant
+"""
+'''
+    source = example + """contract Controller():
     def gauges(gauge_id: int128) -> address: constant
 
 contract Token:
-    def mint(_to: address, _value: uint256): modifying
+    def mint(_to: address, _value: uint256): modifying  # keep this comment
 """
+    expected = example + """interface Controller:
+    def gauges(gauge_id: int128) -> address: view
 
-    result = apply_rules(source, config(target_version="0.2.1"))
+interface Token:
+    def mint(_to: address, _value: uint256): nonpayable  # keep this comment
+"""
+    settings = config(target_version="0.2.1", select=frozenset({"VY206"}))
 
-    assert "interface Controller:" in result.source
-    assert "def gauges(gauge_id: int128) -> address: view" in result.source
-    assert "def mint(_to: address, _value: uint256): nonpayable" in result.source
+    result = apply_rules(source.replace("\n", newline), settings)
+
+    assert result.source == expected.replace("\n", newline)
+    assert apply_rules(result.source, settings).source == result.source
 
 
 def test_legacy_address_interface_type_rewrites_to_imported_interface(config) -> None:
@@ -115,11 +129,16 @@ token: address
     )
 
 
-def test_legacy_interface_value_calls_rewrite_interface_payable(config) -> None:
-    source = """# @version 0.1.0b4
-contract Exchange():
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_legacy_interface_value_calls_rewrite_interface_payable(config, newline: str) -> None:
+    example = '''"""
+    def ethToTokenTransferInput(): nonpayable
+"""
+'''.replace("\n", newline)
+    interface = """contract Exchange():
     def ethToTokenTransferInput(min_tokens: uint256, deadline: timestamp, recipient: address) -> uint256: modifying
-
+"""
+    source = "# @version 0.1.0b4\n" + example + interface.replace("\n", newline) + """
 @public
 def f(exchange_addr: address, value: uint256):
     Exchange(exchange_addr).ethToTokenTransferInput(1, block.timestamp, msg.sender, value=value)
@@ -127,6 +146,7 @@ def f(exchange_addr: address, value: uint256):
 
     result = apply_rules(source, config(target_version="0.4.3"))
 
+    assert example in result.source
     assert (
         "def ethToTokenTransferInput(min_tokens: uint256, deadline: uint256, recipient: address) -> uint256: payable"
         in result.source
