@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Iterator
 
 from ..analysis import (
     SourceFacts,
@@ -66,6 +67,19 @@ def ignored_external_call_results(
             )
         )
     return apply_edits(source, edits), fixes, []
+
+
+def _call_keywords(context: RuleContext) -> Iterator[tuple[int, int, str]]:
+    offsets = context.line_offsets
+    for statement in logical_statement_tokens(context.source):
+        for index, token in enumerate(statement[:-1]):
+            if token.string not in {"extcall", "staticcall"}:
+                continue
+            if index and statement[index - 1].string == ".":
+                continue
+            row, column = token.start
+            receiver_row, receiver_column = statement[index + 1].start
+            yield offsets[row - 1] + column, offsets[receiver_row - 1] + receiver_column, token.string
 
 
 def _cast_method_opens(source: str, facts: SourceFacts) -> dict[int, int]:
@@ -178,10 +192,10 @@ def _external_call_keywords_once(
     text = lone_cr_as_lf(source)
     edits: list[TextEdit] = []
     mask = rule_context.code_mask
+    keywords = {receiver: (start, word) for start, receiver, word in _call_keywords(rule_context)}
     for start, end, target, method, cast_type in external_call_matches(source, facts):
         if not span_is_code(mask, start, min(start + 1, len(source))):
             continue
-        prefix = source[max(0, start - 16) : start]
         if target == "self":
             continue
         row = line_number(text, start)
@@ -215,22 +229,17 @@ def _external_call_keywords_once(
         rule = "VY041" if keyword == "staticcall" else "VY040"
         if not rule_context.is_enabled(rule):
             continue
-        existing_keyword = re.search(r"\b(?P<keyword>extcall|staticcall)\s+$", prefix)
-        if existing_keyword is not None:
-            if existing_keyword.group("keyword") == keyword:
+        if start in keywords:
+            keyword_start, existing_keyword = keywords[start]
+            if existing_keyword == keyword:
                 continue
-            keyword_start = start - (len(prefix) - existing_keyword.start("keyword"))
-            edits.append(
-                TextEdit(
-                    keyword_start, keyword_start + len(existing_keyword.group("keyword")), keyword
-                )
-            )
+            edits.append(TextEdit(keyword_start, keyword_start + len(existing_keyword), keyword))
             fixes.append(
                 Fix(
                     rule,
                     row,
                     f"changed external call keyword to {keyword}",
-                    existing_keyword.group("keyword"),
+                    existing_keyword,
                     keyword,
                 )
             )
@@ -256,27 +265,23 @@ def _external_call_subscripts(
     source = rule_context.source
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
-    mask = rule_context.code_mask
     protected_lines = _claimed_rows(rule_context.facts, owned_functions)
     text = lone_cr_as_lf(source)
     cast_method_opens = _cast_method_opens(source, rule_context.facts)
-    for match in re.finditer(r"\b(?:staticcall|extcall)\s+", source):
-        if not span_is_code(mask, match.start(), match.end()):
-            continue
-        row = line_number(text, match.start())
+    for start, receiver, _ in _call_keywords(rule_context):
+        row = line_number(text, start)
         if row in protected_lines:
             continue
-        receiver = match.end()
         expression_end = external_call_expression_end(source, receiver, cast_method_opens.get(receiver))
         if expression_end is None:
             continue
         if expression_end >= len(source) or source[expression_end] not in "[.":
             continue
-        before = source[match.start() : expression_end]
+        before = source[start:expression_end]
         after = f"({before})"
         edits.extend(
             (
-                TextEdit(match.start(), match.start(), "("),
+                TextEdit(start, start, "("),
                 TextEdit(expression_end, expression_end, ")"),
             )
         )

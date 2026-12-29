@@ -682,3 +682,19 @@ def send(data: SwapData, i: uint256, receiver: address):
 
     assert "return staticcall data.coins[i].decimals()" in result.source
     assert "assert extcall data.coins[i].transfer(receiver, 1)" in result.source
+
+
+def test_staticcall_preserves_existing_keyword_across_comments(config) -> None:
+    source = """interface Vault:
+    def amount() -> uint256: view
+
+@external
+@view
+def f(vault: address) -> uint256:
+    return (staticcall  # keyword
+        Vault(vault)  # receiver
+        .amount())
+"""
+    settings = config(target_version="0.4.3", select=frozenset({"VY041", "VY042"}))
+
+    assert apply_rules(source, settings).source == source

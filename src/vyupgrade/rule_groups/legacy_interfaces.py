@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import tokenize
+import unicodedata
 
 from ..models import Diagnostic, Fix
 from ..rule_helpers import (
@@ -23,6 +24,7 @@ from ..source import (
     split_top_level_args,
     span_is_code,
 )
+from ..versions import VyperVersion, known_versions_satisfying
 from .external_call_helpers import interface_cast_call_matches, method_call_after_receiver
 from .legacy_call_helpers import argument_code
 
@@ -107,12 +109,12 @@ def _legacy_maps_and_interfaces(
             return after
 
         current = pattern.sub(mutability_repl, current)
-        has_legacy_evidence = (
-            context.source_floor is not None
+        source_versions = known_versions_satisfying(context.source_spec) if legacy_source else ()
+        if legacy_source and (
+            (source_versions and source_versions[-1] < VyperVersion("0.2.1"))
             or any(fix.rule == "VY206" for fix in fixes)
             or any(fix.rule == "VY201" for fix in rule_context.prior_fixes)
-        )
-        if legacy_source and has_legacy_evidence:
+        ):
             mask = code_mask(current)
             interfaces = {
                 match["interface"]
@@ -186,38 +188,40 @@ def _cast_legacy_address_interface_calls(
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
     mask = code_mask(source)
-    for name, interface_name in storage_interfaces.items():
-        assignment_pattern = re.compile(
-            rf"\bself\.{re.escape(name)}\s*=\s*{re.escape(interface_name)}\s*\(([^()\n]+)\)"
-        )
-        for match in assignment_pattern.finditer(source):
-            if not span_is_code(mask, match.start(), match.end()):
-                continue
-            replacement = f"self.{name} = {match.group(1).strip()}"
-            edits.append(TextEdit(match.start(), match.end(), replacement))
-            fixes.append(
-                Fix(
-                    "VY206",
-                    line_number(source, match.start()),
-                    "removed legacy interface cast in address assignment",
-                    match.group(0),
-                    replacement,
-                )
+    assignment_pattern = re.compile(
+        r"\bself\.(?P<name>\w+)\s*=\s*(?P<interface>\w+)\s*\((?P<address>[^()\n]+)\)"
+    )
+    for match in assignment_pattern.finditer(source):
+        name = match["name"]
+        interface = storage_interfaces.get(unicodedata.normalize("NFKC", name))
+        if interface != match["interface"] or not span_is_code(mask, match.start(), match.end()):
+            continue
+        replacement = f"self.{name} = {match['address'].strip()}"
+        edits.append(TextEdit(match.start(), match.end(), replacement))
+        fixes.append(
+            Fix(
+                "VY206",
+                line_number(source, match.start()),
+                "removed legacy interface cast in address assignment",
+                match.group(0),
+                replacement,
             )
+        )
     offsets = line_offsets(source)
     for statement in logical_statement_tokens(source):
         for index, token in enumerate(statement[:-2]):
             dot, name = statement[index + 1 : index + 3]
-            if token.string != "self" or dot.string != "." or name.string not in storage_interfaces:
+            if token.string != "self" or dot.string != ".":
                 continue
-            if method_call_after_receiver(statement, index, index + 2) is None:
+            interface = storage_interfaces.get(unicodedata.normalize("NFKC", name.string))
+            if interface is None or method_call_after_receiver(statement, index, index + 2) is None:
                 continue
             row, column = token.start
             start = offsets[row - 1] + column
             end_row, end_column = name.end
             end = offsets[end_row - 1] + end_column
             receiver = source[start:end]
-            replacement = f"{storage_interfaces[name.string]}({receiver})"
+            replacement = f"{interface}({receiver})"
             edits.append(TextEdit(start, end, replacement))
             fixes.append(Fix("VY206", row, "cast legacy address interface call", receiver, replacement))
     return apply_edits(source, edits), fixes
@@ -291,20 +295,19 @@ def _rewrite_legacy_interface_storage_vars(
         if (
             name.start[1] != 0
             or name.type != tokenize.NAME
-            or name.string in {"implements", "initializes", "uses", "exports"}
+            or unicodedata.normalize("NFKC", name.string) == "implements"
             or colon.string != ":"
         ):
             continue
         if (
-            len(annotation) == 4
-            and [token.string for token in annotation[:2]] == ["public", "("]
-            and annotation[-1].string == ")"
+            [token.string for token in annotation[:2]] == ["public", "("]
+            and [token.string for token in annotation[3:]] in ([")"], [",", ")"])
         ):
             annotation = annotation[2:3]
         if len(annotation) != 1 or annotation[0].string not in interfaces:
             continue
         interface_type = annotation[0]
-        storage_interfaces[name.string] = interface_type.string
+        storage_interfaces[unicodedata.normalize("NFKC", name.string)] = interface_type.string
         row, column = interface_type.start
         start = offsets[row - 1] + column
         edits.append(TextEdit(start, start + len(interface_type.string), "address"))

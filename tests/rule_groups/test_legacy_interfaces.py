@@ -136,6 +136,7 @@ token: address
         ("Exchange(exchange_addr)", "Exchange(exchange_addr)"),
         ("((Exchange(exchange_addr)))", "((Exchange(exchange_addr)))"),
         ("self.exchange", "Exchange(self.exchange)"),
+        ("self.exports", "Exchange(self.exports)"),
     ],
 )
 def test_legacy_interface_value_calls_rewrite_interface_payable(
@@ -154,8 +155,8 @@ contract Other:
     def documented(): modifying
     def commented(): modifying  # Other(addr).commented(value=amount)
 """
-    if receiver == "self.exchange":
-        interface += "\nexchange: Exchange\n"
+    if receiver.startswith("self."):
+        interface += f"\n{receiver.removeprefix('self.')}: Exchange\n"
     source = "# @version 0.1.0b4\n" + example + interface.replace("\n", newline) + f"""
 @public
 def f(exchange_addr: address, value: uint256):
@@ -210,8 +211,9 @@ def test_legacy_value_calls_across_receiver_and_storage_comments(
 contract Vault:
     def deposit(): modifying
 
-vault: public(  # keep the type comment
-    Vault)
+\N{FULLWIDTH LATIN SMALL LETTER V}ault: public(  # keep the type comment
+    Vault,
+)
 
 @public
 @payable
@@ -230,7 +232,7 @@ def f(pool: address):
     expected = (
         source.replace("contract ", "interface ")
         .replace(": modifying", ": payable")
-        .replace("    Vault)", "    address)")
+        .replace("    Vault,", "    address,")
         .replace("((Pool(pool))", f"({keyword}(Pool(pool))")
         .replace("(self.vault  #", f"({keyword}Vault(self.vault)  #")
     )
@@ -238,8 +240,9 @@ def f(pool: address):
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
-def test_vy206_preserves_modern_interface_declarations(config, newline: str) -> None:
-    source = """interface Vault:
+@pytest.mark.parametrize("pragma", ["", "#pragma version <0.5.0\n"])
+def test_vy206_preserves_modern_interface_declarations(config, newline: str, pragma: str) -> None:
+    source = (pragma + """interface Vault:
     def amount() -> uint256: view
 
 implements: Vault
@@ -247,7 +250,8 @@ implements: Vault
 struct Holder:
     vault: Vault
 
-vault: Vault
+vault: public(  # keep the type comment
+    Vault)
 
 @external
 def set_vault(
@@ -259,7 +263,7 @@ def set_vault(
 @view
 def amount() -> uint256:
     return staticcall (self.vault).amount()
-""".replace("\n", newline)
+""").replace("\n", newline)
 
     result = apply_rules(source, config(target_version="0.4.3", select=frozenset({"VY206"})))
 
