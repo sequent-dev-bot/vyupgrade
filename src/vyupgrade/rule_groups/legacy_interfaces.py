@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from ..ast_facts import compiler_source_sha256
+from ..ast_facts import CompilerSource
 from ..models import Diagnostic, Fix
 from ..rule_helpers import (
     find_matching_open as _find_matching_open,
@@ -48,7 +48,9 @@ def plan_redundant_self_interface(context: RuleContext) -> RuleEdits:
     source = context.source
     original = context.original_source or source
     evidence = context.compiler_facts.legacy_self_interface
-    if evidence is None or compiler_source_sha256(original) != evidence.source_sha256sum:
+    if evidence is None or not CompilerSource(
+        original, leading_bom=context.leading_bom
+    ).matches_digest(evidence.source_sha256sum):
         return plan
 
     offsets = [*line_offsets(original), len(original)]

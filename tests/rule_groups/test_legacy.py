@@ -366,6 +366,14 @@ def f():
     assert "#pragma version 0.4.3" in result.source
 
 
+def test_pragma_rewrites_keep_leading_bom(config) -> None:
+    body = "@external\ndef f():\n    pass\n"
+    source = "\ufeff# @version 0.3.10\n" + body
+
+    assert apply_rules(source, config()).source == "\ufeff#pragma version 0.4.3\n" + body
+    assert apply_rules(source, config(strip_pragma=True)).source == "\ufeff" + body
+
+
 def test_pragma_does_not_report_unchanged_fix(config) -> None:
     source = """#pragma version 0.3.10
 x: uint256
@@ -427,7 +435,7 @@ def test_stripping_pragma_after_bom_preserves_next_line_rewrites(config) -> None
 
     result = apply_rules(source, settings)
 
-    assert result.source == "\ufeff\nfrom ethereum.ercs import IERC20\n"
+    assert result.source == "\ufefffrom ethereum.ercs import IERC20\n"
 
 
 def test_strip_pragma_does_not_add_a_missing_pragma_or_touch_docstrings(config) -> None:

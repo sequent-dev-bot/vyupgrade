@@ -316,7 +316,7 @@ def compiler_division_offsets(context: RuleContext) -> DivisionOffsets | None:
         or any(type(node_id) is not int for node_id in (*integer, *erased))
     ):
         return None
-    compiler_source = CompilerSource(source)
+    compiler_source = CompilerSource(source, leading_bom=context.leading_bom)
     if not compiler_source.matches_digest(evidence.get("source_sha256sum")):
         return None
     module = root_ast(facts.ast)
@@ -367,7 +367,7 @@ def proven_call_keywords(context: RuleContext) -> tuple[str, list[Fix], set[str]
         or context.original_source is None
     ):
         return None
-    source = CompilerSource(context.original_source)
+    source = CompilerSource(context.original_source, leading_bom=context.leading_bom)
     if not source.matches_digest(evidence.get("source_sha256sum")):
         return None
     external = _sites(evidence.get("calls"))

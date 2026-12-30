@@ -105,7 +105,7 @@ def _local_import_candidates(
         path = snapshot.captured_path(importer)
         if path is None:
             continue
-        source = snapshot.contents[path].decode("utf-8")
+        source = snapshot.contents[path].decode("utf-8-sig")
         for statement in plain_imports(source):
             name = statement.module
             if local := snapshot.local_import_paths(path, name):

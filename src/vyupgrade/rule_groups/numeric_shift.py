@@ -172,7 +172,7 @@ def compiler_shift_amount_types(context: RuleContext) -> ShiftAmountTypes:
         or context.original_source is None
     ):
         return ShiftAmountTypes({})
-    original = CompilerSource(context.original_source)
+    original = CompilerSource(context.original_source, leading_bom=context.leading_bom)
     module = root_ast(facts.ast)
     module_span = node_span(module)
     if module_span is None or not original.matches_digest(evidence.get("source_sha256sum")):
@@ -227,7 +227,7 @@ def compiler_bounded_shift_products(context: RuleContext) -> ShiftAmountTypes:
         or context.source != context.original_source
     ):
         return ShiftAmountTypes({})
-    source = CompilerSource(context.source)
+    source = CompilerSource(context.source, leading_bom=context.leading_bom)
     module_span = node_span(root_ast(facts.ast))
     if module_span is None or not source.matches_digest(evidence.get("source_sha256sum")):
         return ShiftAmountTypes({})

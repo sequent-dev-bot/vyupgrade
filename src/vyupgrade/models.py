@@ -217,6 +217,7 @@ class DependencyContext:
     python_constraint: str | None = None
     declared_sources: tuple[ContentIdentity, ...] = ()
     resolved_packages: tuple[ResolvedPackage, ...] = ()
+    member_manifest: ContentIdentity | None = None
 
     def to_json_obj(self) -> dict[str, object]:
         return {
@@ -450,6 +451,10 @@ class CompilerFacts:
     sibling_imports: SiblingImportBindings = _NO_SIBLING_IMPORT_BINDINGS
     legacy_self_interface: LegacySelfInterface | None = None
     compiler_version: VyperVersion | None = None
+    resolved_compiler_version: VyperVersion | None = None
+    compiler_authority: CompilerAuthority | None = None
+    project_compiler_specs: tuple[str, ...] = ()
+    locked_compiler_versions: frozenset[VyperVersion] = frozenset()
 
     @classmethod
     def from_artifacts(
@@ -458,6 +463,10 @@ class CompilerFacts:
         *,
         sibling_imports: SiblingImportBindings | None = None,
         compiler_version: VyperVersion | None = None,
+        resolved_compiler_version: VyperVersion | None = None,
+        compiler_authority: CompilerAuthority | None = None,
+        project_compiler_specs: tuple[str, ...] = (),
+        locked_compiler_versions: frozenset[VyperVersion] = frozenset(),
     ) -> CompilerFacts:
         def output(name: str) -> dict[str, Any] | None:
             value = artifacts.get(name) if artifacts else None
@@ -476,6 +485,10 @@ class CompilerFacts:
             sibling_imports=sibling_imports or _NO_SIBLING_IMPORT_BINDINGS,
             legacy_self_interface=self_interface,
             compiler_version=compiler_version,
+            resolved_compiler_version=resolved_compiler_version,
+            compiler_authority=compiler_authority,
+            project_compiler_specs=project_compiler_specs,
+            locked_compiler_versions=locked_compiler_versions,
         )
 
 

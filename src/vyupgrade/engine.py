@@ -22,6 +22,8 @@ from .compiler import (
     compile_source_ast,
     compile_source_file,
     compile_target_source,
+    locked_vyper_versions,
+    project_compiler_specs,
     target_overlay,
     unavailable_validation_artifacts,
 )
@@ -231,10 +233,23 @@ def prepare_migrations(
         )
         file_config = replace(config, source_version=source_version, source_ast=None)
         source_compiled = source_compile.status in {"passed", "degraded"}
+        resolved_version = parse_version(source_compile.resolved_compiler)
+        dependency_context = source_compile.dependency_context
+        lock_versions = (
+            locked_vyper_versions(dependency_context.lockfile)
+            if source_compiled
+            and source_compile.compiler_authority == "project-lock"
+            and dependency_context is not None
+            else frozenset()
+        )
         facts = CompilerFacts.from_artifacts(
             source_compile.artifacts if source_compiled else None,
             sibling_imports=sibling_imports.get(request.path.resolve()),
-            compiler_version=parse_version(source_compile.resolved_compiler) if source_compiled else None,
+            compiler_version=resolved_version if source_compiled else None,
+            resolved_compiler_version=resolved_version,
+            compiler_authority=source_compile.compiler_authority if source_compiled else None,
+            project_compiler_specs=project_compiler_specs(source_compile) if source_compiled else (),
+            locked_compiler_versions=lock_versions,
         )
         interface_wildcards = wildcard_plans.get(request.path.resolve())
         if interface_wildcards is None:
