@@ -63,24 +63,31 @@ def lone_cr_as_lf(source: str) -> str:
     return _LONE_CR.sub("\n", source) if "\r" in source else source
 
 
+def source_tokens(
+    source: str, *, allow_incomplete: bool = True
+) -> Iterator[tokenize.TokenInfo]:
+    """Yield tokens until the end of the source or its first lexical error."""
+    try:
+        yield from tokenize.generate_tokens(io.StringIO(lone_cr_as_lf(source)).readline)
+    except (IndentationError, tokenize.TokenError):
+        if not allow_incomplete:
+            raise
+
+
 def logical_statement_tokens(
     source: str, *, allow_incomplete: bool = True
 ) -> Iterator[list[tokenize.TokenInfo]]:
     """Yield the code tokens of each complete logical statement."""
     statement = []
-    try:
-        for token in tokenize.generate_tokens(io.StringIO(lone_cr_as_lf(source)).readline):
-            if token.type == tokenize.NEWLINE:
-                if statement:
-                    yield statement
-                    statement = []
-            elif token.type not in {
-                tokenize.NL, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT, tokenize.ENDMARKER,
-            }:
-                statement.append(token)
-    except (IndentationError, tokenize.TokenError):
-        if not allow_incomplete:
-            raise
+    for token in source_tokens(source, allow_incomplete=allow_incomplete):
+        if token.type == tokenize.NEWLINE:
+            if statement:
+                yield statement
+                statement = []
+        elif token.type not in {
+            tokenize.NL, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT, tokenize.ENDMARKER,
+        }:
+            statement.append(token)
 
 
 def parse_import_line(source: str) -> list[ast.Import | ast.ImportFrom] | None:

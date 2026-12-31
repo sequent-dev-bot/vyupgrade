@@ -67,6 +67,8 @@
   when using configured migration paths.
 - JSON reports list each error a managed compiler from Vyper 0.2 on raised in
   `compiler_output.errors`, with its exception type and message.
+- Rewrite `#pragma venom`, which only Vyper `0.4.1` accepts, to
+  `#pragma experimental-codegen` when a migration crosses `0.4.2` (`VY134`).
 
 ## 0.11.0 - 2026-11-18
 
