@@ -69,6 +69,7 @@ from .versions import (
     is_exact_version_spec,
     known_versions_satisfying,
     legacy_prerelease_version,
+    parse_public_version,
     parse_version,
 )
 
@@ -3466,6 +3467,7 @@ def _declared_project_environment(
             project_root=str(root),
             manifest=_content_identity(workspace_manifest),
             lockfile=project_workspace.lockfile,
+            locked_compiler_versions=project_workspace.locked_compiler_versions,
             member_manifest=(
                 _content_identity(pyproject)
                 if project_compiler and project_workspace.lockfile is None and selected_root != root
@@ -3497,7 +3499,13 @@ def _declared_project_environment(
 @dataclass(frozen=True)
 class _ProjectWorkspace:
     root: Path
-    lockfile: ContentIdentity | None
+    lockfile: ContentIdentity | None = None
+    locked_compiler_versions: frozenset[VyperVersion] = frozenset()
+
+    @classmethod
+    def locked(cls, root: Path, lockfile: Path, contents: bytes) -> _ProjectWorkspace:
+        identity = ContentIdentity(str(lockfile.resolve()), hashlib.sha256(contents).hexdigest())
+        return cls(root, identity, _parse_locked_vyper_versions(contents))
 
 
 @contextmanager
@@ -3505,7 +3513,7 @@ def _project_workspace(manifest: Path, *, timeout: float) -> Iterator[_ProjectWo
     root = manifest.parent.resolve()
     lockfile = root / "uv.lock"
     if lockfile.is_file() and _lock_matches_manifest(root, timeout=timeout):
-        yield _ProjectWorkspace(root, _content_identity(lockfile))
+        yield _ProjectWorkspace.locked(root, lockfile, lockfile.read_bytes())
         return
 
     with _temporary_directory("vyupgrade-project-") as directory:
@@ -3514,13 +3522,13 @@ def _project_workspace(manifest: Path, *, timeout: float) -> Iterator[_ProjectWo
             directory,
             _declared_relative_source_paths(manifest, _project_data(manifest)),
         )
-        identity = (
+        workspace = (
             _check_legacy_root_lock(lockfile, mirror, timeout=timeout) if lockfile.is_file() else None
         )
-        yield _ProjectWorkspace(mirror, identity)
+        yield workspace or _ProjectWorkspace(mirror)
 
 
-def _check_legacy_root_lock(lockfile: Path, mirror: Path, *, timeout: float) -> ContentIdentity | None:
+def _check_legacy_root_lock(lockfile: Path, mirror: Path, *, timeout: float) -> _ProjectWorkspace | None:
     root_name = _project_name(mirror / "pyproject.toml")
     if root_name is None:
         return None
@@ -3536,7 +3544,7 @@ def _check_legacy_root_lock(lockfile: Path, mirror: Path, *, timeout: float) -> 
     mirror_lock = mirror / lockfile.name
     mirror_lock.write_bytes(normalized)
     if _lock_matches_manifest(mirror, timeout=timeout):
-        return ContentIdentity(str(lockfile.resolve()), hashlib.sha256(original).hexdigest())
+        return _ProjectWorkspace.locked(mirror, lockfile, original)
     # Stale pins must not seed the unlocked manifest resolution.
     mirror_lock.unlink()
     return None
@@ -3774,15 +3782,17 @@ def _unconditional_specifiers(declaration: str) -> SpecifierSet:
 def locked_vyper_versions(lockfile: ContentIdentity | None) -> frozenset[VyperVersion]:
     """Return all Vyper versions in the recorded lock, or an empty set if unverified."""
     text = _recorded_text(lockfile)
-    if text is None:
-        return frozenset()
+    return _parse_locked_vyper_versions(text) if text is not None else frozenset()
+
+
+def _parse_locked_vyper_versions(contents: str | bytes) -> frozenset[VyperVersion]:
     try:
-        match tomllib.loads(text):
+        match tomllib.loads(contents.decode("utf-8") if isinstance(contents, bytes) else contents):
             case {"package": list(packages)}:
                 pass
             case _:
                 return frozenset()
-    except tomllib.TOMLDecodeError:
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
         return frozenset()
 
     versions: set[VyperVersion] = set()
@@ -3790,11 +3800,8 @@ def locked_vyper_versions(lockfile: ContentIdentity | None) -> frozenset[VyperVe
         match package:
             case {"name": str(name)} if _normalized_dependency_name(name) != "vyper":
                 continue
-            case {"name": str(), "version": str(version)}:
-                try:
-                    versions.add(Version(Version(version).public))
-                except InvalidVersion:
-                    return frozenset()
+            case {"name": str(), "version": str(version)} if parsed := parse_public_version(version):
+                versions.add(parsed)
             case _:
                 return frozenset()
     return frozenset(versions)

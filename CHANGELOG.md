@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep the implicit `create_from_blueprint` offset (`VY080`) when the source
+  compiler evidence confirms the newer default of 3.
 - Use the Poetry Vyper requirement to choose the source compiler for files
   without a pragma when no source version or compiler is supplied.
 - Compile a file whose pragma conflicts with its project's declared or locked
