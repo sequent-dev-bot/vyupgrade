@@ -8,7 +8,6 @@ import unicodedata
 from dataclasses import dataclass, field
 
 from ..analysis import (
-    SourceFacts,
     indexed_key_type,
     indexed_value_type,
     infer_expr_type,
@@ -84,6 +83,12 @@ def subscript_casts(rule_context: RuleContext, constant_values: dict[str, int]) 
     source = rule_context.source
     facts = rule_context.facts
     result = SubscriptCasts()
+    # The parser gives every name in its NFKC form, so look names up by that.
+    constants = {"max_value": None, "min_value": None} | {
+        unicodedata.normalize("NFKC", name): constant_values.get(name)
+        for name, type_ in facts.global_vars.items()
+        if "constant(" in type_
+    }
     for bracket in re.finditer(r"\[", source):
         start = bracket.end()
         end = find_matching(source, bracket.start(), "[", "]")
@@ -98,45 +103,43 @@ def subscript_casts(rule_context: RuleContext, constant_values: dict[str, int]) 
         ):
             continue
         result.indexes.append((start, end))
-        counters = facts.loop_vars_at_line(line)
-        variables = {
-            unicodedata.normalize("NFKC", name)
-            for name in types.keys() | counters
-            if not _is_constant(name, facts)
-        }
+        named_types = {unicodedata.normalize("NFKC", name): type_ for name, type_ in types.items()}
+        counters = {unicodedata.normalize("NFKC", name) for name in facts.loop_vars_at_line(line)}
+        variables = (named_types.keys() | counters) - constants.keys()
         for group in _same_type_groups(source, start, end, key_type):
             expected = group.type
             result.operands.update(group.operands)
             operand_types = {
                 span: normalize_type(operand_type)
-                for span in group.operands
+                for span, operand in group.operands.items()
                 if is_integer_type(
-                    operand_type := infer_expr_type(source[slice(*span)], types, facts)
+                    operand_type := named_types.get(operand.id)
+                    if isinstance(operand, ast.Name)
+                    else infer_expr_type(source[slice(*span)], types, facts)
+                    or infer_expr_type(_plain_text(operand), types, facts)
                 )
             }
             names = {
                 span: name
                 for span in operand_types
-                if (name := source[slice(*span)]) in counters or _is_constant(name, facts)
+                if (name := _name(group.operands[span])) in counters or name in constants
             }
             # A folded operand was a bare number, so it doesn't show which type the group had.
-            unfolded = [
-                operand_types.get(span)
-                for span, operand in group.operands.items()
-                if span not in names and not _may_fold(operand, variables)
+            declared = [
+                type_
+                for span, type_ in operand_types.items()
+                if span not in names and not _may_fold(group.operands[span], variables)
             ]
-            declared = [type_ for type_ in unfolded if type_ is not None]
             counter_types = [operand_types[span] for span, name in names.items() if name in counters]
-            # Without a declared type the group's is a guess: unsigned beside a signed counter or
-            # an operand of unknown type, else the counter's. An unsigned constant or counter of
-            # another type then stays for the target compiler to refuse.
+            # Without a declared type a counter's may be a guess: an index keeps it unsigned, and
+            # an unsigned constant or counter of another type beside it stays for the target
+            # compiler to refuse.
             guessed = expected is None and not declared
             if expected is None and declared:
                 expected = declared[0]
-            elif expected is None and (unfolded or any(map(is_signed_integer_type, counter_types))):
-                expected = "uint256"
             elif expected is None and counter_types:
-                expected = counter_types[0]
+                signed = any(is_signed_integer_type(type_) for type_ in counter_types)
+                expected = "uint256" if signed else counter_types[0]
             if expected is None:
                 continue
             for span, name in names.items():
@@ -144,7 +147,8 @@ def subscript_casts(rule_context: RuleContext, constant_values: dict[str, int]) 
                     guessed and is_unsigned_integer_type(operand_types[span])
                 ):
                     continue
-                value = constant_values.get(name)
+                value = constants.get(name)
+                text = source[slice(*span)]
                 if value is not None and (value < 0 or expected != "uint256"):
                     replacement = f"({value})" if value < 0 else str(value)
                 elif (
@@ -152,7 +156,7 @@ def subscript_casts(rule_context: RuleContext, constant_values: dict[str, int]) 
                     or expected == "uint256"
                     or _always_fits(operand_types[span], expected)
                 ):
-                    replacement = f"convert({name}, {expected})"
+                    replacement = f"convert({text}, {expected})"
                 else:
                     # A constant of unknown value may not fit: the target compiler decides.
                     continue
@@ -163,7 +167,7 @@ def subscript_casts(rule_context: RuleContext, constant_values: dict[str, int]) 
                             "VY052",
                             line_number(source, span[0]),
                             "gave subscript operand the type of the others",
-                            name,
+                            text,
                             replacement,
                         ),
                     )
@@ -178,11 +182,17 @@ def _always_fits(source_type: str, target_type: str) -> bool:
     )
 
 
-def _is_constant(operand: str, facts: SourceFacts) -> bool:
-    return (
-        "constant(" in facts.global_vars.get(operand, "")
-        or re.match(r"(?:max|min)_value\b", operand) is not None
-    )
+def _name(operand: ast.expr) -> str:
+    """Return an operand's name, or its function's."""
+    match operand:
+        case ast.Name(id=name) | ast.Call(func=ast.Name(id=name)):
+            return name
+    return ""
+
+
+def _plain_text(operand: ast.expr) -> str:
+    """Respell an operand on one line, for type inference to read one that spans several."""
+    return ast.unparse(operand).replace("await ", "staticcall ")
 
 
 def _may_fold(node: ast.AST, variables: set[str]) -> bool:
