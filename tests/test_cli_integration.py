@@ -2992,3 +2992,29 @@ def test_real_compiler_zero_bound_dynarray_storage_validates(tmp_path: Path) -> 
     validation = json.loads(report.read_text())["files"][0]["validation"]
     assert validation["storage_layout_equal"] is True
     assert contract.read_text().startswith("#pragma version 0.5.0b2\n")
+
+
+@pytest.mark.parametrize(
+    ("version", "constants", "index", "exit_code"),
+    [
+        ("0.3.1", "Q: constant(int256) = 7\nW: constant(int256) = 2", "n + Q / W", 2),
+        ("0.3.10", "Q: constant(int16) = 127", "unsafe_mul(Q + Q, 127)", 5),
+    ],
+    ids=["mixed-types", "constant-wrapping"],
+)
+def test_unsafe_array_index_is_not_written(
+    tmp_path: Path, version: str, constants: str, index: str, exit_code: int
+) -> None:
+    source = f"""# @version {version}
+{constants}
+
+@external
+def f(n: int128) -> int128:
+    xs: int128[8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    return xs[{index}]
+"""
+    contract = tmp_path / "entry.vy"
+    contract.write_text(source, encoding="utf-8")
+
+    assert main([str(contract), "--target-version", "0.4.3", "--write"]) == exit_code
+    assert contract.read_text(encoding="utf-8") == source

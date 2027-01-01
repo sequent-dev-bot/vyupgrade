@@ -6,6 +6,7 @@ from vyupgrade.source import (
     code_mask,
     find_matching,
     find_matching_open,
+    index_spans,
     line_number,
     line_offsets,
     replace_identifier,
@@ -122,3 +123,19 @@ def test_forward_and_reverse_lookups_share_an_index(monkeypatch):
         assert find_matching(text, start, opening, closing) == end
         assert find_matching_open(text, end, opening, closing) == start
     assert scanned == [text]
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("xs[ys[i]] + f()[j]", ["ys[i]", "i", "j"]),
+        ("f(xs # note\n  [n])", ["n"]),
+        ("f(xs\r\n  [n])", ["n"]),
+        ("x: uint256[2] = [a, b]", ["2"]),
+        ("return [a, b]", []),
+        ("for x in [a, b]: pass", []),
+        ("x = '[a]' # xs[b]", []),
+    ],
+)
+def test_index_spans_cover_subscripts_only(source, expected):
+    assert [source[start:end] for start, end in index_spans(source)] == expected

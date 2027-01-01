@@ -87,6 +87,8 @@ def _decide_consumer_root_validation(
     report.method_id_diff.clear()
     report.storage_layout_diff.clear()
 
+    if issues := _error_diagnostic_issues(report):
+        return ValidationDecision("blocked", False, issues)
     decisions = tuple(consumer.validation_decision for consumer in consumers)
     if any(decision.status == "blocked" for decision in decisions):
         return ValidationDecision("blocked", False)
@@ -105,11 +107,20 @@ def _aggregate_compile_status(statuses: Iterable[str]) -> str:
     return "skipped"
 
 
+def _error_diagnostic_issues(report: FileReport) -> tuple[ValidationIssue, ...]:
+    """An error diagnostic on a file left as it was has no rewrite to hold back."""
+    return tuple(
+        ValidationIssue("error_diagnostic", f"{diagnostic.rule}: {diagnostic.message}", report.path)
+        for diagnostic in report.diagnostics
+        if report.changed and diagnostic.severity == "error"
+    )
+
+
 def decide_file_validation(report: FileReport, config: Config) -> ValidationDecision:
     if report.source_compile == "skipped" and report.target_compile == "skipped":
         return ValidationDecision()
 
-    blockers: list[ValidationIssue] = []
+    blockers = list(_error_diagnostic_issues(report))
     waivers: list[ValidationIssue] = []
 
     def require(
@@ -219,7 +230,7 @@ def validation_exit_code(decision: ValidationDecision) -> int | None:
         "artifact_comparison_unavailable",
     }:
         return 3
-    return 7
+    return 5 if codes == {"error_diagnostic"} else 7
 
 
 def _decision(

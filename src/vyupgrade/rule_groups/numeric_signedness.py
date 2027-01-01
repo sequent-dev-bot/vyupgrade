@@ -6,11 +6,14 @@ from ..analysis import (
     SourceFacts,
     infer_expr_type,
     indexed_key_type,
-    indexed_value_type,
     normalize_type,
     parse_source_facts,
 )
-from ..constant_evaluation import integer_constant_values
+from ..constant_evaluation import (
+    eval_integer_binary,
+    eval_integer_constant_expr,
+    integer_constant_values,
+)
 from ..models import Diagnostic, Fix
 from ..rule_helpers import (
     innermost_non_overlapping as _innermost_non_overlapping,
@@ -23,6 +26,8 @@ from ..source import (
     apply_edits,
     code_mask,
     find_matching,
+    index_spans,
+    inside_spans,
     line_number,
     line_starts_in_code,
     split_top_level_arg_spans,
@@ -43,6 +48,7 @@ def _mixed_signed_unsigned_arithmetic(
     facts = rule_context.facts
     constant_values = integer_constant_values(source, rule_context.compiler_facts.ast)
     mask = rule_context.code_mask
+    indexes = index_spans(source)
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
     offset = 0
@@ -140,6 +146,7 @@ def _mixed_signed_unsigned_arithmetic(
                     _inside_attribute_access(source, start, end)
                     or _inside_dict_key(source, start, end)
                     or inside_convert_call(source, start)
+                    or inside_spans(start, indexes)
                     or _inside_loop_declaration(source, start, end)
                     or _inside_range_header(source, start)
                     # VY111 preserves the signed amount expression, including its
@@ -159,8 +166,6 @@ def _mixed_signed_unsigned_arithmetic(
                     or _signed_external_call_arg_target_type(
                         source, start, name, facts, vars_for_line
                     )
-                    is not None
-                    or _signed_subscript_key_target_type(source, start, name, vars_for_line, facts)
                     is not None
                     or (
                         comparison_target is None
@@ -200,7 +205,7 @@ def _mixed_signed_unsigned_arithmetic(
                 if (
                     _inside_attribute_access(source, start, end)
                     or _inside_dict_key(source, start, end)
-                    or (_inside_subscript(source, start) and subscript_target is None)
+                    or (inside_spans(start, indexes) and subscript_target is None)
                     or inside_convert_call(source, start)
                     or _inside_loop_declaration(source, start, end)
                     or _inside_range_header(source, start)
@@ -287,6 +292,7 @@ def _mixed_signed_unsigned_arithmetic(
                     or _inside_dict_key(source, start, end)
                     or inside_convert_call(source, start)
                     or _inside_any_convert_call(source, start)
+                    or inside_spans(start, indexes)
                     or _inside_loop_declaration(source, start, end)
                     or _inside_range_header(source, start)
                     or _inside_type_subscript(source, start)
@@ -337,6 +343,7 @@ def _mixed_signed_unsigned_arithmetic(
         close = find_matching(source, match.end() - 1)
         if close is None:
             continue
+        inner_indexes = [span for span in indexes if match.end() < span[0] < close]
         arg_spans = split_top_level_arg_spans(source[match.end() : close])
         if arg_spans is None or len(arg_spans) != 2:
             continue
@@ -356,6 +363,7 @@ def _mixed_signed_unsigned_arithmetic(
             line_no,
             vars_for_line,
             facts,
+            inner_indexes,
         )
         edits.extend(mixed_edits)
         fixes.extend(mixed_fixes)
@@ -369,6 +377,7 @@ def _mixed_signed_unsigned_arithmetic(
             line_no,
             vars_for_line,
             facts,
+            inner_indexes,
         )
         edits.extend(unsafe_edits)
         fixes.extend(unsafe_fixes)
@@ -386,6 +395,7 @@ def _mixed_signed_unsigned_arithmetic(
                 if (
                     _inside_attribute_access(source, start, end)
                     or _inside_nested_convert_call(source, start, match.end() - 1)
+                    or inside_spans(start, inner_indexes)
                     or _inside_type_subscript(source, start)
                 ):
                     continue
@@ -400,7 +410,6 @@ def _mixed_signed_unsigned_arithmetic(
                         replacement,
                     )
                 )
-    mask = rule_context.code_mask
     max_value_edits, max_value_fixes = _max_value_comparison_casts(source, facts, mask)
     edits.extend(max_value_edits)
     fixes.extend(max_value_fixes)
@@ -414,51 +423,9 @@ def _mixed_signed_unsigned_arithmetic(
     )
     edits.extend(narrow_comparison_edits)
     fixes.extend(narrow_comparison_fixes)
-    subscript_convert_edits, subscript_convert_fixes = _unsigned_subscript_signed_convert_casts(
-        source, facts, mask
-    )
-    edits.extend(subscript_convert_edits)
-    fixes.extend(subscript_convert_fixes)
-    for bracket in re.finditer(r"\[", source):
-        if not span_is_code(mask, bracket.start(), bracket.end()):
-            continue
-        close = find_matching(source, bracket.start(), "[", "]")
-        if close is None:
-            continue
-        expr = source[bracket.end() : close]
-        line_no = line_number(source, bracket.start())
-        vars_for_line = facts.vars_at_line(line_no)
-        index_expects_unsigned = _subscript_index_expects_unsigned(
-            source, bracket.start(), vars_for_line
-        )
-        if not (_has_unsigned_context(expr, vars_for_line) or index_expects_unsigned):
-            continue
-        for name, type_name in sorted(
-            vars_for_line.items(), key=lambda item: len(item[0]), reverse=True
-        ):
-            if not _is_signed_integer_type(type_name):
-                continue
-            for name_match in re.finditer(rf"\b{re.escape(name)}\b", expr):
-                start = bracket.end() + name_match.start()
-                end = bracket.end() + name_match.end()
-                if (
-                    _inside_attribute_access(source, start, end)
-                    or inside_convert_call(source, start)
-                    or _inside_type_subscript(source, start)
-                    or not _inside_array_subscript(source, start, vars_for_line)
-                ):
-                    continue
-                replacement = f"convert({name}, uint256)"
-                edits.append(TextEdit(start, end, replacement))
-                fixes.append(
-                    Fix(
-                        "VY052",
-                        line_no,
-                        "converted signed integer inside uint array index",
-                        name,
-                        replacement,
-                    )
-                )
+    index_edits, index_fixes = _index_operand_casts(source, facts, mask, indexes, constant_values)
+    edits.extend(index_edits)
+    fixes.extend(index_fixes)
     selected_edits, selected_fixes = _innermost_non_overlapping(edits, fixes)
     current = apply_edits(source, selected_edits)
     cleanup_edits, cleanup_fixes = _signed_loop_comparison_convert_cleanup(
@@ -468,7 +435,11 @@ def _mixed_signed_unsigned_arithmetic(
     return_edits, return_fixes = _signed_return_unsigned_unsafe_shift_casts(
         current, parse_source_facts(current), code_mask(current)
     )
-    return apply_edits(current, return_edits), selected_fixes + cleanup_fixes + return_fixes, []
+    return (
+        apply_edits(current, return_edits),
+        selected_fixes + cleanup_fixes + return_fixes,
+        _constant_wrapping_index_diagnostics(source, facts, mask, indexes, constant_values),
+    )
 
 
 def _max_value_comparison_casts(
@@ -694,73 +665,155 @@ def _narrow_unsigned_comparison_arithmetic_casts(
     return edits, fixes
 
 
-def _unsigned_subscript_signed_convert_casts(
-    source: str, facts: SourceFacts, mask: list[bool]
+def _index_operand_casts(
+    source: str,
+    facts: SourceFacts,
+    mask: list[bool],
+    indexes: list[tuple[int, int]],
+    constant_values: dict[str, int],
 ) -> tuple[list[TextEdit], list[Fix]]:
+    """Cast signed constants to ``uint256`` in the indexes whose own operands are unsigned.
+
+    An array index may have any integer type; a mapping key has the mapping's.
+    """
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
-    for bracket in re.finditer(r"\[", source):
-        if not span_is_code(mask, bracket.start(), bracket.end()):
-            continue
-        close = find_matching(source, bracket.start(), "[", "]")
-        if close is None:
-            continue
-        line_no = line_number(source, bracket.start())
+    for start, end in indexes:
+        line_no = line_number(source, start)
         vars_for_line = facts.vars_at_line(line_no)
-        if not _subscript_index_expects_unsigned(source, bracket.start(), vars_for_line):
+        expr = _index_text(source, mask, indexes, start, end)
+        unsigned_key = _is_unsigned_integer_type(
+            _mapping_key_type(source, start, vars_for_line, facts)
+        )
+        if not (
+            unsigned_key or _has_unsigned_context(_without_signed_converts(expr), vars_for_line)
+        ):
             continue
-        expr_start = bracket.end()
-        expr = source[expr_start:close]
-        for match in re.finditer(r"\bconvert\s*\(", expr):
-            absolute_start = expr_start + match.start()
-            absolute_open = expr_start + match.end() - 1
-            absolute_close = find_matching(source, absolute_open)
-            if absolute_close is None or absolute_close > close:
+        counters = facts.loop_vars_at_line(line_no)
+        for match in re.finditer(r"\b[A-Za-z_][A-Za-z0-9_]*\b", expr):
+            name = match[0]
+            cast_start, cast_end = start + match.start(), start + match.end()
+            if (
+                not _is_signed_integer_type(vars_for_line.get(name))
+                or not (
+                    unsigned_key
+                    if name in counters
+                    else _integer_value_fits_type(constant_values.get(name, -1), "uint256")
+                )
+                or _inside_attribute_access(source, cast_start, cast_end)
+                or inside_convert_call(source, cast_start)
+            ):
                 continue
-            arg_spans = split_top_level_arg_spans(source[absolute_open + 1 : absolute_close])
-            if arg_spans is None or len(arg_spans) != 2:
-                continue
-            inner_start, inner_end, inner = arg_spans[0]
-            _target_start, _target_end, target_type = arg_spans[1]
-            if not _is_signed_integer_type(target_type):
-                continue
-            if not _is_unsigned_integer_expression(inner, vars_for_line, facts):
-                continue
-            replacement = source[absolute_open + 1 + inner_start : absolute_open + 1 + inner_end]
-            if re.search(r"[-+*/%]", replacement):
-                replacement = f"({replacement})"
-            before = source[absolute_start : absolute_close + 1]
-            edits.append(TextEdit(absolute_start, absolute_close + 1, replacement))
+            replacement = f"convert({name}, uint256)"
+            edits.append(TextEdit(cast_start, cast_end, replacement))
             fixes.append(
                 Fix(
                     "VY052",
                     line_no,
-                    "removed signed cast from unsigned array index arithmetic",
-                    before,
+                    "converted signed integer inside unsigned index",
+                    name,
                     replacement,
                 )
             )
     return edits, fixes
 
 
+def _constant_wrapping_index_diagnostics(
+    source: str,
+    facts: SourceFacts,
+    mask: list[bool],
+    indexes: list[tuple[int, int]],
+    constant_values: dict[str, int],
+) -> list[Diagnostic]:
+    """Report arithmetic on constants alone that may wrap in an array index.
+
+    Compilers before 0.4.0 read such constants as bare literals and chose the width the
+    arithmetic wraps at from their values. Nothing else in an array index sets that width.
+    """
+    diagnostics = []
+    for start, end in indexes:
+        line_no = line_number(source, start)
+        vars_for_line = facts.vars_at_line(line_no)
+        if _mapping_key_type(source, start, vars_for_line, facts) is not None:
+            continue
+        expr = _index_text(source, mask, indexes, start, end)
+        for match in re.finditer(r"\bunsafe_(add|sub|mul|div)\s*\(", expr):
+            close = find_matching(expr, match.end() - 1)
+            if close is None:
+                continue
+            arguments = expr[match.end() : close]
+            if not _has_typed_operand(arguments, vars_for_line, facts) and _may_wrap(
+                match[1], arguments, constant_values
+            ):
+                diagnostics.append(
+                    Diagnostic(
+                        "VYD027",
+                        line_number(source, start + match.start()),
+                        f"unsafe_{match[1]} on constants alone in an array index wraps at a "
+                        "width the target compiler may not choose; convert an operand to the "
+                        "intended type",
+                        "error",
+                    )
+                )
+    return diagnostics
+
+
+def _may_wrap(operation: str, arguments: str, constant_values: dict[str, int]) -> bool:
+    """Return whether some integer type holds both arguments and not the result."""
+    values = [
+        eval_integer_constant_expr(argument, constant_values)
+        for argument in split_top_level_args(arguments) or []
+    ]
+    if len(values) != 2 or None in values:
+        return True
+    left, right = values
+    operator = {"add": "Add", "sub": "Sub", "mul": "Mult", "div": "FloorDiv"}[operation]
+    result = eval_integer_binary(operator, left, right)
+    return result is None or not min(left, right, 0) <= result <= max(left, right, 127)
+
+
+def _has_typed_operand(expr: str, vars_for_line: dict[str, str], facts: SourceFacts) -> bool:
+    """Return whether anything but literals and constants can set the type of ``expr``."""
+    return re.search(r"\.\s*[A-Za-z_]|\bconvert\s*\(", expr) is not None or any(
+        name in vars_for_line and "constant(" not in facts.global_vars.get(name, "")
+        for name in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", expr)
+    )
+
+
+def _index_text(
+    source: str, mask: list[bool], indexes: list[tuple[int, int]], start: int, end: int
+) -> str:
+    """Return the code of one index, blanking the indexes inside it, which have their own types."""
+    nested = [span for span in indexes if start < span[0] < end]
+    code = "".join(
+        source[offset] if mask[offset] and not inside_spans(offset, nested) else " "
+        for offset in range(start, end)
+    )
+    # The mask counts the prefix of a bytes literal as code.
+    for prefix in re.finditer(r"\b[bx](?=[\"'])", source[start:end]):
+        code = code[: prefix.start()] + " " + code[prefix.end() :]
+    return code
+
+
+def _without_signed_converts(expr: str) -> str:
+    """Blank the ``convert(..., intN)`` calls, whose operands don't set the type around them."""
+    for match in re.finditer(r"\bconvert\s*\(", expr):
+        close = find_matching(expr, match.end() - 1)
+        if close is not None and re.search(r",\s*int\d*\s*\Z", expr[match.end() : close]):
+            expr = expr[: match.start()] + " " * (close + 1 - match.start()) + expr[close + 1 :]
+    return expr
+
+
+def _mapping_key_type(
+    source: str, start: int, vars_for_line: dict[str, str], facts: SourceFacts
+) -> str | None:
+    line_start = source.rfind("\n", 0, start) + 1
+    root = _subscript_root(source, line_start, start - 1)
+    return indexed_key_type(_root_type(root, vars_for_line, facts)) if root is not None else None
+
+
 def _nonnegative_integer_literal(expr: str) -> bool:
     return re.fullmatch(r"(?:0|[1-9][0-9_]*)", expr) is not None
-
-
-def _is_unsigned_integer_expression(
-    expr: str, vars_for_line: dict[str, str], facts: SourceFacts
-) -> bool:
-    expr = expr.strip()
-    if _is_unsigned_integer_type(infer_expr_type(expr, vars_for_line, facts)):
-        return True
-    if _nonnegative_integer_literal(expr):
-        return True
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\s*[-+*]\s*(?:[A-Za-z_][A-Za-z0-9_]*|[0-9][0-9_]*))*", expr):
-        return False
-    identifiers = re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", expr)
-    if not identifiers:
-        return False
-    return all(_is_unsigned_integer_type(infer_expr_type(name, vars_for_line, facts)) for name in identifiers)
 
 
 def _signed_convert_mixed_integer_casts(
@@ -773,8 +826,9 @@ def _signed_convert_mixed_integer_casts(
     line_no: int,
     vars_for_line: dict[str, str],
     facts: SourceFacts,
+    indexes: list[tuple[int, int]],
 ) -> tuple[list[TextEdit], list[Fix]]:
-    if not _expression_has_signed_integer(expr, vars_for_line, facts):
+    if not _expression_has_signed_integer(expr, expr_start, vars_for_line, facts, indexes):
         return [], []
     replacements: list[tuple[int, int, str, str]] = []
     for name, type_name in sorted(vars_for_line.items(), key=lambda item: len(item[0]), reverse=True):
@@ -783,8 +837,8 @@ def _signed_convert_mixed_integer_casts(
         for match in re.finditer(rf"\b{re.escape(name)}\b", expr):
             start = expr_start + match.start()
             end = expr_start + match.end()
-            if _inside_nested_convert_call(source, start, expr_start - 1) or _inside_type_subscript(
-                source, start
+            if inside_spans(start, indexes) or _inside_nested_convert_call(
+                source, start, expr_start - 1
             ) or _unsigned_internal_call_arg_context(
                 source, start, facts
             ) or _unsigned_external_call_arg_context(
@@ -821,13 +875,18 @@ def _signed_convert_unsafe_literal_casts(
     line_no: int,
     vars_for_line: dict[str, str],
     facts: SourceFacts,
+    indexes: list[tuple[int, int]],
 ) -> tuple[list[TextEdit], list[Fix]]:
-    if not _is_signed_integer_type(target_type):
+    if not _is_signed_integer_type(target_type) or _has_signed_index(
+        expr, expr_start, vars_for_line, facts, indexes
+    ):
         return [], []
     replacements: list[tuple[int, int, str, str]] = []
     for match in re.finditer(r"\bunsafe_(?:add|mul|sub)\s*\(", expr):
         absolute_open = expr_start + match.end() - 1
-        if _inside_nested_convert_call(source, absolute_open, expr_start - 1):
+        if inside_spans(absolute_open, indexes) or _inside_nested_convert_call(
+            source, absolute_open, expr_start - 1
+        ):
             continue
         absolute_close = find_matching(source, absolute_open)
         if absolute_close is None:
@@ -966,14 +1025,40 @@ def _signed_return_unsigned_unsafe_shift_casts(
 
 
 def _expression_has_signed_integer(
-    expr: str, vars_for_line: dict[str, str], facts: SourceFacts
+    expr: str,
+    expr_start: int,
+    vars_for_line: dict[str, str],
+    facts: SourceFacts,
+    indexes: list[tuple[int, int]],
 ) -> bool:
-    for name in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", expr):
-        if name not in facts.global_vars and _is_signed_integer_type(
-            infer_expr_type(name, vars_for_line, facts)
-        ):
-            return True
-    return False
+    return any(
+        not inside_spans(expr_start + offset, indexes)
+        for offset in _signed_variable_offsets(expr, vars_for_line, facts)
+    )
+
+
+def _has_signed_index(
+    expr: str,
+    expr_start: int,
+    vars_for_line: dict[str, str],
+    facts: SourceFacts,
+    indexes: list[tuple[int, int]],
+) -> bool:
+    return any(
+        inside_spans(expr_start + offset, indexes)
+        for offset in _signed_variable_offsets(expr, vars_for_line, facts)
+    )
+
+
+def _signed_variable_offsets(
+    expr: str, vars_for_line: dict[str, str], facts: SourceFacts
+) -> list[int]:
+    return [
+        match.start()
+        for match in re.finditer(r"\b[A-Za-z_][A-Za-z0-9_]*\b", expr)
+        if match[0] not in facts.global_vars
+        and _is_signed_integer_type(infer_expr_type(match[0], vars_for_line, facts))
+    ]
 
 
 def _signed_name_has_unsigned_context(
@@ -995,8 +1080,6 @@ def _signed_name_has_unsigned_context(
     ):
         return False
     if _is_unsigned_integer_type(lhs_type):
-        return True
-    if _inside_array_subscript(source, index, vars_for_line):
         return True
     return _has_unsigned_context(
         _local_expression(source, index), vars_for_line
@@ -1404,53 +1487,12 @@ def _local_expression(source: str, index: int) -> str:
     return expr[:comment_start] if comment_start is not None else expr
 
 
-def _inside_array_subscript(source: str, index: int, vars_for_line: dict[str, str]) -> bool:
-    line_start = source.rfind("\n", 0, index) + 1
-    open_index = source.rfind("[", line_start, index)
-    if open_index == -1:
-        return False
-    close_index = find_matching(source, open_index, "[", "]")
-    if close_index is None or not (open_index < index < close_index):
-        return False
-    root = _subscript_root(source, line_start, open_index)
-    if root is None:
-        return False
-    return _subscript_expects_unsigned(root, vars_for_line)
-
-
-def _inside_subscript(source: str, index: int) -> bool:
-    line_start = source.rfind("\n", 0, index) + 1
-    open_index = source.rfind("[", line_start, index)
-    if open_index == -1:
-        return False
-    close_index = find_matching(source, open_index, "[", "]")
-    return close_index is not None and open_index < index < close_index
-
-
-def _subscript_index_expects_unsigned(
-    source: str, open_index: int, vars_for_line: dict[str, str]
-) -> bool:
-    line_start = source.rfind("\n", 0, open_index) + 1
-    root = _subscript_root(source, line_start, open_index)
-    if root is None:
-        return False
-    return _subscript_expects_unsigned(root, vars_for_line)
-
-
 def _subscript_root(source: str, line_start: int, open_index: int) -> str | None:
     root_match = re.search(
         r"((?:self\.)?[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*$",
         source[line_start:open_index],
     )
     return root_match.group(1) if root_match is not None else None
-
-
-def _subscript_expects_unsigned(root: str, vars_for_line: dict[str, str]) -> bool:
-    root_type = _root_type(root, vars_for_line)
-    key_type = indexed_key_type(root_type)
-    if key_type is not None:
-        return _is_unsigned_integer_type(key_type)
-    return indexed_value_type(root_type) is not None
 
 
 def _root_type(
@@ -1560,6 +1602,6 @@ RULES = (
     Rule(
         "mixed_signed_unsigned_arithmetic",
         runner=_mixed_signed_unsigned_arithmetic,
-        changes=(crossing("VY052", (0, 4, 0)),),
+        changes=(crossing("VY052", (0, 4, 0)), crossing("VYD027", (0, 4, 0))),
     ),
 )

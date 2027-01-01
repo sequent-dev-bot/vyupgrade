@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from vyupgrade.rules import apply_rules
 
 
@@ -131,27 +133,6 @@ def f(flag: int128, end: uint256) -> bool:
 
     assert "flag == PROXY_SLASH" in result.source
     assert "convert(PROXY_SLASH, uint256)" not in result.source
-
-
-def test_signed_loop_index_converted_in_uint_index_arithmetic(config) -> None:
-    source = """# @version 0.2.8
-MAX_COIN: constant(int128) = 1
-BASE_N_COINS: constant(int128) = 3
-
-@external
-def f(amounts: uint256[4]) -> uint256[3]:
-    base_amounts: uint256[3] = empty(uint256[3])
-    for i in range(BASE_N_COINS):
-        base_amounts[i] = amounts[i + MAX_COIN]
-    return base_amounts
-"""
-
-    result = apply_rules(source, config())
-
-    assert (
-        "base_amounts[convert(i, uint256)] = "
-        "amounts[convert(i, uint256) + convert(MAX_COIN, uint256)]"
-    ) in result.source
 
 
 def test_signed_constant_converted_in_nested_uint_call_argument(config) -> None:
@@ -309,7 +290,7 @@ def f(n_coins: uint256) -> int128:
     assert "if convert(k, uint256) >= convert(n_coins, int128):" not in result.source
 
 
-def test_signed_loop_comparison_removes_unsigned_subscript_cast(config) -> None:
+def test_signed_loop_comparison_ignores_the_counter_used_as_an_index(config) -> None:
     source = """# @version 0.3.10
 MAX_LONGABLES: constant(int128) = 10
 
@@ -324,7 +305,7 @@ def f(values: DynArray[address, 10]):
 
     result = apply_rules(source, config())
 
-    assert "value: address = values[convert(i, uint256)]" in result.source
+    assert "value: address = values[i]" in result.source
     assert "if i == convert(num_longables, int128) - 1:" in result.source
     assert "if convert(i, uint256) == convert(num_longables, int128) - 1:" not in result.source
 
@@ -850,58 +831,6 @@ def f(pool: address, amount: uint256, i: uint256) -> uint256:
     ) in result.source
 
 
-def test_signed_cast_removed_from_unsigned_subscript_arithmetic(config) -> None:
-    source = """# @version 0.2.16
-MAX_COIN: constant(uint256) = 1
-BASE_N_COINS: constant(uint256) = 2
-
-@external
-def f(i: int128) -> address:
-    base_coins: address[BASE_N_COINS] = empty(address[BASE_N_COINS])
-    return base_coins[i - convert(MAX_COIN, int128)]
-"""
-
-    result = apply_rules(source, config())
-
-    assert "base_coins[convert(i, uint256) - MAX_COIN]" in result.source
-
-
-def test_signed_literal_cast_removed_from_unsigned_subscript_arithmetic(config) -> None:
-    source = """# @version 0.2.16
-MAX_DISCOUNTS: constant(int8) = 10
-
-struct Discount:
-    duration: uint256
-
-discounts: Discount[MAX_DISCOUNTS]
-
-@external
-def f():
-    for i in range(MAX_DISCOUNTS):
-        self.discounts[i] = self.discounts[i - convert(1, int8)]
-"""
-
-    result = apply_rules(source, config())
-
-    assert "self.discounts[convert(i, uint256) - 1]" in result.source
-
-
-def test_unsigned_expression_cast_removed_from_unsigned_subscript_arithmetic(config) -> None:
-    source = """# @version 0.3.10
-META_N_COINS: constant(uint256) = 2
-MAX_COINS: constant(uint256) = 8
-
-@external
-def f(i: int128) -> address:
-    base_coins: DynArray[address, MAX_COINS] = empty(DynArray[address, MAX_COINS])
-    return base_coins[i - convert(META_N_COINS - 1, int128)]
-"""
-
-    result = apply_rules(source, config())
-
-    assert "base_coins[convert(i, uint256) - (META_N_COINS - 1)]" in result.source
-
-
 def test_signed_constant_casted_in_unsigned_subscript_arithmetic(config) -> None:
     source = """# @version 0.2.16
 N_COINS: constant(int128) = 2
@@ -1039,23 +968,6 @@ def wad_exp(r: int256, k: int256) -> int256:
     ) in result.source
 
 
-def test_signed_loop_index_casted_in_unsigned_subscript_arithmetic(config) -> None:
-    source = """# @version 0.2.16
-N_COINS: constant(int128) = 2
-
-@external
-def f(dx: uint256) -> uint256[N_COINS]:
-    amounts: uint256[N_COINS] = empty(uint256[N_COINS])
-    for i in range(N_COINS):
-        amounts[i - (N_COINS - 1)] = dx
-    return amounts
-"""
-
-    result = apply_rules(source, config())
-
-    assert "amounts[convert(i, uint256) - (convert(N_COINS, uint256) - 1)] = dx" in result.source
-
-
 def test_signed_assignment_after_subscript_is_not_treated_as_index_context(config) -> None:
     source = """# @version 0.2.16
 gauge_types_: HashMap[address, int128]
@@ -1141,30 +1053,8 @@ def f(amounts: uint256[N_COINS], deposit: bool):
 
     assert "for convert(k, uint256):" not in result.source
     assert result.source.count("for k: int128 in range(N_COINS):") == 3
-    assert "xp[convert(k, uint256)] += amounts[convert(k, uint256)]" in result.source
+    assert "xp[k] += amounts[k]" in result.source
     assert "for k: uint256 in range(convert(N_COINS, uint256)-1, bound=2):" in result.source
-
-
-def test_unsafe_sub_array_index_operands_cast_to_unsigned_context(config) -> None:
-    source = """# @version 0.3.10
-MAX_TICKS: constant(int256) = 5
-MAX_TICKS_UINT: constant(uint256) = 5
-
-struct Swap:
-    ticks_in: DynArray[uint256, MAX_TICKS_UINT]
-
-@external
-def f(n_diff: int256) -> uint256:
-    out: Swap = empty(Swap)
-    total: uint256 = 0
-    for k in range(MAX_TICKS):
-        total += out.ticks_in[unsafe_sub(n_diff, k)]
-    return total
-"""
-
-    result = apply_rules(source, config())
-
-    assert "out.ticks_in[unsafe_sub(convert(n_diff, uint256), convert(k, uint256))]" in result.source
 
 
 def test_signed_loop_type_is_not_overwritten_by_later_loop_same_name(config) -> None:
@@ -1247,3 +1137,95 @@ def f(x: int256) -> int256:
 
     assert "for i: uint256 in range(1, 50):" in result.source
     assert "term //= (convert(i, int256) + 1)" in result.source
+
+
+_INDEXES = """# @version 0.3.10
+N: constant(int128) = 2
+U: constant(uint256) = 2
+BELOW: constant(int128) = -1
+b: constant(int128) = 1
+m: HashMap[uint256, uint256]
+signed: HashMap[int128, uint256]
+
+@internal
+def arr() -> uint256[8]:
+    return empty(uint256[8])
+
+@external
+def f(n: int128, u: uint256) -> uint256:
+    xs: uint256[8] = empty(uint256[8])
+    for i in range(N):
+        total: uint256 = {index}
+    return 0
+"""
+
+
+@pytest.mark.parametrize(
+    "index",
+    [
+        "xs[n + 3]",
+        "xs[n + N]",
+        "xs[i + N]",
+        "xs[i - convert(U, int128)]",
+        "xs[convert(u, int128) - N]",
+        "xs[unsafe_sub(n, N)]",
+        "xs[abs(n + N)]",
+        "xs[u + BELOW]",
+        "self.arr()[n + N]",
+        "self.arr()[u + len(b'N')]",
+        "xs[n + U]",
+        "self.signed[n + N]",
+    ],
+)
+def test_index_operands_are_not_cast(config, index) -> None:
+    result = apply_rules(_INDEXES.format(index=index), config())
+
+    assert f"total: uint256 = {index}\n" in result.source
+
+
+@pytest.mark.parametrize(
+    ("index", "expected"),
+    [
+        ("xs[u - N]", "xs[u - convert(N, uint256)]"),
+        ("self.m[N]", "self.m[convert(N, uint256)]"),
+        ("self.m[i + N]", "self.m[convert(i, uint256) + convert(N, uint256)]"),
+        ("xs[xs[n + N] + xs[u - N]]", "xs[xs[n + N] + xs[u - convert(N, uint256)]]"),
+    ],
+)
+def test_signed_constants_are_cast_in_unsigned_indexes(config, index, expected) -> None:
+    result = apply_rules(_INDEXES.format(index=index), config())
+
+    assert f"total: uint256 = {expected}\n" in result.source
+
+
+@pytest.mark.parametrize(
+    "index",
+    [
+        "xs[unsafe_mul(N + N, 127)]",
+        "xs[n << unsafe_mul(N, 254)]",
+        "xs[unsafe_sub(len(b'n'), 128)]",
+        "xs[unsafe_sub(N, 3)]",
+    ],
+)
+def test_wrapping_arithmetic_on_constants_in_an_index_is_an_error(config, index) -> None:
+    result = apply_rules(_INDEXES.format(index=index), config())
+
+    errors = [(diag.rule, diag.line) for diag in result.diagnostics if diag.severity == "error"]
+    assert errors == [("VYD027", 17)]
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "xs[unsafe_sub(n, N)]",
+        "xs[unsafe_sub(convert(N, int16), 1)]",
+        "xs[unsafe_sub(msg.value, 1)]",
+        "xs[unsafe_add(N, 1)]",
+        "self.m[unsafe_mul(N, 127)]",
+        "unsafe_mul(U, 127)",
+    ],
+)
+def test_arithmetic_that_cannot_change_width_is_not_reported(config, expression) -> None:
+    result = apply_rules(_INDEXES.format(index=expression), config())
+
+    assert "VYD027" not in {diag.rule for diag in result.diagnostics}

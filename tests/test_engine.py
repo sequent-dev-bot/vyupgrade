@@ -8,8 +8,15 @@ import pytest
 from vyupgrade import compiler, engine
 from vyupgrade.compiler import CompileResult
 from vyupgrade.engine import MigrationRequest, SourceCompileAttempt
-from vyupgrade.models import Config, Diagnostic, Fix, GeneratedFile, RewriteResult
-from vyupgrade.validation import validation_exit_code
+from vyupgrade.models import (
+    Config,
+    Diagnostic,
+    FileReport,
+    Fix,
+    GeneratedFile,
+    RewriteResult,
+)
+from vyupgrade.validation import decide_run_validation, validation_exit_code
 
 
 VALIDATION_ARTIFACTS = {"abi": [], "method_identifiers": {}, "layout": {}}
@@ -394,6 +401,33 @@ def test_dependency_validation_aggregates_multiple_consumer_roots(
     assert dependency_report.target_compile == "failed"
     assert dependency_report.validation_decision.status == "blocked"
     assert dependency_report.validation_decision.blockers == ()
+
+
+@pytest.mark.parametrize("mode", ["direct", "consumer-roots"])
+def test_error_diagnostic_blocks_a_changed_file(tmp_path: Path, mode: str) -> None:
+    root = FileReport(tmp_path / "root.vy")
+    report = FileReport(
+        tmp_path / "entry.vy",
+        validation_mode=mode,
+        consumer_roots=(root.path,),
+        source_compile="passed",
+        target_compile="passed",
+        abi_equal=True,
+        method_ids_equal=True,
+        storage_layout_equal=True,
+        diagnostics=[Diagnostic("VYD027", 1, "unsafe", "error"), Diagnostic("VYD009", 1, "evm")],
+    )
+
+    unchanged = decide_run_validation((root, report), _config(tmp_path))
+    report.changed = True
+    changed = decide_run_validation((root, report), _config(tmp_path))
+
+    assert unchanged.write_allowed
+    assert [(issue.code, issue.message) for issue in changed.blockers] == [
+        ("error_diagnostic", "VYD027: unsafe")
+    ]
+    assert not changed.write_allowed
+    assert validation_exit_code(changed) == 5
 
 
 def test_dependency_validation_fails_closed_without_consumer_roots(

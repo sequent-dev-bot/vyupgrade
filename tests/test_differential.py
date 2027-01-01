@@ -455,6 +455,48 @@ def f(data: bytes32) -> bool:
         assert [_call(d, "f(bytes32)", word) for d in deployments] == [int(word == selector)] * 2
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        "return xs[n + 3]",
+        "return xs[unsafe_sub(n, -3)]",
+        "return xs[unsafe_add(TWO, 1)]",
+        "return xs[abs(n + BELOW)]",
+        "return self.arr()[n + 3]",
+        "return self.arr()[convert(n + 3, uint256) + len(b'BELOW')]",
+        "total: uint256 = self.arr()[n + BELOW]\n    return total",
+        "total: uint256 = 0\n    for i in range(-2, 1):\n        total = total * 9 + xs[i + 3]"
+        "\n    return total",
+        "total: uint256 = 0\n    for i in range(xs[n + 3], bound=6):\n        total += i\n    return total",
+        "return convert(convert(max_value(uint256) >> xs[n + 3], int256), uint256)",
+        "return convert(convert(max_value(uint256) >> ys[n + 3], int256), uint256)",
+        "return convert(convert(max_value(uint256) >> xs\n        [n + 3], int256), uint256)",
+    ],
+)
+def test_signed_array_indexes_preserve_executed_results(tmp_path, body):
+    source = f"""# @version 0.3.10
+BELOW: constant(int256) = -1
+TWO: constant(int16) = 2
+
+@internal
+def arr() -> uint256[6]:
+    return [1, 2, 3, 4, 5, 6]
+
+@external
+def f(ys: uint256[6], n: int256) -> uint256:
+    xs: uint256[6] = [1, 2, 3, 4, 5, 6]
+    {body}
+"""
+    source_contract, migrated = _migration_pair(tmp_path, source)
+    signature = "f(uint256[6],int256)"
+
+    for n in range(-5, 5):
+        arguments = (1, 2, 3, 4, 5, 6, n)
+        assert _outcome(source_contract, signature, *arguments) == _outcome(
+            migrated, signature, *arguments
+        ), n
+
+
 def test_max_length_array_to_mapping_blocks_write(tmp_path):
     path = tmp_path / "entry.vy"
     source = """# @version 0.3.7

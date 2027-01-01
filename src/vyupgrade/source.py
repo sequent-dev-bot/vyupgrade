@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import io
+import keyword
 import re
 import tokenize
 from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import pairwise
 
 
 IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -243,6 +245,29 @@ def _matching_delimiter(
     if not 0 <= index < len(source) or source[index] != opening:
         return None
     return _delimiter_pairs(source).get(index)
+
+
+def index_spans(source: str) -> list[tuple[int, int]]:
+    """Return the span inside each subscript's brackets, leaving out literal lists."""
+    offsets = line_offsets(source)
+    spans = []
+    for statement in logical_statement_tokens(source):
+        for previous, token in pairwise(statement):
+            if token.string == "[" and (
+                previous.string in {")", "]"}
+                or (previous.type == tokenize.NAME
+                and not keyword.iskeyword(previous.string))
+            ):
+                row, column = token.start
+                start = offsets[row - 1] + column
+                end = find_matching(source, start, "[", "]")
+                if end is not None:
+                    spans.append((start + 1, end))
+    return spans
+
+
+def inside_spans(index: int, spans: list[tuple[int, int]]) -> bool:
+    return any(start <= index < end for start, end in spans)
 
 
 def find_matching(

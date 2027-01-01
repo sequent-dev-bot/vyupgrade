@@ -47,6 +47,7 @@ Severity = Literal["info", "warning", "error"]
 ValidationDecisionStatus = Literal["not-required", "passed", "waived", "blocked"]
 ValidationMode = Literal["direct", "consumer-roots"]
 ValidationIssueCode = Literal[
+    "error_diagnostic",
     "consumer_roots_unavailable",
     "target_compile_failed",
     "target_artifacts_unavailable",
