@@ -2999,8 +2999,9 @@ def test_real_compiler_zero_bound_dynarray_storage_validates(tmp_path: Path) -> 
     [
         ("0.3.1", "Q: constant(int256) = 7\nW: constant(int256) = 2", "n + Q / W", 2),
         ("0.3.10", "Q: constant(int16) = 127", "unsafe_mul(Q + Q, 127)", 5),
+        ("0.3.10", "Q: constant(int128) = min(1, 2)", "self.codesize % 4 + Q", 2),
     ],
-    ids=["mixed-types", "constant-wrapping"],
+    ids=["mixed-types", "constant-wrapping", "own-size"],
 )
 def test_unsafe_array_index_is_not_written(
     tmp_path: Path, version: str, constants: str, index: str, exit_code: int

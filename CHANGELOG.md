@@ -9,6 +9,9 @@
 - `VY052` and `VY056` no longer cast names inside an index because of the
   expression around it, and no longer move a signed `convert(...)` inward
   because of a signed name inside an index.
+- `VY052` leaves an index such as `xs[self.codesize % 4 + N]` as written and
+  reports it, because a newer compiler changes the contract's own `codesize`
+  and with it the element. `--aggressive` casts `N`.
 - `VYD027` blocks the write when wrapping arithmetic on constants alone in an
   index may wrap at a different width. The JSON report lists it as an
   `error_diagnostic` validation blocker, and the exit code is `5`.

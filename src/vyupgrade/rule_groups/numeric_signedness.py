@@ -427,7 +427,9 @@ def _mixed_signed_unsigned_arithmetic(
     )
     edits.extend(narrow_comparison_edits)
     fixes.extend(narrow_comparison_fixes)
-    index_edits, index_fixes = _index_operand_casts(source, code, indexes, constant_values)
+    index_edits, index_fixes, diagnostics = _index_operand_casts(
+        source, code, indexes, constant_values, aggressive=rule_context.config.aggressive
+    )
     edits.extend(index_edits)
     fixes.extend(index_fixes)
     selected_edits, selected_fixes = _innermost_non_overlapping(edits, fixes)
@@ -442,7 +444,7 @@ def _mixed_signed_unsigned_arithmetic(
     return (
         apply_edits(current, return_edits),
         selected_fixes + cleanup_fixes + return_fixes,
-        [],
+        diagnostics,
     )
 
 
@@ -678,13 +680,16 @@ def _index_operand_casts(
     code: str,
     indexes: list[tuple[int, int]],
     constant_values: dict[str, int],
-) -> tuple[list[TextEdit], list[Fix]]:
+    *,
+    aggressive: bool,
+) -> tuple[list[TextEdit], list[Fix], list[Diagnostic]]:
     """Cast signed constants to ``uint256`` where an index needs or already has unsigned operands.
 
     An array index may have any integer type; a mapping key has the mapping's.
     """
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
+    diagnostics: list[Diagnostic] = []
     facts = parse_source_facts(source, plain_types=True)
     for start, end in indexes:
         index = _parse_index(source, start, end)
@@ -695,7 +700,7 @@ def _index_operand_casts(
         counters = facts.loop_vars_at_line(line_no)
         key_type = _mapping_key_type(code, start - 1, vars_for_line, facts)
         key_operands = [] if key_type is None else list(_operands(index))
-        unsigned: dict[ast.expr, None] = {}
+        casts: dict[ast.expr, None] = {}
         for expressions, required_type in _typed_groups(index, key_type, vars_for_line, facts):
             operands = [operand for part in expressions for operand in _operands(part)]
             types = [
@@ -703,28 +708,41 @@ def _index_operand_casts(
                 for operand in operands
                 if not isinstance(operand, ast.Constant)
             ] if required_type is None else [required_type]
-            if not types or any(map(_is_unsigned_integer_type, types)):
-                # The target compiler takes only unsigned shift amounts, of a literal too.
-                amounts = [
-                    operand
-                    for part in expressions
-                    for amount in _shift_amounts(part)
-                    for operand in _operands(amount)
-                ]
-                unsigned |= dict.fromkeys(operands + amounts)
-        for operand in unsigned:
-            if (
-                not isinstance(operand, ast.Name)
-                or not _is_signed_integer_type(vars_for_line.get(operand.id))
-                or not (
+            if types and not any(map(_is_unsigned_integer_type, types)):
+                continue
+            # The target compiler takes only unsigned shift amounts, of a literal too.
+            amounts = [
+                operand
+                for part in expressions
+                for amount in _shift_amounts(part)
+                for operand in _operands(amount)
+            ]
+            names = [
+                operand
+                for operand in operands + amounts
+                if isinstance(operand, ast.Name)
+                and _is_signed_integer_type(vars_for_line.get(operand.id))
+                and (
                     operand in key_operands
                     if operand.id in counters
                     else _is_constant(operand.id, facts)
                     # Beside an unsigned operand the source compiler took no negative value.
                     and _integer_value_fits_type(constant_values.get(operand.id, 0), "uint256")
                 )
-            ):
-                continue
+            ]
+            if names and any(_may_read_own_size(part, vars_for_line, facts) for part in expressions):
+                diagnostics.append(
+                    Diagnostic(
+                        "VY052",
+                        line_no,
+                        "the index may depend on this contract's own codesize, which changes "
+                        "with the compiler; review it and use --aggressive to cast its constants",
+                    )
+                )
+                if not aggressive:
+                    continue
+            casts |= dict.fromkeys(names)
+        for operand in casts:
             name_start, name_end = _node_span(source, start, operand)
             name = source[name_start:name_end]
             replacement = f"convert({name}, uint256)"
@@ -738,7 +756,7 @@ def _index_operand_casts(
                     replacement,
                 )
             )
-    return edits, fixes
+    return edits, fixes, diagnostics
 
 
 def _parse_index(source: str, start: int, end: int) -> ast.expr | None:
@@ -912,6 +930,25 @@ def _node_type(
         if plain.attr in {"balance", "codesize"} and receiver_type == "address":
             return "uint256"
     return type_name
+
+
+def _may_read_own_size(
+    node: ast.expr, vars_for_line: dict[str, str], facts: SourceFacts
+) -> bool:
+    """Return whether ``node`` reads the ``codesize`` of an address not known at compile time."""
+    variables = {"self"} | {name for name in vars_for_line if not _is_constant(name, facts)}
+    return any(
+        isinstance(part, ast.Attribute)
+        and part.attr == "codesize"
+        and _node_type(part.value, vars_for_line, facts) == "address"
+        and any(
+            isinstance(child, ast.Attribute)
+            or (isinstance(child, ast.Name) and child.id in variables)
+            for receiver in _operands(part.value)
+            for child in ast.walk(receiver)
+        )
+        for part in ast.walk(node)
+    )
 
 
 def _call_type(

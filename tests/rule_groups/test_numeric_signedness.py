@@ -1150,6 +1150,7 @@ signed: HashMap[int128, uint256]
 nested: HashMap[uint256, HashMap[uint256, uint256]]
 SPACED: public(constant (int16)) = 127
 FOLDED: constant(int128) = min(2, 3)
+OWNER: constant(address) = 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045
 queue: DynArray[uint256, 8]
 spaced: HashMap [uint256, uint256]
 opened: public (HashMap[uint256, uint256])
@@ -1165,6 +1166,7 @@ struct lowercase:
 struct Position:
     balance: int128
     shares: (uint256)
+    codesize: uint256
 
 struct Reserve:
     gas: int128
@@ -1335,8 +1337,14 @@ def test_index_operands_are_not_cast(config, index) -> None:
             "xs[(p if u > 2 else p).shares - convert(N, uint256)]",
         ),
         (
-            "xs[(tx.origin if u > 2 else msg.sender).codesize - N]",
-            "xs[(tx.origin if u > 2 else msg.sender).codesize - convert(N, uint256)]",
+            "xs[(tx.origin if u > 2 else msg.sender).balance - N]",
+            "xs[(tx.origin if u > 2 else msg.sender).balance - convert(N, uint256)]",
+        ),
+        ("xs[p.codesize - N]", "xs[p.codesize - convert(N, uint256)]"),
+        ("xs[OWNER.codesize - N]", "xs[OWNER.codesize - convert(N, uint256)]"),
+        (
+            "self.nested[self.codesize][u - N]",
+            "self.nested[self.codesize][u - convert(N, uint256)]",
         ),
         (
             "xs[Oracle(self).address.balance - N]",
@@ -1372,6 +1380,36 @@ def test_signed_constants_are_cast_in_unsigned_indexes(config, index, expected) 
     result = apply_rules(_INDEXES.format(index=index), config())
 
     assert f"total: uint256 = {expected}\n" in result.source
+    assert "VY052" not in {diag.rule for diag in result.diagnostics}
+
+
+@pytest.mark.parametrize(
+    ("index", "aggressive"),
+    [
+        ("xs[self.codesize - N]", "xs[self.codesize - convert(N, uint256)]"),
+        ("self.m[self.codesize % 4 + N]", "self.m[self.codesize % 4 + convert(N, uint256)]"),
+        (
+            "xs[(OWNER if u > 2 else msg.sender).codesize - N]",
+            "xs[(OWNER if u > 2 else msg.sender).codesize - convert(N, uint256)]",
+        ),
+        (
+            "xs[Oracle(self).address.codesize - N]",
+            "xs[Oracle(self).address.codesize - convert(N, uint256)]",
+        ),
+        ("xs[xs[self.codesize % 2] - N]", "xs[xs[self.codesize % 2] - convert(N, uint256)]"),
+        ("xs[u >> self.codesize % (N + 1)]", "xs[u >> self.codesize % (convert(N, uint256) + 1)]"),
+    ],
+)
+def test_index_on_the_contracts_own_size_is_cast_only_in_aggressive_mode(
+    config, index, aggressive
+) -> None:
+    source = _INDEXES.format(index=index)
+
+    for options, expected in (({}, index), ({"aggressive": True}, aggressive)):
+        result = apply_rules(source, config(**options))
+
+        assert f"total: uint256 = {expected}\n" in result.source
+        assert {diag.line for diag in result.diagnostics if diag.rule == "VY052"} == {71}
 
 
 @pytest.mark.parametrize(
@@ -1396,7 +1434,7 @@ def test_wrapping_arithmetic_on_constants_in_an_index_is_an_error(config, index)
     result = apply_rules(_INDEXES.format(index=index), config())
 
     errors = [(diag.rule, diag.line) for diag in result.diagnostics if diag.severity == "error"]
-    assert errors == [("VYD027", 69)]
+    assert errors == [("VYD027", 71)]
 
 
 @pytest.mark.parametrize(

@@ -238,7 +238,9 @@ modern Python interpreter.
   the write when `unsafe_add`, `unsafe_sub`, `unsafe_mul` or `unsafe_div` on
   constants alone may wrap in an index, because older compilers chose the width
   from the values. Arithmetic with a mapping key's type wraps at the key's width
-  and is not reported.
+  and is not reported. An index that reads the `codesize` of an address which may
+  be the contract itself is reported and needs `--aggressive` for its casts,
+  because a newer compiler changes that size.
 - Dynamic `Bytes[N]` declarations and call arguments initialized from hex byte
   literals: `VY053` rewrites the literal to a byte string form accepted by
   modern Vyper.
