@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import re
 import tokenize
-from collections.abc import Iterator
-from dataclasses import dataclass, field, replace
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
 from functools import cached_property
 
 from .constant_evaluation import integer_constant_values
@@ -67,8 +67,6 @@ class SourceFacts:
     flags_or_enums: set[str] = field(default_factory=set)
     storage_vars: dict[str, str] = field(default_factory=dict)
     global_vars: dict[str, str] = field(default_factory=dict)
-    # Declared as ``public (...)``, with a space. Only ``with_plain_types`` has them.
-    spaced_declarations: dict[str, str] = field(default_factory=dict)
     local_declarations: dict[int, tuple[str, str]] = field(default_factory=dict)
     assignment_rhs_columns: dict[int, int] = field(default_factory=dict)
     function_vars: dict[int, dict[str, str]] = field(default_factory=dict)
@@ -125,26 +123,6 @@ class SourceFacts:
                 variables[binding.name] = typ
         return variables
 
-    def with_plain_types(self) -> SourceFacts:
-        """Return these facts with the types of everything but variables spelled plainly."""
-        return replace(
-            self,
-            interface_returns={
-                name: plain_types(returns) for name, returns in self.interface_returns.items()
-            },
-            interface_params={
-                name: {method: plain_types(params) for method, params in methods.items()}
-                for name, methods in self.interface_params.items()
-            },
-            struct_fields={name: plain_types(types) for name, types in self.struct_fields.items()},
-            global_vars=self.global_vars | self.spaced_declarations,
-            storage_vars=plain_types(self.storage_vars | self.spaced_declarations),
-            function_return_names=plain_types(self.function_return_names),
-            function_params={
-                name: plain_types(params) for name, params in self.function_params.items()
-            },
-        )
-
     def return_type_at_line(self, line_number: int) -> str | None:
         for start, return_type in sorted(self.function_returns.items()):
             end = self.function_ends.get(start, 10**9)
@@ -177,9 +155,22 @@ def _statement_text(tokens: list[tokenize.TokenInfo]) -> str:
     return "".join(pieces)
 
 
-def parse_source_facts(source: str) -> SourceFacts:
+def parse_source_facts(source: str, *, plain_types: bool = False) -> SourceFacts:
+    """Collect declarations from source text.
+
+    ``plain_types`` keeps those with an unusually spelled type too, such as ``public (uint256)``
+    or ``(uint256)[2]``, and spells every type but the one in ``global_vars`` plainly.
+    """
     source = lone_cr_as_lf(source)
     facts = SourceFacts(_source=source)
+    spelled = _plain_type if plain_types else str.strip
+
+    def declaration(text: str) -> tuple[str, str] | None:
+        decl = _parse_var_decl(text)
+        if plain_types or (decl and _looks_like_type(decl[1], _known_type_names(facts))):
+            return decl
+        return None
+
     decorators: list[tuple[str, int]] = []
     function: int | None = None
     interface: str | None = None
@@ -214,7 +205,7 @@ def parse_source_facts(source: str) -> SourceFacts:
                 match := DEF_RE.match(_function_signature_header(header))
             ):
                 function = row
-                _record_function(facts, row, match, decorators)
+                _record_function(facts, row, match, decorators, spelled)
                 for name, typ in facts.function_params[match[1]].items():
                     visible = _Binding(name, typ, visible)
                 pending = visible
@@ -236,30 +227,27 @@ def parse_source_facts(source: str) -> SourceFacts:
                     if name in {"ERC20", "ERC20Detailed"}:
                         facts.imported_interfaces[alias] = "I" + name
                     _record_builtin_interface_import(facts, name, alias)
-            elif decl := _parse_var_decl(header, _known_type_names(facts)):
+            elif decl := declaration(header):
                 name, typ = decl
                 facts.global_vars[name] = typ
-                storage_type = _unwrap_public_or_constant(typ, _known_type_names(facts))
+                storage_type = (
+                    spelled(typ) if plain_types
+                    else _unwrap_public_or_constant(typ, _known_type_names(facts))
+                )
                 if storage_type:
                     facts.storage_vars[name] = storage_type
-            elif decl := _parse_var_decl(
-                re.sub(r"\b(public|constant|immutable)\s+\(", r"\1(", header),
-                _known_type_names(facts),
-            ):
-                name, typ = decl
-                facts.spaced_declarations[name] = typ
             decorators.clear()
         elif interface is not None:
             if first.string == "def" and (match := DEF_RE.match(_statement_text(tokens))):
-                method = _record_interface_method(facts, interface, match)
+                method = _record_interface_method(facts, interface, match, spelled)
                 pending_method = method if match[4] is None else None
             elif pending_method and first.string in {"view", "pure", "nonpayable", "payable"}:
                 facts.interfaces[interface][pending_method] = first.string
                 pending_method = None
         elif struct is not None:
-            if decl := _parse_var_decl(_statement_text(tokens), _known_type_names(facts)):
+            if decl := declaration(_statement_text(tokens)):
                 name, typ = decl
-                facts.struct_fields[struct][name] = typ
+                facts.struct_fields[struct][name] = spelled(typ)
         elif function is not None:
             _record_assignment_rhs(tokens, facts)
             if first.string == "for" and len(tokens) >= 4 and tokens[1].type == tokenize.NAME:
@@ -267,7 +255,7 @@ def parse_source_facts(source: str) -> SourceFacts:
                 in_index = next((i for i, token in enumerate(tokens) if token.string == "in"), None)
                 if in_index is not None:
                     typ = (
-                        _statement_text(tokens[3:in_index])
+                        spelled(_statement_text(tokens[3:in_index]))
                         if tokens[2].string == ":" and in_index > 3
                         else None
                     )
@@ -279,9 +267,9 @@ def parse_source_facts(source: str) -> SourceFacts:
                         # A single-line suite shares its row with the header.
                         visible = pending
             elif len(tokens) > 1 and tokens[1].string == ":":
-                if decl := _parse_var_decl(_statement_text(tokens), _known_type_names(facts)):
-                    name, typ = decl
-                    facts.local_declarations[row] = decl
+                if decl := declaration(_statement_text(tokens)):
+                    name, typ = decl[0], spelled(decl[1])
+                    facts.local_declarations[row] = name, typ
                     facts.function_vars[function][name] = typ
                     visible = _Binding(name, typ, visible)
                     scopes[-1] = (indent, visible)
@@ -317,6 +305,7 @@ def _record_function(
     line_no: int,
     def_match: re.Match[str],
     decorators: list[tuple[str, int]],
+    spelled: Callable[[str], str],
 ) -> None:
     name = def_match.group(1)
     facts.function_names[line_no] = name
@@ -324,21 +313,23 @@ def _record_function(
     facts.function_decorator_lines[line_no] = {
         name: decorator_line for name, decorator_line in decorators
     }
-    params = _parse_params(def_match.group(2))
+    params = _parse_params(def_match.group(2), spelled)
     facts.function_vars[line_no] = params.copy()
     facts.function_params[name] = params
     if def_match.group(3):
-        return_type = def_match.group(3).strip()
+        return_type = spelled(def_match.group(3))
         facts.function_returns[line_no] = return_type
         facts.function_return_names[name] = return_type
 
 
-def _record_interface_method(facts: SourceFacts, interface: str, def_match: re.Match[str]) -> str:
+def _record_interface_method(
+    facts: SourceFacts, interface: str, def_match: re.Match[str], spelled: Callable[[str], str]
+) -> str:
     method_name = def_match.group(1)
     facts.interfaces[interface][method_name] = def_match.group(4) or "nonpayable"
-    facts.interface_params[interface][method_name] = _parse_params(def_match.group(2))
+    facts.interface_params[interface][method_name] = _parse_params(def_match.group(2), spelled)
     if def_match.group(3):
-        facts.interface_returns[interface][method_name] = def_match.group(3).strip()
+        facts.interface_returns[interface][method_name] = spelled(def_match.group(3))
     return method_name
 
 
@@ -392,22 +383,19 @@ def unwrap_type(type_name: str) -> str:
     return wrapper.group(1).strip() if wrapper else type_name
 
 
-def plain_types(types: dict[str, str]) -> dict[str, str]:
-    """Return declared types without wrappers such as ``public`` and redundant parentheses."""
-    return {name: _plain_type(type_name) for name, type_name in types.items()}
-
-
 def _plain_type(type_name: str) -> str:
-    type_name = re.sub(r"\b(?:public|constant|immutable)\s*(?=\()", "", type_name)
+    """Return a declared type without wrappers, spaces and redundant parentheses."""
+    type_name = re.sub(r"\s+", "", type_name)
+    type_name = re.sub(r"\b(?:public|constant|immutable)(?=\()", "", type_name)
     for opening in reversed([match.start() for match in re.finditer(r"(?<!\w)\(", type_name)]):
         closing = find_matching(type_name, opening)
         inner = type_name[opening + 1 : closing]
         # A comma makes the parentheses a tuple's.
         if closing is not None and len(split_top_level_args(inner) or ()) == 1 and (
-            not inner.rstrip().endswith(",")
+            not inner.endswith(",")
         ):
             type_name = type_name[:opening] + inner + type_name[closing + 1 :]
-    return type_name.strip()
+    return type_name
 
 
 def dynamic_array_element_type(type_name: str | None) -> str | None:
@@ -748,27 +736,24 @@ def iter_code_matches(source: str, pattern: re.Pattern[str]):
             yield match
 
 
-def _parse_params(params: str) -> dict[str, str]:
+def _parse_params(params: str, spelled: Callable[[str], str]) -> dict[str, str]:
     parsed: dict[str, str] = {}
     for raw in split_top_level_args(params) or []:
         part = raw.strip()
         if not part or ":" not in part:
             continue
         name, type_part = part.split(":", 1)
-        parsed[name.strip()] = _strip_default(type_part.strip())
+        parsed[name.strip()] = spelled(_strip_default(type_part))
     return parsed
 
 
-def _parse_var_decl(line: str, known_types: set[str] | None = None) -> tuple[str, str] | None:
+def _parse_var_decl(line: str) -> tuple[str, str] | None:
     if line.startswith(("event ", "struct ", "interface ", "flag ", "enum ", "implements:")):
         return None
     match = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^=#]+)", line)
     if not match:
         return None
-    type_name = _strip_default(match.group(2).strip().rstrip(","))
-    if not _looks_like_type(type_name, known_types or set()):
-        return None
-    return match.group(1), type_name
+    return match.group(1), _strip_default(match.group(2).strip().rstrip(","))
 
 
 def _strip_default(type_part: str) -> str:

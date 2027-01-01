@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Iterator
 
 from .ast_facts import integer_constants as ast_integer_constants
 from .source import code_mask, span_is_code
@@ -13,17 +14,24 @@ def integer_constant_values(
     source: str, source_ast: dict[str, object] | None = None
 ) -> dict[str, int]:
     values: dict[str, int] = ast_integer_constants(source_ast) if source_ast is not None else {}
+    for name, expr in constant_definitions(source):
+        if name not in values:
+            value = eval_integer_constant_expr(expr, values)
+            if value is not None:
+                values[name] = value
+    return values
+
+
+def constant_definitions(source: str) -> Iterator[tuple[str, str]]:
+    """Yield the name and the expression of each constant, in source order."""
     constant_re = re.compile(
         r"^[ \t]*(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:public\s*\(\s*)?constant\s*\([^#\n=]+\)\s*\)?\s*=\s*(?P<expr>[^\n#]+)",
         re.MULTILINE,
     )
     mask = code_mask(source)
     for match in constant_re.finditer(source):
-        if match.group("name") not in values and span_is_code(mask, match.start(), match.end()):
-            value = eval_integer_constant_expr(match.group("expr"), values)
-            if value is not None:
-                values[match.group("name")] = value
-    return values
+        if span_is_code(mask, match.start(), match.end()):
+            yield match["name"], match["expr"]
 
 
 # Bound fallback work independently of compiler timeouts. Unknown or larger

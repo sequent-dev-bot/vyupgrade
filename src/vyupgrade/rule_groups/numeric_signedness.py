@@ -13,9 +13,9 @@ from ..analysis import (
     indexed_key_type,
     normalize_type,
     parse_source_facts,
-    plain_types,
 )
 from ..constant_evaluation import (
+    constant_definitions,
     eval_integer_binary,
     eval_integer_constant_expr,
     integer_constant_values,
@@ -427,7 +427,7 @@ def _mixed_signed_unsigned_arithmetic(
     )
     edits.extend(narrow_comparison_edits)
     fixes.extend(narrow_comparison_fixes)
-    index_edits, index_fixes = _index_operand_casts(source, code, facts, indexes, constant_values)
+    index_edits, index_fixes = _index_operand_casts(source, code, indexes, constant_values)
     edits.extend(index_edits)
     fixes.extend(index_fixes)
     selected_edits, selected_fixes = _innermost_non_overlapping(edits, fixes)
@@ -676,7 +676,6 @@ def _narrow_unsigned_comparison_arithmetic_casts(
 def _index_operand_casts(
     source: str,
     code: str,
-    facts: SourceFacts,
     indexes: list[tuple[int, int]],
     constant_values: dict[str, int],
 ) -> tuple[list[TextEdit], list[Fix]]:
@@ -686,13 +685,13 @@ def _index_operand_casts(
     """
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
-    facts = facts.with_plain_types()
+    facts = parse_source_facts(source, plain_types=True)
     for start, end in indexes:
         index = _parse_index(source, start, end)
         if index is None or _subscripts_type(code, start - 1, facts):
             continue
         line_no = line_number(source, start)
-        vars_for_line = plain_types(facts.vars_at_line(line_no))
+        vars_for_line = facts.vars_at_line(line_no)
         counters = facts.loop_vars_at_line(line_no)
         key_type = _mapping_key_type(code, start - 1, vars_for_line, facts)
         key_operands = [] if key_type is None else list(_operands(index))
@@ -751,11 +750,25 @@ def _parse_index(source: str, start: int, end: int) -> ast.expr | None:
         index = ast.parse(f"({text}\n)", mode="eval").body
     except (SyntaxError, ValueError, RecursionError):
         return None
-    for node in ast.walk(index):
-        # Type inference reads expressions as text and must not find code in a literal.
-        if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+    return _Literals(f"({text}\n)").visit(index)
+
+
+class _Literals(ast.NodeTransformer):
+    """Spell literals so that type inference, which reads expressions as text, knows them."""
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+
+    def visit_Constant(self, node: ast.Constant) -> ast.expr:
+        spelling = ast.get_source_segment(self._text, node) or ""
+        if spelling[:2] in {"0x", "0X"}:
+            size = len(spelling) // 2 - 1
+            type_name = "address" if size == 20 else f"bytes{size}"
+            return ast.copy_location(ast.Call(ast.Name("empty"), [ast.Name(type_name)], []), node)
+        if isinstance(node.value, str | bytes):
+            # It must not look like code.
             node.value = None
-    return index
+        return node
 
 
 def _node_span(source: str, index_start: int, node: ast.expr) -> tuple[int, int]:
@@ -824,6 +837,14 @@ def _same_type_parts(node: ast.expr) -> list[ast.expr]:
             return node.args
         case ast.Subscript(value=ast.List(elts=items)):
             return items
+        case ast.Subscript(value=ast.Subscript() as rows, slice=position):
+            return [
+                item
+                for row in _same_type_parts(rows)
+                for item in (
+                    row.elts if isinstance(row, ast.List) else [ast.Subscript(row, position)]
+                )
+            ]
     return []
 
 
@@ -952,12 +973,17 @@ def _constant_wrapping_index(
     arithmetic wraps at from their values. In an index only a mapping's key type sets it.
     """
     source = rule_context.source
-    facts = rule_context.facts.with_plain_types()
+    facts = parse_source_facts(source, plain_types=True)
     constant_values = integer_constant_values(source, rule_context.compiler_facts.ast)
     code = _code_text(source, rule_context.code_mask)
+    definitions: dict[str, ast.expr] = {}
+    # Earlier rules may have given the definitions a type.
+    for name, text in constant_definitions(rule_context.original_source):
+        if definition := _parse_index(text, 0, len(text)):
+            definitions[name] = _with_definitions(definition, definitions)
     diagnostics = []
     for start, end in index_spans(source):
-        vars_for_line = plain_types(facts.vars_at_line(line_number(source, start)))
+        vars_for_line = facts.vars_at_line(line_number(source, start))
         index = _parse_index(source, start, end)
         if index is None or _subscripts_type(code, start - 1, facts):
             continue
@@ -971,7 +997,7 @@ def _constant_wrapping_index(
                     )
                 ) if (
                     node not in key_nodes
-                    and not _has_typed_operand(node, vars_for_line, facts)
+                    and not _has_typed_operand(node, vars_for_line, facts, definitions)
                     and _may_wrap(name, node.args, constant_values)
                 ):
                     diagnostics.append(
@@ -1010,11 +1036,14 @@ def _may_wrap(name: str, arguments: list[ast.expr], constant_values: dict[str, i
 
 
 def _has_typed_operand(
-    call: ast.Call, vars_for_line: dict[str, str], facts: SourceFacts
+    call: ast.Call,
+    vars_for_line: dict[str, str],
+    facts: SourceFacts,
+    definitions: dict[str, ast.expr],
 ) -> bool:
     """Return whether anything but literals and constants can set the type of ``call``."""
     variables = {name for name in vars_for_line if not _is_constant(name, facts)}
-    return _sets_type(call, variables)
+    return _sets_type(_with_definitions(call, definitions), variables)
 
 
 def _sets_type(node: ast.AST, variables: set[str]) -> bool:
@@ -1025,20 +1054,18 @@ def _sets_type(node: ast.AST, variables: set[str]) -> bool:
             return name in variables
         case ast.Call(func=function) if ast.unparse(function) not in _FOLDED_BUILTINS:
             return True
-        case ast.Subscript(value=ast.List(elts=items), slice=position) if _sets_type(
-            position, variables
+        # Old compilers could fold a builtin only with arguments they could, never a ternary.
+        case ast.Call(args=arguments) if not _same_type_parts(node):
+            return any(
+                isinstance(part, ast.IfExp) or _sets_type(part, variables) for part in arguments
+            )
+        case ast.Subscript(value=ast.List(elts=items), slice=position) if (
+            _sets_type(position, variables) or _stays_list(items, variables)
         ):
             return any(_sets_type(item, variables) for item in items)
-        # Old compilers could fold a list to one element if all were the same kind of expression,
-        # which a bare number and a typed element, or a variable and an untyped one, never are.
         case ast.List(elts=items):
-            stays = any(
-                isinstance(item, ast.Constant | ast.Attribute)
-                or (isinstance(item, ast.Name) and item.id in variables)
-                for item in items
-            )
-            return (any if stays else all)(_sets_type(item, variables) for item in items)
-        case ast.Subscript(value=ast.List() as items):
+            return all(_sets_type(item, variables) for item in items)
+        case ast.Subscript(value=ast.List() | ast.Subscript() as items):
             return _sets_type(items, variables)
         # Only 256-bit integers can be shifted by a variable.
         case ast.BinOp(left=left, right=right):
@@ -1046,6 +1073,44 @@ def _sets_type(node: ast.AST, variables: set[str]) -> bool:
         case _:
             parts = _same_type_parts(node) or _index_children(node)
     return any(_sets_type(part, variables) for part in parts)
+
+
+def _stays_list(items: list[ast.expr], variables: set[str]) -> bool:
+    """Return whether old compilers couldn't fold a list of ``items`` to one that has no type.
+
+    They did so before they folded builtins, and only to items that were all of one kind.
+    """
+    number = (
+        ast.Constant, ast.BinOp, ast.UnaryOp, ast.List, ast.Subscript,
+        ast.operator, ast.unaryop, ast.expr_context,
+    )
+    kinds = set()
+    for item in items:
+        base = item
+        while isinstance(base, ast.Subscript):
+            base = base.value
+        if not isinstance(item, ast.List) and all(
+            isinstance(part, number) for part in ast.walk(item)
+        ):
+            kinds.add(ast.Constant)
+        elif isinstance(base, ast.List) or (
+            isinstance(base, ast.Name) and base.id not in variables
+        ):
+            # This could become an item of any kind.
+            continue
+        else:
+            kinds.add(type(item))
+    return len(kinds) > 1 or not kinds.isdisjoint({ast.Constant, ast.Name, ast.Attribute})
+
+
+def _with_definitions(node: ast.expr, definitions: dict[str, ast.expr]) -> ast.expr:
+    """Return ``node`` with the constants in it replaced by their definitions."""
+
+    class Definitions(ast.NodeTransformer):
+        def visit_Name(self, name: ast.Name) -> ast.expr:
+            return definitions.get(name.id, name)
+
+    return Definitions().visit(deepcopy(node))
 
 
 def _is_constant(name: str, facts: SourceFacts) -> bool:

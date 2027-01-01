@@ -1156,6 +1156,11 @@ opened: public (HashMap[uint256, uint256])
 wrapped: public((DynArray[uint256, 2]))
 DATA: constant(Bytes[32]) = b""
 rows: (Row)[2]
+pairs: public ((uint256)[2][2])
+later: lowercase
+
+struct lowercase:
+    shares: (uint256)[2]
 
 struct Position:
     balance: int128
@@ -1200,6 +1205,7 @@ def f(n: int128, u: uint256, narrow: uint8, v: (uint256)) -> uint256:
     xs: uint256[8] = empty(uint256[8])
     ys: int256[8] = empty(int256[8])
     p: (Position) = empty(Position)
+    w: (uint256) [2] = empty(uint256[2])
     for i in range(N):
         total: uint256 = {index}
     return 0
@@ -1351,6 +1357,14 @@ def test_index_operands_are_not_cast(config, index) -> None:
             "xs[abi_decode(b'', uint256[2])[0] - convert(N, uint256)]",
         ),
         ("xs[u - FOLDED]", "xs[u - convert(FOLDED, uint256)]"),
+        ("xs[self.pairs[0][1] - N]", "xs[self.pairs[0][1] - convert(N, uint256)]"),
+        ("xs[(w[0]) - N]", "xs[(w[0]) - convert(N, uint256)]"),
+        ("xs[self.later.shares[0] - N]", "xs[self.later.shares[0] - convert(N, uint256)]"),
+        ("xs[[[1, u], [u, 1]][0][1] - N]", "xs[[[1, u], [u, 1]][0][1] - convert(N, uint256)]"),
+        (
+            "xs[0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045.codesize - N]",
+            "xs[0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045.codesize - convert(N, uint256)]",
+        ),
         ("self.spaced[N]", "self.spaced[convert(N, uint256)]"),
     ],
 )
@@ -1375,13 +1389,14 @@ def test_signed_constants_are_cast_in_unsigned_indexes(config, index, expected) 
         "xs[unsafe_mul([pow_mod256(2, 1), isqrt(4)][0], 255)]",
         "xs[unsafe_mul([min(2, 3), min(n, 3)][0], 255)]",
         "xs[unsafe_mul([[FOLDED, isqrt(4)], [isqrt(1), isqrt(4)]][0][0], 255)]",
+        "xs[unsafe_mul([FOLDED, isqrt(4)][0], 255)]",
     ],
 )
 def test_wrapping_arithmetic_on_constants_in_an_index_is_an_error(config, index) -> None:
     result = apply_rules(_INDEXES.format(index=index), config())
 
     errors = [(diag.rule, diag.line) for diag in result.diagnostics if diag.severity == "error"]
-    assert errors == [("VYD027", 63)]
+    assert errors == [("VYD027", 69)]
 
 
 @pytest.mark.parametrize(
@@ -1395,6 +1410,12 @@ def test_wrapping_arithmetic_on_constants_in_an_index_is_an_error(config, index)
         "xs[unsafe_mul([min(2, 3), isqrt(4)][u], 127)]",
         "xs[unsafe_mul([n, 2][0], 127)]",
         "xs[unsafe_mul([N, n][0], 127)]",
+        "xs[unsafe_mul([self.pick(n, u), -1][0], 127)]",
+        "xs[unsafe_mul([u % 2, 1 + 1][0], 127)]",
+        "xs[unsafe_mul([isqrt(4), N][0], 127)]",
+        "xs[unsafe_mul([isqrt(4), [2, 1][0]][0], 127)]",
+        "xs[unsafe_mul([u % 2, min(2, 3)][0], 127)]",
+        "xs[unsafe_mul(abs(1 if n > 0 else 2), 127)]",
         "self.opened[unsafe_mul(U, 127)]",
         "xs[unsafe_sub(msg.value, 1)]",
         "xs[unsafe_add(N, 1)]",

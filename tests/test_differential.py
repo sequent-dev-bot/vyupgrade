@@ -561,6 +561,9 @@ def f(data: Bytes[32]) -> uint256:
         "self.opened[FOLDED]",
         "self.opened[len(raw_call(self, b'', max_outsize=32, gas=FOLDED * 50000))]",
         "xs[unsafe_add(_abi_decode(DATA, uint256) % 2, 1)]",
+        "xs[pair[1] + FOLDED]",
+        "xs[0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045.codesize + FOLDED]",
+        "xs[unsafe_mul([isqrt(u), 1 + 1][0], 127) % 6]",
     ],
 )
 def test_declared_types_in_indexes_preserve_executed_results(tmp_path, value):
@@ -583,6 +586,7 @@ def f(u: (uint256)) -> uint256:
     xs: uint256[6] = [1, 2, 3, 4, 5, 6]
     p: (Position) = Position({{gas: 2}})
     q: Position = Position({{gas: 4}})
+    pair: (uint256)[2] = [1, u]
     self.opened[0] = 7
     self.opened[1] = 8
     self.opened[254] = 9
