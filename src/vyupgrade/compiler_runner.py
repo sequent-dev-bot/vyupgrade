@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import importlib
 import importlib.metadata
@@ -32,6 +33,7 @@ SOURCE_VALIDATION_ARGUMENT = "--source-validation"
 EXPLICIT_IDENTITY_ARGUMENT = "--explicit-compiler-identity"
 INTERFACE_AST_FORMAT = "interface_ast_v1"
 IMPORT_PROBE_FORMAT = "source_imports_v1"
+LOOP_TYPES_FORMAT = "loop_types_v1"
 SOURCE_EVIDENCE_FORMATS = {
     "0.2.15": "external_calls_v1",
     "0.3.7": "external_calls_v1",
@@ -78,7 +80,7 @@ class ImportInventory:
 
 def main() -> None:
     if sys.argv[1:2] == [_MANAGED_WORKER_ARGUMENT]:
-        _managed_compiler_worker(sys.argv[3:], sys.argv[2] or None)
+        _managed_compiler_worker(sys.argv[3:], tuple(filter(None, sys.argv[2].split(","))))
         return
     result_path, timeout, managed_value, coherence, *command = sys.argv[1:]
     explicit_identity = ()
@@ -153,13 +155,16 @@ def main() -> None:
 
     if source_validation:
         command = source_validation_command(command, resolved_compiler)
-    evidence_format = _requested_evidence_format(resolved_compiler, requested)
     remaining = budget if managed else deadline - monotonic()
     try:
         if remaining <= 0:
             raise subprocess.TimeoutExpired(command, budget)
         process = (
-            _run_managed_compiler(command, remaining, evidence_format)
+            _run_managed_compiler(
+                command,
+                remaining,
+                _requested_evidence_formats(resolved_compiler, requested),
+            )
             if managed and command and command[0] == "vyper"
             else _run_explicit_compiler(command, remaining)
         )
@@ -209,14 +214,6 @@ def main() -> None:
     )
 
 
-def _requested_evidence_format(version: str, requested: list[str]) -> str | None:
-    release = _RELEASE_PATTERN.match(version)
-    if IMPORT_PROBE_FORMAT in requested and release and tuple(map(int, release.groups())) >= (0, 4, 0):
-        return IMPORT_PROBE_FORMAT
-    capability = SOURCE_EVIDENCE_FORMATS.get(version)
-    return capability if capability in requested else None
-
-
 def source_validation_command(command: list[str], resolved_compiler: str | None) -> list[str]:
     """Select source outputs after identifying the compiler that will run."""
     release = _RELEASE_PATTERN.match(resolved_compiler or "")
@@ -231,8 +228,17 @@ def source_validation_command(command: list[str], resolved_compiler: str | None)
     return [*command[:index], ",".join(formats), *command[index + 1 :]]
 
 
+def _requested_evidence_formats(version: str, requested: list[str]) -> tuple[str, ...]:
+    release = _RELEASE_PATTERN.match(version)
+    typed_loops = release is None or tuple(map(int, release.groups())) >= (0, 4, 0)
+    if IMPORT_PROBE_FORMAT in requested and release and typed_loops:
+        return (IMPORT_PROBE_FORMAT,)
+    available = (SOURCE_EVIDENCE_FORMATS.get(version), None if typed_loops else LOOP_TYPES_FORMAT)
+    return tuple(name for name in available if name in requested)
+
+
 def _run_managed_compiler(
-    command: list[str], timeout: float, evidence_format: str | None = None
+    command: list[str], timeout: float, evidence_formats: tuple[str, ...] = ()
 ) -> dict[str, object]:
     # The worker flushes the completed CLI result before querying optional
     # metadata. A timeout or crash after that boundary cannot erase validation.
@@ -243,7 +249,7 @@ def _run_managed_compiler(
                 *(("-S",) if sys.flags.no_site else ()),
                 str(Path(__file__).resolve()),
                 _MANAGED_WORKER_ARGUMENT,
-                evidence_format or "",
+                ",".join(evidence_formats),
                 *command,
             ],
             capture_output=True,
@@ -251,11 +257,11 @@ def _run_managed_compiler(
             timeout=timeout,
         )
     except subprocess.TimeoutExpired as exc:
-        checkpoint = _completed_worker_result(_timeout_text(exc.stdout), evidence_format)
+        checkpoint = _completed_worker_result(_timeout_text(exc.stdout))
         if checkpoint is not None:
             return checkpoint
         raise
-    checkpoint = _completed_worker_result(process.stdout, evidence_format)
+    checkpoint = _completed_worker_result(process.stdout)
     if checkpoint is not None:
         return checkpoint
     if process.returncode != 0:
@@ -288,7 +294,7 @@ def _run_managed_compiler(
     return result
 
 
-def _completed_worker_result(output: str, evidence_format: str | None) -> dict | None:
+def _completed_worker_result(output: str) -> dict | None:
     required_line, newline, optional_line = output.partition("\n")
     if not newline:
         return None
@@ -313,8 +319,8 @@ def _completed_worker_result(output: str, evidence_format: str | None) -> dict |
         if not isinstance(metadata, dict):
             return result
         evidence = metadata.get("evidence")
-        if evidence_format and isinstance(evidence, dict):
-            result["rewrite_evidence"] = {evidence_format: evidence}
+        if isinstance(evidence, dict):
+            result["rewrite_evidence"] = evidence
         for field in ("loaded_sources", "initialized_sources"):
             paths = metadata.get(field)
             if isinstance(paths, list) and all(isinstance(path, str) for path in paths):
@@ -322,7 +328,7 @@ def _completed_worker_result(output: str, evidence_format: str | None) -> dict |
     return result
 
 
-def _managed_compiler_worker(command: list[str], evidence_format: str | None) -> None:
+def _managed_compiler_worker(command: list[str], evidence_formats: tuple[str, ...]) -> None:
     captured = []
     required = _managed_compiler_result(command, captured)
     print(json.dumps(required), flush=True)
@@ -337,17 +343,19 @@ def _managed_compiler_worker(command: list[str], evidence_format: str | None) ->
     initialized = _initialized_source_paths(data)
     if initialized is not None:
         metadata["initialized_sources"] = initialized
-    if evidence_format:
-        try:
+    evidence = {}
+    for name in evidence_formats:
+        # Compiler internals vary. The first record is already complete.
+        with contextlib.suppress(Exception):
             # Optional printers must never leak diagnostics into the required CLI
             # output or the worker's two JSON records.
             with contextlib.redirect_stdout(sys.stderr):
-                evidence = _collect_source_evidence(data, evidence_format)
-            if evidence is not None:
-                metadata["evidence"] = evidence
-        except Exception:
-            # Compiler internals vary. The first record is already complete.
-            pass
+                collected = _collect_source_evidence(data, name)
+            if collected is not None:
+                json.dumps(collected)
+                evidence[name] = collected
+    if evidence:
+        metadata["evidence"] = evidence
     if metadata:
         print(json.dumps(metadata), flush=True)
 
@@ -453,6 +461,8 @@ def _raised_errors(exc: BaseException, list_type: type) -> list[BaseException]:
 def _collect_source_evidence(data, evidence_format):
     if evidence_format == IMPORT_PROBE_FORMAT:
         return asdict(_source_import_inventory(data))
+    if evidence_format == LOOP_TYPES_FORMAT:
+        return _loop_types(data)
     if evidence_format == "external_calls_v1":
         version = importlib.metadata.version("vyper")
         if version == "0.2.15":
@@ -597,6 +607,52 @@ def _bounded_range_product_0215(call, index: str, factor: int) -> bool:
         return False
     stop = bounds.args[0].value
     return stop > 0 and 0 <= factor < 2**256 and (stop - 1) * factor < 2**127
+
+
+def _integer_constants(compiler_data):
+    from vyper import ast as vy_ast
+    from vyper.ast import folding
+
+    # The compiler drops constant declarations from its own folded module.
+    module = copy.deepcopy(compiler_data.vyper_module)
+    folding.fold(module)
+    constants = {}
+    for node in module.get_children():
+        if hasattr(node, "annotation") and isinstance(node.value, vy_ast.Int):
+            # Vyper up to 0.3.1 keeps the constant(...) wrapper in the annotation.
+            declared = node.annotation.get("args") or [node.annotation]
+            constants[node.target.id] = {"type": declared[0].id, "value": node.value.value}
+    return constants
+
+
+def _loop_types(compiler_data):
+    from vyper import ast as vy_ast
+
+    loops = []
+    for node in sorted(
+        compiler_data.vyper_module_folded.get_descendants(vy_ast.For),
+        key=lambda node: (node.lineno, node.col_offset),
+    ):
+        # Vyper up to 0.2.8 keeps analysis results outside _metadata.
+        metadata = getattr(node.target, "_metadata", {})
+        counter_type = str(metadata.get("type") or getattr(node.target, "_type", None))
+        is_range = isinstance(node.iter, vy_ast.Call) and node.iter.get("func.id") == "range"
+        loops.append(
+            {
+                "function": node.get_ancestor(vy_ast.FunctionDef).name,
+                "counter": node.target.id,
+                "type": counter_type if re.match(r"^u?int\d+$", counter_type) else None,
+                "bounds": [
+                    argument.value if isinstance(argument, vy_ast.Int) else None
+                    for argument in (node.iter.args if is_range else ())
+                ],
+            }
+        )
+    return {
+        "source_sha256sum": hashlib.sha256(compiler_data.source_code[:-1].encode("utf-8")).hexdigest(),
+        "loops": loops,
+        "integer_constants": _integer_constants(compiler_data),
+    }
 
 
 def _source_call_evidence(compiler_data, version: str) -> dict | None:

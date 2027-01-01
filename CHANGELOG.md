@@ -69,6 +69,16 @@
   `compiler_output.errors`, with its exception type and message.
 - Rewrite `#pragma venom`, which only Vyper `0.4.1` accepts, to
   `#pragma experimental-codegen` when a migration crosses `0.4.2` (`VY134`).
+- Take range loop counter types from the source compiler when it is older than
+  `0.4.0` and records them (`VY070`). A constant bound of another type becomes
+  its value, as in `for i: uint256 in range(4)`.
+- In those loops, cast the constant next to a counter to the counter's type and
+  never the counter (`VY052`), as in `i + 1 == convert(N, int128)`. A constant
+  expression that isn't valid in one declared type becomes its value.
+  Conversions of a counter that the source wrote are kept.
+- In a one-line `if`, no longer cast a narrow name when nothing of another type
+  stands beside it (`VY052`), as in `if x >= 1: small += 1`. A constant without a
+  variable beside it becomes its value.
 - Convert `block.prevrandao` to `uint256`, its type before `0.4.0`, when a
   compiler older than `0.4.0b6` accepted the source (`VY135`). A
   `block.difficulty` renamed by `VY220` is converted too. `VYD010` no longer

@@ -160,7 +160,8 @@ modern Python interpreter.
   rewrites and diagnostics are otherwise covered by `VY120` and `VYD015`.
 - Named reentrancy locks removed: `VY090`, `VYD002`, and `VYD026`.
 - `enum` declarations replaced by `flag`: `VY030`.
-- Loop variables require type annotations: `VY070`.
+- Loop variables require type annotations: `VY070`. Range counters take the type the source
+  compiler gave them when it records one.
 - Struct instantiation uses keyword arguments: `VY060`.
 - Integer division uses `//`: `VY050` and `VYD004`.
 - Builtin constants removed: `VY012`.
@@ -277,7 +278,8 @@ modern Python interpreter.
   constants, such as old `N_COINS: constant(int128)` values, inside `uint256`
   arithmetic expressions. When a signed `unsafe_sub(...)` is a whole unsigned
   array index, it converts the call's result rather than its operands, so a
-  negative operand still selects the element the old index did.
+  negative operand still selects the element the old index did. Next to a range counter whose
+  type came from the source compiler, it casts the constant and never the counter.
 - Dynamic `Bytes[N]` declarations and call arguments initialized from hex byte
   literals: `VY053` rewrites the literal to a byte string form accepted by
   modern Vyper.
@@ -292,7 +294,8 @@ modern Python interpreter.
   has an unsigned integer annotation, and adds a literal `bound=` when the
   original constant expression makes the iteration count provable.
 - Struct literals require keyword arguments: `VY060`.
-- Loop variables require type annotations: `VY070`.
+- Loop variables require type annotations: `VY070`. Range counters take the type the source
+  compiler gave them when it records one.
 - `enum` replaced by `flag`: `VY030` diagnoses by default and rewrites only
   with `--aggressive`.
 - `flag` became a declaration keyword at column zero: `VY093` parenthesizes

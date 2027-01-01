@@ -39,6 +39,7 @@ from .compiler_runner import (
     ImportBinding,
     ImportInventory,
     ImportInventoryPayload,
+    LOOP_TYPES_FORMAT,
     SOURCE_EVIDENCE_FORMATS,
     SOURCE_VALIDATION_ARGUMENT,
     source_validation_command,
@@ -1690,6 +1691,12 @@ def _source_evidence_formats(config: Config) -> tuple[str, ...]:
         target >= Version("0.4.2") and selected_shifts - config.ignore
     ):
         formats.append("external_calls_v1")
+    if (
+        target >= Version("0.4.0")
+        and "VY070" not in config.ignore
+        and (not config.select or "VY070" in config.select)
+    ):
+        formats.append(LOOP_TYPES_FORMAT)
     if _wants_interface_ast(config):
         formats.append(INTERFACE_AST_FORMAT)
     if (
@@ -2483,8 +2490,13 @@ def _run_compile_with_formats(
         initialized_sources=None if process.initialized_sources is None else frozenset(map(Path, process.initialized_sources)),
     )
     legacy_layout_only = result.resolved_compiler == "0.2.15" and unavailable_formats == ("layout",)
-    if (result.status == "passed" or legacy_layout_only) and isinstance(process.rewrite_evidence, dict):
+    if isinstance(process.rewrite_evidence, dict):
         for name in requested_evidence:
+            # Vyper before 0.2.16 has no layout output, which says nothing about its loops.
+            if result.status != "passed" and not legacy_layout_only and not (
+                name == LOOP_TYPES_FORMAT and unavailable_formats == ("layout",)
+            ):
+                continue
             evidence = process.rewrite_evidence.get(name)
             if not isinstance(evidence, dict):
                 continue

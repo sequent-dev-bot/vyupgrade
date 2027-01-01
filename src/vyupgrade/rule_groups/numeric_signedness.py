@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 import tokenize
-from functools import lru_cache
+from functools import lru_cache, partial
 
 from ..analysis import (
     SourceFacts,
@@ -11,6 +11,7 @@ from ..analysis import (
     indexed_value_type,
     normalize_type,
     parse_source_facts,
+    top_level_colon,
 )
 from ..constant_evaluation import integer_constant_values
 from ..models import Diagnostic, Fix
@@ -33,9 +34,11 @@ from ..source import (
     split_top_level_args,
     span_is_code,
 )
+from .compiler_loops import LineOperands, counter_operands, line_operands, typed_range_loops
 from .numeric_casts import inside_convert_call
 from .numeric_context_casts import whole_unsafe_sub_indexes
 from .numeric_types import (
+    integer_value_fits_type,
     is_signed_integer_type as _is_signed_integer_type,
     is_unsigned_integer_type as _is_unsigned_integer_type,
 )
@@ -151,7 +154,7 @@ def _mixed_signed_unsigned_arithmetic(
                     or (
                         name in constant_values
                         and comparison_target is not None
-                        and not _integer_value_fits_type(
+                        and not integer_value_fits_type(
                             constant_values[name], comparison_target
                         )
                     )
@@ -217,7 +220,7 @@ def _mixed_signed_unsigned_arithmetic(
                     comparison_peer in constant_values
                     and comparison_peer in facts.global_vars
                     and _is_signed_integer_type(vars_for_line.get(comparison_peer))
-                    and _integer_value_fits_type(
+                    and integer_value_fits_type(
                         constant_values[comparison_peer], loop_type
                     )
                 ):
@@ -471,10 +474,12 @@ def _mixed_signed_unsigned_arithmetic(
     # so keep index-context edits out of them: the subscript convert removals and
     # index casts above, and casts of a whole operand.
     whole_indexes = whole_unsafe_sub_indexes(source, facts, mask)
+    counters = counter_operands(rule_context)
     kept = [
         (edit, fix)
         for position, (edit, fix) in enumerate(zip(edits, fixes, strict=True))
-        if not any(
+        if not counters.settles(edit)
+        and not any(
             index.encloses(edit.start, edit.end)
             and (position >= index_cast_start or index.is_operand(edit.start, edit.end))
             for index in whole_indexes
@@ -483,6 +488,8 @@ def _mixed_signed_unsigned_arithmetic(
     edits, fixes = _drop_literal_comparison_casts(
         source, facts, [edit for edit, _ in kept], [fix for _, fix in kept]
     )
+    edits.extend(edit for edit, _ in counters.casts)
+    fixes.extend(fix for _, fix in counters.casts)
     selected_edits, selected_fixes = _innermost_non_overlapping(edits, fixes)
     # A rejected key edit still blocks an overlapping edit.
     if vetoed_edit_ids:
@@ -496,7 +503,15 @@ def _mixed_signed_unsigned_arithmetic(
         accepted_edits, accepted_fixes = selected_edits, selected_fixes
     current = apply_edits(source, accepted_edits)
     cleanup_edits, cleanup_fixes = _signed_loop_comparison_convert_cleanup(
-        current, parse_source_facts(current), code_mask(current)
+        current,
+        parse_source_facts(current),
+        code_mask(current),
+        {
+            (loop.counter.string, token.start[0])
+            for loop in typed_range_loops(rule_context.with_source(current))
+            for tokens in loop.body
+            for token in tokens
+        },
     )
     current = apply_edits(current, cleanup_edits)
     return_edits, return_fixes = _signed_return_unsigned_unsafe_shift_casts(
@@ -592,7 +607,7 @@ def _max_value_bitwise_casts(
 
 
 def _signed_loop_comparison_convert_cleanup(
-    source: str, facts: SourceFacts, mask: list[bool]
+    source: str, facts: SourceFacts, mask: list[bool], typed_counters: set[tuple[str, int]]
 ) -> tuple[list[TextEdit], list[Fix]]:
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
@@ -615,7 +630,8 @@ def _signed_loop_comparison_convert_cleanup(
         ):
             continue
         line_no = line_number(source, match.start())
-        if name not in facts.loop_vars_at_line(line_no):
+        # No cast of a compiler-typed counter is ours, so the source wrote this one.
+        if name not in facts.loop_vars_at_line(line_no) or (name, line_no) in typed_counters:
             continue
         vars_for_line = facts.vars_at_line(line_no)
         loop_type = vars_for_line.get(name)
@@ -705,6 +721,20 @@ def _narrow_unsigned_comparison_arithmetic_casts(
         if not re.search(r"[-+*/%]", target_expr):
             offset += len(raw_line)
             continue
+        code = "".join(
+            char if is_code else " "
+            for char, is_code in zip(line, mask[offset : offset + len(line)], strict=True)
+        )
+        # In a one-line `if`, the peer may be the type of another part of the line.
+        operands = (
+            LineOperands([(0, len(line))], [])
+            if top_level_colon(code) is None
+            else line_operands(
+                line,
+                partial(infer_expr_type, vars_for_line=vars_for_line, facts=facts),
+                facts.global_vars,
+            )
+        )
         for name, type_name in sorted(vars_for_line.items(), key=lambda item: len(item[0]), reverse=True):
             if not _is_narrow_unsigned_integer_type(type_name):
                 continue
@@ -713,13 +743,24 @@ def _narrow_unsigned_comparison_arithmetic_casts(
                 end = target_start + name_match.end()
                 if inside_convert_call(source, start) or not span_is_code(mask, start, end):
                     continue
+                to_cast, to_fold = (
+                    any(offset + left <= start and end <= offset + right for left, right in spans)
+                    for spans in (operands.to_cast, operands.to_fold)
+                )
+                if not to_cast and not to_fold:
+                    continue
                 replacement = f"convert({name}, {target_type})"
+                message = "converted narrow unsigned comparison operand to peer type"
+                # The old compiler folded a constant, so its value fits wherever it stands.
+                if not to_cast and name in facts.module_integer_constants:
+                    replacement = str(facts.module_integer_constants[name])
+                    message = "replaced constant with the value the old compiler folded it to"
                 edits.append(TextEdit(start, end, replacement))
                 fixes.append(
                     Fix(
                         "VY052",
                         line_no,
-                        "converted narrow unsigned comparison operand to peer type",
+                        message,
                         name,
                         replacement,
                     )
@@ -1113,19 +1154,9 @@ def _signed_division_unsigned_constant_literal(
     if "/" not in expr:
         return None
     value = constant_values.get(name)
-    if value is None or not _integer_value_fits_type(value, target_type):
+    if value is None or not integer_value_fits_type(value, target_type):
         return None
     return str(value)
-
-
-def _integer_value_fits_type(value: int, type_name: str) -> bool:
-    match = re.fullmatch(r"(u?)int(\d+)", normalize_type(type_name))
-    if match is None:
-        return False
-    bits = int(match.group(2))
-    if match.group(1):
-        return 0 <= value < 2**bits
-    return -(2 ** (bits - 1)) <= value < 2 ** (bits - 1)
 
 
 def _is_narrow_unsigned_integer_type(type_name: str | None) -> bool:
@@ -1262,7 +1293,7 @@ def _literal_comparison_operand(
         literal = _literal_ending_at(texts, first - 2)
     else:
         return False
-    return literal is not None and _integer_value_fits_type(literal, vars_for_line.get(name) or "")
+    return literal is not None and integer_value_fits_type(literal, vars_for_line.get(name) or "")
 
 
 def _token_at(texts: list[str], position: int) -> str | None:

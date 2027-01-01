@@ -18,7 +18,7 @@ def _deploy(path: Path, source: str, version: str) -> tuple[EthereumTester, str,
     result = compiler._run_compiler_process(
         [*command, "-f", "bytecode", str(path)],
         path,
-        project_compiler=version == "0.3.10",
+        project_compiler=version in {"0.2.16", "0.3.1", "0.3.10"},
         compiler_timeout=120,
         network_timeout=300,
     )
@@ -120,6 +120,162 @@ def step(x: int128) -> int128:
         assert states[0] == states[1]
         assert states[0][0] == int(value != 0)
     assert _call(original, "counter()") == 3
+
+
+def test_loop_counters_keep_the_source_compiler_types(tmp_path):
+    deployments = _migration_pair(tmp_path, """# @version 0.2.16
+N: constant(int128) = 4
+
+@external
+def scaled(x: int128) -> int128:
+    for i in range(1, N):
+        if convert(i, int128) == x:
+            return convert(i * 8, int128)
+    return 0
+
+@external
+def checked_unsigned() -> int128:
+    for i in range(N):
+        return convert(i - 8, int128)
+    return 0
+
+@external
+def wide_signed() -> int256:
+    x: int256 = 0
+    for i in range(N):
+        x = i - 8
+        return x
+    return 0
+
+@external
+def two_types() -> int128:
+    total: int128 = 0
+    for i in range(N):
+        total += convert(i * 10, int128)
+    for i in range(N):
+        total += i - 2
+    return total
+
+@external
+def divided_bound() -> int128:
+    total: int128 = 0
+    for i in range(N / 2):
+        total += convert(i + 5, int128)
+    return total
+
+@external
+def last_index() -> uint256:
+    for i in range(N):
+        if i + 1 == N:
+            return i
+    return 0
+""")
+    for signature, arguments, expected in [
+        ("scaled(int128)", (3,), 24),
+        ("scaled(int128)", (4,), 0),
+        ("checked_unsigned()", (), "revert"),
+        ("wide_signed()", (), 2**256 - 8),
+        ("two_types()", (), 58),
+        ("divided_bound()", (), 11),
+        ("last_index()", (), 3),
+    ]:
+        assert [_outcome(d, signature, *arguments) for d in deployments] == [expected] * 2
+
+
+def test_narrow_loop_counter_keeps_the_source_compiler_type(tmp_path):
+    deployments = _migration_pair(tmp_path, """# @version 0.3.1
+N: constant(int128) = 4
+
+@external
+def f(x: uint8) -> uint8:
+    total: uint8 = x
+    for i in range(N):
+        total += i
+    return total
+""")
+    assert [_outcome(d, "f(uint8)", 249) for d in deployments] == [255] * 2
+    assert [_outcome(d, "f(uint8)", 250) for d in deployments] == ["revert"] * 2
+
+
+def test_loop_operands_keep_the_counter_type(tmp_path):
+    deployments = _migration_pair(tmp_path, """# @version 0.3.1
+N: constant(uint256) = 2
+M: constant(uint256) = 4
+K: constant(int128) = 7
+
+@external
+def M() -> uint256:
+    return M
+
+@external
+def folded_builtin() -> int128:
+    for i in range(M):
+        if i == max(N, 3):
+            return i
+    return 9
+
+@external
+def mixed_builtins() -> int128:
+    for i in range(M):
+        if i == bitwise_and(N, K) / 2 + len(b"ab"):
+            return i
+    return 9
+
+@external
+def converted_counter() -> int128:
+    for i in range(-2, 3):
+        if convert(i, uint256) == K - 6:
+            return i
+    return 9
+
+@external
+def one_line_loop() -> int128:
+    xs: int128[5] = [5, 6, 7, 8, 9]
+    total: int128 = 0
+    for i in range(-2, 3): total += i + xs[i + 2]
+    return total
+
+@external
+def signed_sum() -> int128:
+    for i in range(-2, 3):
+        if i + 1 == N:
+            return i
+    return 9
+
+@external
+def negative_constant() -> int128:
+    for i in range(-2, 3):
+        if i == N - 3:
+            return i
+    return 9
+
+@external
+def negative_start_index() -> int128:
+    xs: int128[5] = [5, 6, 7, 8, 9]
+    total: int128 = 0
+    for i in range(-2, 3):
+        total = total * 10 + xs[i + 2]
+    return total
+
+@external
+def narrow_overflow() -> uint8:
+    for i in range(3):
+        x: uint8 = i
+        if i + 255 != 255:
+            return x
+    return 9
+""")
+    for signature, expected in [
+        ("folded_builtin()", 3),
+        ("mixed_builtins()", 3),
+        ("converted_counter()", "revert"),
+        ("one_line_loop()", 35),
+        ("signed_sum()", 1),
+        ("negative_constant()", 2**256 - 1),
+        ("negative_start_index()", 56789),
+        ("narrow_overflow()", "revert"),
+    ]:
+        assert [_outcome(d, signature) for d in deployments] == [expected] * 2
 
 
 def _legacy_shift(x: int, n: int) -> int:

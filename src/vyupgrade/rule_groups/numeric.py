@@ -35,6 +35,7 @@ from ..source import (
     span_is_code,
 )
 from .compiler_calls import compiler_division_offsets
+from .compiler_loops import declared_constants
 from .numeric_shift import (
     BoundedShiftProduct,
     ShiftAmountTypes,
@@ -655,6 +656,9 @@ def _redundant_integer_convert_edits(
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
     facts = rule_context.facts
+    constant_types = {
+        name: constant.type for name, constant in declared_constants(rule_context).items()
+    }
     mask = rule_context.code_mask
     for match in re.finditer(r"\bconvert\s*\(", source):
         if not span_is_code(mask, match.start(), match.end()):
@@ -672,7 +676,7 @@ def _redundant_integer_convert_edits(
         if not mask[open_index + expr_end]:
             # Keep the original line ending after a trailing comment.
             trailing = raw_args[expr_end : raw_args.index(",", expr_end)]
-        vars_for_line = facts.vars_at_line(line_number(source, match.start()))
+        vars_for_line = facts.vars_at_line(line_number(source, match.start())) | constant_types
         if (
             is_integer_type(target)
             and _inside_constant_declaration_line(source, match.start())

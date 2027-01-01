@@ -2339,7 +2339,7 @@ def test_real_project_source_layout_depends_on_resolved_compiler(
         name for name in ("abi", "method_identifiers", "layout", "bytecode", "ast")
         if name not in unavailable
     ]
-    assert set(result.artifacts or ()) == set(formats)
+    assert set(result.artifacts or ()) == {*formats, "loop_types_v1"}
 
 
 def test_real_python38_compiler_reports_vyper_exception(tmp_path: Path) -> None:

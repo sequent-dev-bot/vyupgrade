@@ -6,6 +6,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from .compiler_runner import LOOP_TYPES_FORMAT
+
 if TYPE_CHECKING:
     from .compiler import CompilerHooks, ImportClosure
     from .versions import VyperVersion
@@ -443,6 +445,24 @@ class LegacySelfInterface:
 
 
 @dataclass(frozen=True)
+class LoopType:
+    """The counter type and folded range bounds the source compiler gave one loop."""
+
+    function: str
+    counter: str
+    type: str | None
+    bounds: tuple[int | None, ...]
+
+
+@dataclass(frozen=True)
+class IntegerConstant:
+    """A module-level constant as the source compiler declared and folded it."""
+
+    type: str
+    value: int
+
+
+@dataclass(frozen=True)
 class CompilerFacts:
     """Optional compiler evidence for migrating a source file."""
 
@@ -457,6 +477,8 @@ class CompilerFacts:
     project_compiler_specs: tuple[str, ...] = ()
     locked_compiler_versions: frozenset[VyperVersion] = frozenset()
     blueprint_consumers_use_header: bool = False
+    loop_types: tuple[LoopType, ...] | None = None
+    integer_constants: dict[str, IntegerConstant] = field(default_factory=dict)
 
     @classmethod
     def from_artifacts(
@@ -474,6 +496,7 @@ class CompilerFacts:
             value = artifacts.get(name) if artifacts else None
             return value if isinstance(value, dict) else None
 
+        loop_types = output(LOOP_TYPES_FORMAT)
         legacy = output("external_calls_v1")
         self_interface = None
         if legacy and "self_interface_lines" in legacy and legacy["self_interface_lines"]:
@@ -491,6 +514,18 @@ class CompilerFacts:
             compiler_authority=compiler_authority,
             project_compiler_specs=project_compiler_specs,
             locked_compiler_versions=locked_compiler_versions,
+            loop_types=None
+            if loop_types is None
+            else tuple(
+                LoopType(loop["function"], loop["counter"], loop["type"], tuple(loop["bounds"]))
+                for loop in loop_types["loops"]
+            ),
+            integer_constants={}
+            if loop_types is None
+            else {
+                name: IntegerConstant(constant["type"], constant["value"])
+                for name, constant in loop_types["integer_constants"].items()
+            },
         )
 
 

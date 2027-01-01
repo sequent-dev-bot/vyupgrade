@@ -2240,7 +2240,7 @@ def test_worker_result_reads_initialized_sources_without_rewrite_evidence() -> N
     }
     output = json.dumps(required) + "\n" + json.dumps({"initialized_sources": ["/p/main.vy", "/p/token.vy"]}) + "\n"
 
-    result = _completed_worker_result(output, None)
+    result = _completed_worker_result(output)
 
     assert result == {**required, "initialized_sources": ["/p/main.vy", "/p/token.vy"]}
 

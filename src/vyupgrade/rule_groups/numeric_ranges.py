@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import re
+import tokenize
 from collections.abc import Iterator
 from dataclasses import dataclass
 from io import StringIO
@@ -33,6 +34,7 @@ from ..source import (
     split_top_level_args,
     span_is_code,
 )
+from .compiler_loops import compiler_loops, declared_constants
 from .numeric_types import (
     is_signed_integer_type as _is_signed_integer_type,
     is_unsigned_integer_type as _is_unsigned_integer_type,
@@ -50,6 +52,69 @@ _RANGE_COMPARISON_END = {")", "]", "}", ":", ",", ";", "and", "or", "if", "else"
 class _FlagMemberList:
     type_name: str
     replacement: str
+
+
+def _range_arguments(header: list[tokenize.TokenInfo]) -> list[list[tokenize.TokenInfo]]:
+    arguments: list[list[tokenize.TokenInfo]] = [[]]
+    depth = 0
+    for token in header[5:]:
+        if token.string in {"(", "["}:
+            depth += 1
+        elif token.string in {")", "]"}:
+            depth -= 1
+        if depth < 0:
+            break
+        if token.string == "," and not depth:
+            arguments.append([])
+        else:
+            arguments[-1].append(token)
+    return arguments
+
+
+def _compiler_typed_range_loops(
+    rule_context: RuleContext,
+) -> tuple[str, list[Fix], list[Diagnostic]]:
+    source = rule_context.source
+
+    def offset(position: tuple[int, int]) -> int:
+        row, column = position
+        return rule_context.line_offsets[row - 1] + column
+
+    constants = declared_constants(rule_context)
+    fixes: list[Fix] = []
+    edits: list[TextEdit] = []
+    for loop in compiler_loops(rule_context):
+        counter_type = loop.evidence.type
+        if counter_type is None or not loop.follows_counter("in", "range", "("):
+            continue
+        line = loop.counter.start[0]
+        start = offset(loop.header[0].start)
+        end = offset(loop.header[-1].end)
+        counter_end = offset(loop.counter.end)
+        header_edits = [TextEdit(counter_end, counter_end, f": {counter_type}")]
+        for argument, value in zip(_range_arguments(loop.header), loop.evidence.bounds, strict=False):
+            # Old compilers fold a constant bound to a number without a type, so
+            # its declared type need not be the counter's.
+            types = {
+                constants[token.string].type if token.string in constants else token.string
+                for token in argument
+            }
+            if value is not None and any(
+                is_integer_type(type_name) and type_name != counter_type for type_name in types
+            ):
+                header_edits.append(
+                    TextEdit(offset(argument[0].start), offset(argument[-1].end), str(value))
+                )
+        before = source[start:end]
+        after = apply_edits(
+            before,
+            [TextEdit(e.start - start, e.end - start, e.replacement) for e in header_edits],
+        )
+        edits.append(TextEdit(start, end, after))
+        fixes.append(
+            Fix("VY070", line, f"added {counter_type} loop variable type", before, after)
+        )
+    return apply_edits(source, edits), fixes, []
 
 
 def _typed_range_loops(rule_context: RuleContext) -> tuple[str, list[Fix], list[Diagnostic]]:
@@ -890,6 +955,11 @@ def _negative_range_loop_operand_type(
 
 
 RULES = (
+    Rule(
+        "compiler_typed_range_loops",
+        runner=_compiler_typed_range_loops,
+        changes=(crossing("VY070", (0, 4, 0)),),
+    ),
     Rule(
         "signed_negative_range_bounds",
         runner=_signed_negative_range_bounds,
