@@ -30,6 +30,8 @@ from .numeric_types import is_signed_integer_type, is_unsigned_integer_type
 _SAME_TYPE_BUILTINS = frozenset(
     {"max", "min", "unsafe_add", "unsafe_div", "unsafe_mul", "unsafe_sub"}
 )
+# Besides variables, what an operand reads that no compiler folds to a bare number.
+_NEVER_FOLDED = frozenset({"block", "chain", "convert", "msg", "self", "tx"})
 
 
 @dataclass
@@ -46,11 +48,10 @@ class SubscriptCasts:
 
 @dataclass
 class _Group:
-    """Operands that must share a type, given here only when their context sets it."""
+    """The names each operand reads. The operands share a type, given only if their context sets it."""
 
     type: str | None = None
-    unsigned: bool = False
-    operands: list[tuple[int, int]] = field(default_factory=list)
+    operands: dict[tuple[int, int], set[str]] = field(default_factory=dict)
 
 
 def subscript_casts(rule_context: RuleContext, constant_values: dict[str, int]) -> SubscriptCasts:
@@ -91,26 +92,29 @@ def subscript_casts(rule_context: RuleContext, constant_values: dict[str, int]) 
                 for span in operand_types
                 if (name := source[slice(*span)]) in counters or _is_constant(name, facts)
             }
+            # Old compilers folded the other operands to bare numbers, so those don't show
+            # which type the group had.
+            unfolded = {
+                name
+                for name in _NEVER_FOLDED | types.keys() | counters
+                if not _is_constant(name, facts)
+            }
+            declared = [
+                type_
+                for span, type_ in operand_types.items()
+                if span not in names and group.operands[span] & unfolded
+            ]
             counter_types = [operand_types[span] for span, name in names.items() if name in counters]
-            declared = [type_ for span, type_ in operand_types.items() if span not in names]
             # A counter's type may be a guess: an index keeps it unsigned, and an unsigned
             # constant of another type beside it stays for the target compiler to refuse.
             guessed = expected is None and not declared
-            # Old compilers folded constants to bare numbers, so a constant types the others last.
             if expected is None and declared:
                 expected = declared[0]
             elif expected is None and counter_types:
                 signed = any(is_signed_integer_type(type_) for type_ in counter_types)
                 expected = "uint256" if signed else counter_types[0]
-            elif expected is None and len(set(operand_types.values())) == 1:
-                expected = next(iter(operand_types.values()))
             if expected is None:
-                # Only constants, of different types: which one typed the folded result
-                # isn't known, so the target compiler decides.
                 continue
-            # A shift count may have any unsigned type.
-            if group.unsigned and is_signed_integer_type(expected):
-                expected = "uint256"
             for span, name in names.items():
                 if operand_types[span] == expected or (
                     guessed and is_unsigned_integer_type(operand_types[span])
@@ -192,14 +196,14 @@ def _same_type_groups(source: str, start: int, end: int, key_type: str | None) -
             start - 1 + ast_offset(python, offsets, node.end_lineno, node.end_col_offset),
         )
 
-    def collect(pending: list[ast.expr], group: _Group | None = None) -> None:
-        group = group or _Group()
+    def collect(pending: list[ast.expr], group_type: str | None = None) -> None:
+        group = _Group(group_type)
         groups.append(group)
         while pending:
             match pending.pop(0):
                 case ast.BinOp(left=left, op=ast.LShift() | ast.RShift(), right=right):
                     pending.insert(0, left)
-                    collect([right], _Group(unsigned=True))
+                    collect([right])
                 case ast.BinOp(left=left, right=right):
                     pending[:0] = [left, right]
                 case ast.UnaryOp(op=ast.Not(), operand=operand):
@@ -219,7 +223,9 @@ def _same_type_groups(source: str, start: int, end: int, key_type: str | None) -
                 case ast.Constant():
                     pass
                 case operand:
-                    group.operands.append(span(operand))
+                    group.operands[span(operand)] = {
+                        node.id for node in ast.walk(operand) if isinstance(node, ast.Name)
+                    }
 
-    collect([tree], _Group(key_type))
+    collect([tree], key_type)
     return groups

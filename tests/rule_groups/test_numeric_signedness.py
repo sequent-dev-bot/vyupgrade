@@ -1264,11 +1264,16 @@ def f(x: int256) -> int256:
         ("convert(u + N, int128) + n", "convert(u + convert(N, uint256), int128) + n"),
         ("i + N", "convert(i, uint256) + convert(N, uint256)"),
         ("unsafe_mul(j, B) + N", "unsafe_mul(j, B) + convert(N, uint256)"),
-        ("u >> (N + 1)", "u >> (convert(N, uint256) + 1)"),
+        ("u >> (N + 1)", "u >> (N + 1)"),
+        ("u >> (u + N)", "u >> (u + convert(N, uint256))"),
         ("u + (K - 1)", "u + (convert(K, uint256) - 1)"),
         ("Q + K", "Q + K"),
         ("u >> unsafe_mul(B + 1, U)", "u >> unsafe_mul(B + 1, U)"),
         ("u >> unsafe_mul(B, U / 2)", "u >> unsafe_mul(B, U // 2)"),
+        ("u >> unsafe_mul(C[0] + 1, U)", "u >> unsafe_mul(C[0] + 1, U)"),
+        ("u >> unsafe_mul(len(b'abc'), B)", "u >> unsafe_mul(len(b'abc'), B)"),
+        ("C[j] + U", "C[j] + 2"),
+        ("self.k + U", "self.k + 2"),
         ("convert(n, int8) + K", "convert(n, int8) + K"),
         ("u & max_value(uint8)", "u & convert(max_value(uint8), uint256)"),
         ("u >> max(k, B)", "u >> max(k, B)"),
@@ -1287,7 +1292,9 @@ N: constant(int128) = 3
 U: constant(uint256) = 2
 K: constant(int128) = max(1, 3)
 B: constant(uint8) = 1
+C: constant(uint8[2]) = [3, 7]
 V: constant(uint256) = max(1, 300)
+k: uint8
 
 @external
 def f(n: int128, u: uint256, k: uint8, xs: uint256[8]) -> uint256:
