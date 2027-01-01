@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import keyword
 import re
+from collections.abc import Iterable
 
 from ..analysis import (
     SourceFacts,
@@ -48,6 +50,7 @@ def _mixed_signed_unsigned_arithmetic(
     facts = rule_context.facts
     constant_values = integer_constant_values(source, rule_context.compiler_facts.ast)
     mask = rule_context.code_mask
+    code = _code_text(source, mask)
     indexes = index_spans(source)
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
@@ -200,7 +203,7 @@ def _mixed_signed_unsigned_arithmetic(
                 start = rhs_start + match.start()
                 end = start + len(name)
                 subscript_target = _signed_subscript_key_target_type(
-                    source, start, name, vars_for_line, facts
+                    code, start, name, vars_for_line, facts
                 )
                 if (
                     _inside_attribute_access(source, start, end)
@@ -344,7 +347,7 @@ def _mixed_signed_unsigned_arithmetic(
         if close is None:
             continue
         inner_indexes = [span for span in indexes if match.end() < span[0] < close]
-        arg_spans = split_top_level_arg_spans(source[match.end() : close])
+        arg_spans = split_top_level_arg_spans(code[match.end() : close])
         if arg_spans is None or len(arg_spans) != 2:
             continue
         expr_start, _expr_end, expr = arg_spans[0]
@@ -353,34 +356,35 @@ def _mixed_signed_unsigned_arithmetic(
             continue
         line_no = line_number(source, match.start())
         vars_for_line = facts.vars_at_line(line_no)
-        mixed_edits, mixed_fixes = _signed_convert_mixed_integer_casts(
-            source,
-            expr,
-            match.start(),
-            close + 1,
-            match.end() + expr_start,
-            target_type,
-            line_no,
-            vars_for_line,
-            facts,
-            inner_indexes,
-        )
-        edits.extend(mixed_edits)
-        fixes.extend(mixed_fixes)
-        unsafe_edits, unsafe_fixes = _signed_convert_unsafe_literal_casts(
-            source,
-            expr,
-            match.start(),
-            close + 1,
-            match.end() + expr_start,
-            target_type,
-            line_no,
-            vars_for_line,
-            facts,
-            inner_indexes,
-        )
-        edits.extend(unsafe_edits)
-        fixes.extend(unsafe_fixes)
+        if not inside_spans(match.start(), indexes):
+            mixed_edits, mixed_fixes = _signed_convert_mixed_integer_casts(
+                source,
+                expr,
+                match.start(),
+                close + 1,
+                match.end() + expr_start,
+                target_type,
+                line_no,
+                vars_for_line,
+                facts,
+                inner_indexes,
+            )
+            edits.extend(mixed_edits)
+            fixes.extend(mixed_fixes)
+            unsafe_edits, unsafe_fixes = _signed_convert_unsafe_literal_casts(
+                source,
+                expr,
+                match.start(),
+                close + 1,
+                match.end() + expr_start,
+                target_type,
+                line_no,
+                vars_for_line,
+                facts,
+                inner_indexes,
+            )
+            edits.extend(unsafe_edits)
+            fixes.extend(unsafe_fixes)
         if not _has_unsigned_context(expr, vars_for_line):
             continue
         absolute_expr_start = match.end() + expr_start
@@ -419,11 +423,11 @@ def _mixed_signed_unsigned_arithmetic(
     edits.extend(bitwise_max_value_edits)
     fixes.extend(bitwise_max_value_fixes)
     narrow_comparison_edits, narrow_comparison_fixes = (
-        _narrow_unsigned_comparison_arithmetic_casts(source, facts, mask)
+        _narrow_unsigned_comparison_arithmetic_casts(source, facts, mask, indexes)
     )
     edits.extend(narrow_comparison_edits)
     fixes.extend(narrow_comparison_fixes)
-    index_edits, index_fixes = _index_operand_casts(source, facts, mask, indexes, constant_values)
+    index_edits, index_fixes = _index_operand_casts(source, code, facts, indexes, constant_values)
     edits.extend(index_edits)
     fixes.extend(index_fixes)
     selected_edits, selected_fixes = _innermost_non_overlapping(edits, fixes)
@@ -438,7 +442,7 @@ def _mixed_signed_unsigned_arithmetic(
     return (
         apply_edits(current, return_edits),
         selected_fixes + cleanup_fixes + return_fixes,
-        _constant_wrapping_index_diagnostics(source, facts, mask, indexes, constant_values),
+        [],
     )
 
 
@@ -606,7 +610,7 @@ def _expression_is_signed_integer(
 
 
 def _narrow_unsigned_comparison_arithmetic_casts(
-    source: str, facts: SourceFacts, mask: list[bool]
+    source: str, facts: SourceFacts, mask: list[bool], indexes: list[tuple[int, int]]
 ) -> tuple[list[TextEdit], list[Fix]]:
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
@@ -648,7 +652,11 @@ def _narrow_unsigned_comparison_arithmetic_casts(
             for name_match in re.finditer(rf"\b{re.escape(name)}\b", target_expr):
                 start = target_start + name_match.start()
                 end = target_start + name_match.end()
-                if inside_convert_call(source, start) or not span_is_code(mask, start, end):
+                if (
+                    inside_convert_call(source, start)
+                    or inside_spans(start, indexes)
+                    or not span_is_code(mask, start, end)
+                ):
                     continue
                 replacement = f"convert({name}, {target_type})"
                 edits.append(TextEdit(start, end, replacement))
@@ -667,26 +675,31 @@ def _narrow_unsigned_comparison_arithmetic_casts(
 
 def _index_operand_casts(
     source: str,
+    code: str,
     facts: SourceFacts,
-    mask: list[bool],
     indexes: list[tuple[int, int]],
     constant_values: dict[str, int],
 ) -> tuple[list[TextEdit], list[Fix]]:
-    """Cast signed constants to ``uint256`` in the indexes whose own operands are unsigned.
+    """Cast signed constants to ``uint256`` where an index needs or already has unsigned operands.
 
-    An array index may have any integer type; a mapping key has the mapping's.
+    An array index may have any integer type. A mapping key has the mapping's, and an argument
+    of a contract call inside an index has the parameter's.
     """
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
+    required_types: dict[tuple[int, int], str | None] = {}
     for start, end in indexes:
+        vars_for_line = facts.vars_at_line(line_number(source, start))
+        required_types[start, end] = _mapping_key_type(code, start - 1, vars_for_line, facts)
+        required_types.update(_call_argument_types(code, start, end, vars_for_line, facts))
+    for (start, end), required_type in required_types.items():
         line_no = line_number(source, start)
         vars_for_line = facts.vars_at_line(line_no)
-        expr = _index_text(source, mask, indexes, start, end)
-        unsigned_key = _is_unsigned_integer_type(
-            _mapping_key_type(source, start, vars_for_line, facts)
-        )
+        expr = _own_text(code, required_types, start, end)
         if not (
-            unsigned_key or _has_unsigned_context(_without_signed_converts(expr), vars_for_line)
+            _has_unsigned_context(_without_signed_converts(expr), vars_for_line)
+            if required_type is None
+            else _is_unsigned_integer_type(required_type)
         ):
             continue
         counters = facts.loop_vars_at_line(line_no)
@@ -696,12 +709,12 @@ def _index_operand_casts(
             if (
                 not _is_signed_integer_type(vars_for_line.get(name))
                 or not (
-                    unsigned_key
+                    required_type is not None
                     if name in counters
                     else _integer_value_fits_type(constant_values.get(name, -1), "uint256")
                 )
                 or _inside_attribute_access(source, cast_start, cast_end)
-                or inside_convert_call(source, cast_start)
+                or inside_convert_call(expr, match.start())
             ):
                 continue
             replacement = f"convert({name}, uint256)"
@@ -718,25 +731,25 @@ def _index_operand_casts(
     return edits, fixes
 
 
-def _constant_wrapping_index_diagnostics(
-    source: str,
-    facts: SourceFacts,
-    mask: list[bool],
-    indexes: list[tuple[int, int]],
-    constant_values: dict[str, int],
-) -> list[Diagnostic]:
+def _constant_wrapping_index(
+    rule_context: RuleContext,
+) -> tuple[str, list[Fix], list[Diagnostic]]:
     """Report arithmetic on constants alone that may wrap in an array index.
 
     Compilers before 0.4.0 read such constants as bare literals and chose the width the
     arithmetic wraps at from their values. Nothing else in an array index sets that width.
     """
+    source = rule_context.source
+    facts = rule_context.facts
+    constant_values = integer_constant_values(source, rule_context.compiler_facts.ast)
+    code = _code_text(source, rule_context.code_mask)
+    indexes = index_spans(source)
     diagnostics = []
     for start, end in indexes:
-        line_no = line_number(source, start)
-        vars_for_line = facts.vars_at_line(line_no)
-        if _mapping_key_type(source, start, vars_for_line, facts) is not None:
+        vars_for_line = facts.vars_at_line(line_number(source, start))
+        if _mapping_key_type(code, start - 1, vars_for_line, facts) is not None:
             continue
-        expr = _index_text(source, mask, indexes, start, end)
+        expr = _own_text(code, indexes, start, end)
         for match in re.finditer(r"\bunsafe_(add|sub|mul|div)\s*\(", expr):
             close = find_matching(expr, match.end() - 1)
             if close is None:
@@ -755,7 +768,7 @@ def _constant_wrapping_index_diagnostics(
                         "error",
                     )
                 )
-    return diagnostics
+    return source, [], diagnostics
 
 
 def _may_wrap(operation: str, arguments: str, constant_values: dict[str, int]) -> bool:
@@ -766,33 +779,47 @@ def _may_wrap(operation: str, arguments: str, constant_values: dict[str, int]) -
     ]
     if len(values) != 2 or None in values:
         return True
-    left, right = values
     operator = {"add": "Add", "sub": "Sub", "mul": "Mult", "div": "FloorDiv"}[operation]
-    result = eval_integer_binary(operator, left, right)
-    return result is None or not min(left, right, 0) <= result <= max(left, right, 127)
+    result = eval_integer_binary(operator, *values)
+    return result is None or any(
+        all(_integer_value_fits_type(value, type_name) for value in values)
+        and not _integer_value_fits_type(result, type_name)
+        for bits in range(8, 257, 8)
+        for type_name in (f"uint{bits}", f"int{bits}")
+    )
 
 
 def _has_typed_operand(expr: str, vars_for_line: dict[str, str], facts: SourceFacts) -> bool:
     """Return whether anything but literals and constants can set the type of ``expr``."""
     return re.search(r"\.\s*[A-Za-z_]|\bconvert\s*\(", expr) is not None or any(
-        name in vars_for_line and "constant(" not in facts.global_vars.get(name, "")
+        name in vars_for_line
+        and re.search(r"\bconstant\s*\(", facts.global_vars.get(name, "")) is None
         for name in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", expr)
     )
 
 
-def _index_text(
-    source: str, mask: list[bool], indexes: list[tuple[int, int]], start: int, end: int
-) -> str:
-    """Return the code of one index, blanking the indexes inside it, which have their own types."""
-    nested = [span for span in indexes if start < span[0] < end]
+def _code_text(source: str, mask: list[bool]) -> str:
+    """Return ``source`` with its strings and comments blanked, every offset unchanged."""
     code = "".join(
-        source[offset] if mask[offset] and not inside_spans(offset, nested) else " "
-        for offset in range(start, end)
+        char if is_code or char == "\n" else " " for char, is_code in zip(source, mask, strict=True)
     )
     # The mask counts the prefix of a bytes literal as code.
-    for prefix in re.finditer(r"\b[bx](?=[\"'])", source[start:end]):
+    for prefix in re.finditer(r"\b[bx](?=[\"'])", source):
         code = code[: prefix.start()] + " " + code[prefix.end() :]
     return code
+
+
+def _own_text(code: str, spans: Iterable[tuple[int, int]], start: int, end: int) -> str:
+    """Return the code from ``start`` to ``end``, blanking the spans inside it."""
+    text = code[start:end]
+    for inner_start, inner_end in spans:
+        if start <= inner_start and inner_end <= end and (inner_start, inner_end) != (start, end):
+            text = (
+                text[: inner_start - start]
+                + " " * (inner_end - inner_start)
+                + text[inner_end - start :]
+            )
+    return text
 
 
 def _without_signed_converts(expr: str) -> str:
@@ -805,11 +832,58 @@ def _without_signed_converts(expr: str) -> str:
 
 
 def _mapping_key_type(
-    source: str, start: int, vars_for_line: dict[str, str], facts: SourceFacts
+    code: str, open_index: int, vars_for_line: dict[str, str], facts: SourceFacts
 ) -> str | None:
-    line_start = source.rfind("\n", 0, start) + 1
-    root = _subscript_root(source, line_start, start - 1)
-    return indexed_key_type(_root_type(root, vars_for_line, facts)) if root is not None else None
+    """Return the key type if the bracket at ``open_index`` subscripts a mapping."""
+    return indexed_key_type(
+        infer_expr_type(
+            _expression_before(code, open_index), vars_for_line, facts, preserve_shape=True
+        )
+    )
+
+
+def _call_argument_types(
+    code: str, start: int, end: int, vars_for_line: dict[str, str], facts: SourceFacts
+) -> dict[tuple[int, int], str]:
+    """Return the parameter type of each argument passed to a known contract function."""
+    types = {}
+    for call in re.compile(r"\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(").finditer(code, start, end):
+        target = _expression_before(code, call.start())
+        if target == "self":
+            params = facts.function_params.get(call[1], {})
+        else:
+            interface = target.split("(", 1)[0]
+            if interface not in facts.interface_params:
+                interface = normalize_type(infer_expr_type(target, vars_for_line, facts) or "")
+            params = facts.interface_params.get(interface, {}).get(call[1], {})
+        close = find_matching(code, call.end() - 1)
+        arguments = split_top_level_arg_spans(code[call.end() : close]) or []
+        for (argument_start, argument_end, _), type_name in zip(
+            arguments, params.values(), strict=False
+        ):
+            types[call.end() + argument_start, call.end() + argument_end] = type_name
+    return types
+
+
+def _expression_before(code: str, end: int) -> str:
+    """Return the name, attribute, call or subscript that ends at ``end``, without whitespace."""
+    start = end
+    while part := re.search(r"(?:\.?\s*[A-Za-z_][A-Za-z0-9_]*|[)\]])\s*\Z", code[:start]):
+        if code[part.start()] in ")]":
+            opener = {")": "(", "]": "["}[code[part.start()]]
+            start = next(
+                index
+                for index in range(part.start() - 1, -1, -1)
+                if code[index] == opener
+                and find_matching(code, index, opener, code[part.start()]) == part.start()
+            )
+        elif keyword.iskeyword(part[0].strip()):
+            break
+        else:
+            start = part.start()
+            if code[start] != ".":
+                break
+    return re.sub(r"\s+", "", code[start:end])
 
 
 def _nonnegative_integer_literal(expr: str) -> bool:
@@ -849,7 +923,7 @@ def _signed_convert_mixed_integer_casts(
             replacements.append((match.start(), match.end(), name, replacement))
     if not replacements:
         return [], []
-    new_expr = expr
+    new_expr = source[expr_start : expr_start + len(expr)]
     for start, end, _name, replacement in sorted(replacements, reverse=True):
         new_expr = new_expr[:start] + replacement + new_expr[end:]
     outer_replacement = f"({new_expr})" if re.search(r"[-+*/%<>=|&]", new_expr) else new_expr
@@ -913,7 +987,7 @@ def _signed_convert_unsafe_literal_casts(
             replacements.append((absolute_start - expr_start, absolute_end - expr_start, arg, replacement))
     if not replacements:
         return [], []
-    new_expr = expr
+    new_expr = source[expr_start : expr_start + len(expr)]
     for start, end, _arg, replacement in sorted(replacements, reverse=True):
         new_expr = new_expr[:start] + replacement + new_expr[end:]
     fixes = [
@@ -1430,22 +1504,18 @@ def _external_call_arg_expected_type(
 
 
 def _signed_subscript_key_target_type(
-    source: str, index: int, name: str, vars_for_line: dict[str, str], facts: SourceFacts
+    code: str, index: int, name: str, vars_for_line: dict[str, str], facts: SourceFacts
 ) -> str | None:
-    line_start = source.rfind("\n", 0, index) + 1
-    open_index = source.rfind("[", line_start, index)
+    line_start = code.rfind("\n", 0, index) + 1
+    open_index = code.rfind("[", line_start, index)
     if open_index == -1:
         return None
-    close_index = find_matching(source, open_index, "[", "]")
+    close_index = find_matching(code, open_index, "[", "]")
     if close_index is None or not (open_index < index < close_index):
         return None
-    if source[open_index + 1 : close_index].strip() != name:
+    if code[open_index + 1 : close_index].strip() != name:
         return None
-    root = _subscript_root(source, line_start, open_index)
-    if root is None:
-        return None
-    root_type = _root_type(root, vars_for_line, facts)
-    key_type = indexed_key_type(root_type)
+    key_type = _mapping_key_type(code, open_index, vars_for_line, facts)
     return normalize_type(key_type) if _is_signed_integer_type(key_type) else None
 
 
@@ -1485,26 +1555,6 @@ def _local_expression(source: str, index: int) -> str:
         None,
     )
     return expr[:comment_start] if comment_start is not None else expr
-
-
-def _subscript_root(source: str, line_start: int, open_index: int) -> str | None:
-    root_match = re.search(
-        r"((?:self\.)?[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*$",
-        source[line_start:open_index],
-    )
-    return root_match.group(1) if root_match is not None else None
-
-
-def _root_type(
-    root: str, vars_for_line: dict[str, str], facts: SourceFacts | None = None
-) -> str | None:
-    root_name = _strip_self(root)
-    root_type = facts.storage_vars.get(root_name) if facts and root.startswith("self.") else None
-    return root_type or vars_for_line.get(root_name) or infer_expr_type(root, vars_for_line, facts)
-
-
-def _strip_self(name: str) -> str:
-    return name[5:] if name.startswith("self.") else name
 
 
 def _inside_any_convert_call(source: str, index: int) -> bool:
@@ -1596,12 +1646,15 @@ def _inside_dict_key(source: str, start: int, end: int) -> bool:
     return j >= 0 and source[j] in "{,"
 
 
-
-
 RULES = (
+    Rule(
+        "constant_wrapping_index",
+        runner=_constant_wrapping_index,
+        changes=(crossing("VYD027", (0, 4, 0)),),
+    ),
     Rule(
         "mixed_signed_unsigned_arithmetic",
         runner=_mixed_signed_unsigned_arithmetic,
-        changes=(crossing("VY052", (0, 4, 0)), crossing("VYD027", (0, 4, 0))),
+        changes=(crossing("VY052", (0, 4, 0)),),
     ),
 )

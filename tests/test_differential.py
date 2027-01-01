@@ -462,15 +462,16 @@ def f(data: bytes32) -> bool:
         "return xs[unsafe_sub(n, -3)]",
         "return xs[unsafe_add(TWO, 1)]",
         "return xs[abs(n + BELOW)]",
+        "return xs[convert(packed >> convert(n + 251, uint256), int256) % 6]",
         "return self.arr()[n + 3]",
         "return self.arr()[convert(n + 3, uint256) + len(b'BELOW')]",
         "total: uint256 = self.arr()[n + BELOW]\n    return total",
         "total: uint256 = 0\n    for i in range(-2, 1):\n        total = total * 9 + xs[i + 3]"
         "\n    return total",
         "total: uint256 = 0\n    for i in range(xs[n + 3], bound=6):\n        total += i\n    return total",
-        "return convert(convert(max_value(uint256) >> xs[n + 3], int256), uint256)",
-        "return convert(convert(max_value(uint256) >> ys[n + 3], int256), uint256)",
-        "return convert(convert(max_value(uint256) >> xs\n        [n + 3], int256), uint256)",
+        "shifted: int256 = convert(packed >> xs[n + 3], int256)\n    return convert(shifted, uint256)",
+        "shifted: int256 = convert(packed >> ys[n + 3], int256)\n    return convert(shifted, uint256)",
+        "shifted: int256 = convert(packed >> xs\n        [n + 3], int256)\n    return convert(shifted, uint256)",
     ],
 )
 def test_signed_array_indexes_preserve_executed_results(tmp_path, body):
@@ -483,18 +484,30 @@ def arr() -> uint256[6]:
     return [1, 2, 3, 4, 5, 6]
 
 @external
-def f(ys: uint256[6], n: int256) -> uint256:
+def f(ys: uint256[6], n: int256, packed: uint256) -> uint256:
     xs: uint256[6] = [1, 2, 3, 4, 5, 6]
     {body}
 """
     source_contract, migrated = _migration_pair(tmp_path, source)
-    signature = "f(uint256[6],int256)"
+    signature = "f(uint256[6],int256,uint256)"
 
     for n in range(-5, 5):
-        arguments = (1, 2, 3, 4, 5, 6, n)
+        arguments = (1, 2, 3, 4, 5, 6, n, 2**255)
         assert _outcome(source_contract, signature, *arguments) == _outcome(
             migrated, signature, *arguments
         ), n
+
+
+def test_narrow_index_arithmetic_keeps_its_overflow_check(tmp_path):
+    deployments = _migration_pair(tmp_path, """# @version 0.3.10
+@external
+def f(u: uint8, expected: uint256) -> bool:
+    xs: uint256[257] = empty(uint256[257])
+    return xs[u + 1] + 0 == expected
+""")
+
+    for u, expected in ((254, 1), (255, "revert")):
+        assert [_outcome(d, "f(uint8,uint256)", u, 0) for d in deployments] == [expected] * 2
 
 
 def test_max_length_array_to_mapping_blocks_write(tmp_path):

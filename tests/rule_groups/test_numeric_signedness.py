@@ -1146,14 +1146,24 @@ BELOW: constant(int128) = -1
 b: constant(int128) = 1
 m: HashMap[uint256, uint256]
 signed: HashMap[int128, uint256]
+nested: HashMap[uint256, HashMap[uint256, uint256]]
+SPACED: public(constant (int16)) = 127
+
+interface Oracle:
+    def at(a: int128, b: uint256) -> uint256: view
 
 @internal
 def arr() -> uint256[8]:
     return empty(uint256[8])
 
+@internal
+def pick(a: int128, b: uint256) -> int128:
+    return a
+
 @external
-def f(n: int128, u: uint256) -> uint256:
+def f(n: int128, u: uint256, narrow: uint8) -> uint256:
     xs: uint256[8] = empty(uint256[8])
+    ys: int256[8] = empty(int256[8])
     for i in range(N):
         total: uint256 = {index}
     return 0
@@ -1175,6 +1185,11 @@ def f(n: int128, u: uint256) -> uint256:
         "self.arr()[u + len(b'N')]",
         "xs[n + U]",
         "self.signed[n + N]",
+        "self.arr()[n + self.pick(N, u)]",
+        "self.arr()[n + self.pick(N + 1, u)]",
+        "xs[convert(u >> convert(n, uint256), int256)]",
+        "xs[convert(unsafe_add(n, 1), int256)]",
+        "convert(ys[len(b'u')] + convert(N, int256), uint256)",
     ],
 )
 def test_index_operands_are_not_cast(config, index) -> None:
@@ -1190,6 +1205,21 @@ def test_index_operands_are_not_cast(config, index) -> None:
         ("self.m[N]", "self.m[convert(N, uint256)]"),
         ("self.m[i + N]", "self.m[convert(i, uint256) + convert(N, uint256)]"),
         ("xs[xs[n + N] + xs[u - N]]", "xs[xs[n + N] + xs[u - convert(N, uint256)]]"),
+        ("self.nested[u][N]", "self.nested[u][convert(N, uint256)]"),
+        ("self.nested[N][u]", "self.nested[convert(N, uint256)][u]"),
+        (
+            "(self.nested[u]  # note\n            [N])",
+            "(self.nested[u]  # note\n            [convert(N, uint256)])",
+        ),
+        ("convert(xs[u - N], int128)", "convert(xs[u - convert(N, uint256)], int128)"),
+        (
+            "xs[self.pick(N, N)]",
+            "xs[self.pick(N, convert(N, uint256))]",
+        ),
+        (
+            "xs[Oracle(msg.sender).at(N, N)]",
+            "xs[staticcall Oracle(msg.sender).at(N, convert(N, uint256))]",
+        ),
     ],
 )
 def test_signed_constants_are_cast_in_unsigned_indexes(config, index, expected) -> None:
@@ -1205,13 +1235,14 @@ def test_signed_constants_are_cast_in_unsigned_indexes(config, index, expected) 
         "xs[n << unsafe_mul(N, 254)]",
         "xs[unsafe_sub(len(b'n'), 128)]",
         "xs[unsafe_sub(N, 3)]",
+        "xs[unsafe_mul(SPACED + SPACED, 127)]",
     ],
 )
 def test_wrapping_arithmetic_on_constants_in_an_index_is_an_error(config, index) -> None:
     result = apply_rules(_INDEXES.format(index=index), config())
 
     errors = [(diag.rule, diag.line) for diag in result.diagnostics if diag.severity == "error"]
-    assert errors == [("VYD027", 17)]
+    assert errors == [("VYD027", 27)]
 
 
 @pytest.mark.parametrize(
@@ -1221,6 +1252,8 @@ def test_wrapping_arithmetic_on_constants_in_an_index_is_an_error(config, index)
         "xs[unsafe_sub(convert(N, int16), 1)]",
         "xs[unsafe_sub(msg.value, 1)]",
         "xs[unsafe_add(N, 1)]",
+        "xs[unsafe_add(200, 1)]",
+        "self.nested[u][unsafe_mul(N, 127)]",
         "self.m[unsafe_mul(N, 127)]",
         "unsafe_mul(U, 127)",
     ],
@@ -1229,3 +1262,26 @@ def test_arithmetic_that_cannot_change_width_is_not_reported(config, expression)
     result = apply_rules(_INDEXES.format(index=expression), config())
 
     assert "VYD027" not in {diag.rule for diag in result.diagnostics}
+
+
+@pytest.mark.parametrize(
+    "condition", ["xs[narrow + 1] + 0 == u", "u == xs[narrow + 1] + 0"]
+)
+def test_narrow_comparison_cast_stays_out_of_indexes(config, condition) -> None:
+    source = _INDEXES.format(index=f"0\n        assert {condition}")
+
+    result = apply_rules(source, config())
+
+    assert f"assert {condition}\n" in result.source
+
+
+@pytest.mark.parametrize(
+    "options", [{"ignore": frozenset({"VY052"})}, {"select": frozenset({"VYD027"})}]
+)
+def test_index_diagnostic_applies_no_casts_of_a_disabled_rule(config, options) -> None:
+    source = _INDEXES.format(index="xs[u - N] + xs[unsafe_sub(N, 3)]")
+
+    result = apply_rules(source, config(**options))
+
+    assert "xs[u - N] + xs[unsafe_sub(N, 3)]" in result.source
+    assert "VYD027" in {diag.rule for diag in result.diagnostics}
