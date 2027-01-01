@@ -465,9 +465,12 @@ def f(data: bytes32) -> bool:
         "return xs[convert(packed >> convert(n + 251, uint256), int256) % 6]",
         "return self.arr()[n + 3]",
         "return self.arr()[convert(n + 3, uint256) + len(b'BELOW')]",
+        "zs: int256[2] = [-2, 1]\n    return xs[convert(zs[packed % 2] + THREE, int128)]",
         "total: uint256 = self.arr()[n + BELOW]\n    return total",
         "total: uint256 = 0\n    for i in range(-2, 1):\n        total = total * 9 + xs[i + 3]"
         "\n    return total",
+        "total: uint256 = 0\n    for i in range(-2, 1):\n        total = total * 9"
+        " + self.arr()[self.idx(0 if i < 0 else 1)]\n    return total",
         "total: uint256 = 0\n    for i in range(xs[n + 3], bound=6):\n        total += i\n    return total",
         "shifted: int256 = convert(packed >> xs[n + 3], int256)\n    return convert(shifted, uint256)",
         "shifted: int256 = convert(packed >> ys[n + 3], int256)\n    return convert(shifted, uint256)",
@@ -477,11 +480,16 @@ def f(data: bytes32) -> bool:
 def test_signed_array_indexes_preserve_executed_results(tmp_path, body):
     source = f"""# @version 0.3.10
 BELOW: constant(int256) = -1
+THREE: constant(int256) = 3
 TWO: constant(int16) = 2
 
 @internal
 def arr() -> uint256[6]:
     return [1, 2, 3, 4, 5, 6]
+
+@internal
+def idx(a: uint256) -> uint256:
+    return a
 
 @external
 def f(ys: uint256[6], n: int256, packed: uint256) -> uint256:

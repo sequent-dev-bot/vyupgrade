@@ -10,10 +10,8 @@
   expression around it, and no longer move a signed `convert(...)` inward
   because of a signed name inside an index.
 - `VYD027` blocks the write when wrapping arithmetic on constants alone in an
-  array index may wrap at a different width.
-- A file with an error-severity diagnostic is no longer written. The JSON report
-  lists it as an `error_diagnostic` validation blocker, and the exit code is
-  still `5`.
+  index may wrap at a different width. The JSON report lists it as an
+  `error_diagnostic` validation blocker, and the exit code is `5`.
 
 ## 0.11.0 - 2026-11-18
 

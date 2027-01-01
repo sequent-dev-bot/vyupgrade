@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import ast
 import keyword
 import re
-from collections.abc import Iterable
+from collections.abc import Iterator
+from copy import deepcopy
+from itertools import zip_longest
 
 from ..analysis import (
     SourceFacts,
@@ -28,9 +31,11 @@ from ..source import (
     apply_edits,
     code_mask,
     find_matching,
+    find_matching_open,
     index_spans,
     inside_spans,
     line_number,
+    line_offsets,
     line_starts_in_code,
     split_top_level_arg_spans,
     split_top_level_args,
@@ -344,7 +349,7 @@ def _mixed_signed_unsigned_arithmetic(
         offset += len(raw_line)
     for match in re.finditer(r"\bconvert\s*\(", source):
         close = find_matching(source, match.end() - 1)
-        if close is None:
+        if close is None or inside_spans(match.start(), indexes):
             continue
         inner_indexes = [span for span in indexes if match.end() < span[0] < close]
         arg_spans = split_top_level_arg_spans(code[match.end() : close])
@@ -356,35 +361,34 @@ def _mixed_signed_unsigned_arithmetic(
             continue
         line_no = line_number(source, match.start())
         vars_for_line = facts.vars_at_line(line_no)
-        if not inside_spans(match.start(), indexes):
-            mixed_edits, mixed_fixes = _signed_convert_mixed_integer_casts(
-                source,
-                expr,
-                match.start(),
-                close + 1,
-                match.end() + expr_start,
-                target_type,
-                line_no,
-                vars_for_line,
-                facts,
-                inner_indexes,
-            )
-            edits.extend(mixed_edits)
-            fixes.extend(mixed_fixes)
-            unsafe_edits, unsafe_fixes = _signed_convert_unsafe_literal_casts(
-                source,
-                expr,
-                match.start(),
-                close + 1,
-                match.end() + expr_start,
-                target_type,
-                line_no,
-                vars_for_line,
-                facts,
-                inner_indexes,
-            )
-            edits.extend(unsafe_edits)
-            fixes.extend(unsafe_fixes)
+        mixed_edits, mixed_fixes = _signed_convert_mixed_integer_casts(
+            source,
+            expr,
+            match.start(),
+            close + 1,
+            match.end() + expr_start,
+            target_type,
+            line_no,
+            vars_for_line,
+            facts,
+            inner_indexes,
+        )
+        edits.extend(mixed_edits)
+        fixes.extend(mixed_fixes)
+        unsafe_edits, unsafe_fixes = _signed_convert_unsafe_literal_casts(
+            source,
+            expr,
+            match.start(),
+            close + 1,
+            match.end() + expr_start,
+            target_type,
+            line_no,
+            vars_for_line,
+            facts,
+            inner_indexes,
+        )
+        edits.extend(unsafe_edits)
+        fixes.extend(unsafe_fixes)
         if not _has_unsigned_context(expr, vars_for_line):
             continue
         absolute_expr_start = match.end() + expr_start
@@ -682,43 +686,52 @@ def _index_operand_casts(
 ) -> tuple[list[TextEdit], list[Fix]]:
     """Cast signed constants to ``uint256`` where an index needs or already has unsigned operands.
 
-    An array index may have any integer type. A mapping key has the mapping's, and an argument
-    of a contract call inside an index has the parameter's.
+    An array index may have any integer type; a mapping key has the mapping's.
     """
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
-    required_types: dict[tuple[int, int], str | None] = {}
     for start, end in indexes:
-        vars_for_line = facts.vars_at_line(line_number(source, start))
-        required_types[start, end] = _mapping_key_type(code, start - 1, vars_for_line, facts)
-        required_types.update(_call_argument_types(code, start, end, vars_for_line, facts))
-    for (start, end), required_type in required_types.items():
+        index = _parse_index(source, start, end)
+        if index is None or _subscripts_type(code, start - 1, facts):
+            continue
         line_no = line_number(source, start)
         vars_for_line = facts.vars_at_line(line_no)
-        expr = _own_text(code, required_types, start, end)
-        if not (
-            _has_unsigned_context(_without_signed_converts(expr), vars_for_line)
-            if required_type is None
-            else _is_unsigned_integer_type(required_type)
-        ):
-            continue
         counters = facts.loop_vars_at_line(line_no)
-        for match in re.finditer(r"\b[A-Za-z_][A-Za-z0-9_]*\b", expr):
-            name = match[0]
-            cast_start, cast_end = start + match.start(), start + match.end()
+        key_type = _mapping_key_type(code, start - 1, vars_for_line, facts)
+        key_operands = [] if key_type is None else list(_operands(index))
+        unsigned: dict[ast.expr, None] = {}
+        for expressions, required_type in _typed_groups(index, key_type, vars_for_line, facts):
+            operands = [operand for part in expressions for operand in _operands(part)]
+            types = [
+                _node_type(operand, vars_for_line, facts)
+                for operand in operands
+                if not isinstance(operand, ast.Constant)
+            ] if required_type is None else [required_type]
+            if not types or any(map(_is_unsigned_integer_type, types)):
+                # The target compiler takes only unsigned shift amounts, of a literal too.
+                amounts = [
+                    operand
+                    for part in expressions
+                    for node in _same_type_nodes(part)
+                    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.LShift | ast.RShift)
+                    for operand in _operands(node.right)
+                ]
+                unsigned |= dict.fromkeys(operands + amounts)
+        for operand in unsigned:
             if (
-                not _is_signed_integer_type(vars_for_line.get(name))
+                not isinstance(operand, ast.Name)
+                or not _is_signed_integer_type(vars_for_line.get(operand.id))
                 or not (
-                    required_type is not None
-                    if name in counters
-                    else _integer_value_fits_type(constant_values.get(name, -1), "uint256")
+                    operand in key_operands
+                    if operand.id in counters
+                    else _integer_value_fits_type(constant_values.get(operand.id, -1), "uint256")
                 )
-                or _inside_attribute_access(source, cast_start, cast_end)
-                or inside_convert_call(expr, match.start())
             ):
                 continue
+            name_start, name_end = _node_span(source, start, operand)
+            name = source[name_start:name_end]
             replacement = f"convert({name}, uint256)"
-            edits.append(TextEdit(cast_start, cast_end, replacement))
+            edits.append(TextEdit(name_start, name_end, replacement))
             fixes.append(
                 Fix(
                     "VY052",
@@ -731,55 +744,186 @@ def _index_operand_casts(
     return edits, fixes
 
 
+def _parse_index(source: str, start: int, end: int) -> ast.expr | None:
+    # Python has no external call keywords; blanking them keeps every column.
+    text = re.sub(
+        r"\b(?:staticcall|extcall)\b", lambda match: " " * len(match[0]), source[start:end]
+    )
+    try:
+        index = ast.parse(f"({text}\n)", mode="eval").body
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    for node in ast.walk(index):
+        # Type inference reads expressions as text and must not find code in a literal.
+        if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+            node.value = None
+    return index
+
+
+def _node_span(source: str, index_start: int, node: ast.expr) -> tuple[int, int]:
+    """Return where a node of the index that ``_parse_index`` read at ``index_start`` stands."""
+    text = source[index_start - 1 :]
+    offsets = line_offsets(text)
+
+    def offset(row: int, byte_column: int) -> int:
+        line_start = offsets[row - 1]
+        prefix = text[line_start : line_start + byte_column].encode("utf-8")[:byte_column]
+        return index_start - 1 + line_start + len(prefix.decode("utf-8"))
+
+    return offset(node.lineno, node.col_offset), offset(node.end_lineno, node.end_col_offset)
+
+
+def _index_nodes(node: ast.AST) -> Iterator[ast.AST]:
+    """Walk an index, leaving out the indexes inside it, which have their own types."""
+    yield node
+    for child in ast.iter_child_nodes(node):
+        if not (isinstance(node, ast.Subscript) and child is node.slice):
+            yield from _index_nodes(child)
+
+
+_SAME_TYPE_BUILTINS = {
+    "max", "min", "unsafe_add", "unsafe_div", "unsafe_mul", "unsafe_sub",
+    "pow_mod256", "uint256_addmod", "uint256_mulmod",
+}
+
+
+def _same_type_parts(node: ast.expr) -> list[ast.expr]:
+    """Return the parts of ``node`` that have its type, or none if it stands for itself."""
+    match node:
+        case ast.BinOp(op=ast.LShift() | ast.RShift()):
+            return [node.left]
+        case ast.BinOp():
+            return [node.left, node.right]
+        case ast.UnaryOp():
+            return [node.operand]
+        case ast.IfExp():
+            return [node.body, node.orelse]
+        case ast.Call(func=ast.Name(id="shift")):
+            return node.args[:1]
+        case ast.Call(func=ast.Name(id=name)) if name in _SAME_TYPE_BUILTINS:
+            return node.args
+    return []
+
+
+def _same_type_nodes(node: ast.expr) -> Iterator[ast.expr]:
+    yield node
+    for part in _same_type_parts(node):
+        yield from _same_type_nodes(part)
+
+
+def _operands(node: ast.expr) -> Iterator[ast.expr]:
+    """Yield the operands that share the type of ``node``."""
+    return (part for part in _same_type_nodes(node) if not _same_type_parts(part))
+
+
+def _typed_groups(
+    index: ast.expr, key_type: str | None, vars_for_line: dict[str, str], facts: SourceFacts
+) -> Iterator[tuple[list[ast.expr], str | None]]:
+    """Group the parts of an index that share a type, each group with the type it must have."""
+    yield [index], key_type
+    for node in _index_nodes(index):
+        match node:
+            case ast.Compare():
+                yield [node.left, *node.comparators], None
+            case ast.BinOp(op=ast.LShift() | ast.RShift(), right=amount):
+                yield [amount], None
+            case ast.Call(func=ast.Name(id=name)) if name in {*_SAME_TYPE_BUILTINS, "shift"}:
+                pass
+            case ast.Call(func=function, args=arguments):
+                params = _call_params(function, vars_for_line, facts)
+                for argument, type_name in zip_longest(arguments, params[: len(arguments)]):
+                    yield [argument], type_name
+
+
+def _node_type(
+    node: ast.expr, vars_for_line: dict[str, str], facts: SourceFacts
+) -> str | None:
+    # Type inference reads text, where a call in an argument can pass for the outer one.
+    node = deepcopy(node)
+    for call in ast.walk(node):
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute):
+            call.args, call.keywords = [], []
+    return infer_expr_type(ast.unparse(node), vars_for_line, facts)
+
+
+def _call_params(
+    function: ast.expr, vars_for_line: dict[str, str], facts: SourceFacts
+) -> list[str]:
+    """Return the parameter types of a contract function, or none if they aren't known."""
+    match function:
+        case ast.Attribute(value=ast.Name(id="self"), attr=name):
+            params = facts.function_params.get(name, {})
+        case ast.Attribute(value=ast.Call(func=ast.Name(id=interface)), attr=name) if (
+            interface in facts.interface_params
+        ):
+            params = facts.interface_params[interface].get(name, {})
+        case ast.Attribute(value=target, attr=name):
+            target_type = _node_type(target, vars_for_line, facts)
+            params = facts.interface_params.get(normalize_type(target_type or ""), {}).get(
+                name, {}
+            )
+        case _:
+            return []
+    return list(params.values())
+
+
 def _constant_wrapping_index(
     rule_context: RuleContext,
 ) -> tuple[str, list[Fix], list[Diagnostic]]:
-    """Report arithmetic on constants alone that may wrap in an array index.
+    """Report arithmetic on constants alone that may wrap in an index.
 
     Compilers before 0.4.0 read such constants as bare literals and chose the width the
-    arithmetic wraps at from their values. Nothing else in an array index sets that width.
+    arithmetic wraps at from their values. In an index only a mapping's key type sets it.
     """
     source = rule_context.source
     facts = rule_context.facts
     constant_values = integer_constant_values(source, rule_context.compiler_facts.ast)
     code = _code_text(source, rule_context.code_mask)
-    indexes = index_spans(source)
     diagnostics = []
-    for start, end in indexes:
+    for start, end in index_spans(source):
         vars_for_line = facts.vars_at_line(line_number(source, start))
-        if _mapping_key_type(code, start - 1, vars_for_line, facts) is not None:
+        index = _parse_index(source, start, end)
+        if index is None or _subscripts_type(code, start - 1, facts):
             continue
-        expr = _own_text(code, indexes, start, end)
-        for match in re.finditer(r"\bunsafe_(add|sub|mul|div)\s*\(", expr):
-            close = find_matching(expr, match.end() - 1)
-            if close is None:
-                continue
-            arguments = expr[match.end() : close]
-            if not _has_typed_operand(arguments, vars_for_line, facts) and _may_wrap(
-                match[1], arguments, constant_values
-            ):
-                diagnostics.append(
-                    Diagnostic(
-                        "VYD027",
-                        line_number(source, start + match.start()),
-                        f"unsafe_{match[1]} on constants alone in an array index wraps at a "
-                        "width the target compiler may not choose; convert an operand to the "
-                        "intended type",
-                        "error",
+        key_type = _mapping_key_type(code, start - 1, vars_for_line, facts)
+        key_nodes = [] if key_type is None else list(_same_type_nodes(index))
+        for node in _index_nodes(index):
+            match node:
+                case ast.Call(
+                    func=ast.Name(
+                        id="unsafe_add" | "unsafe_sub" | "unsafe_mul" | "unsafe_div" as name
                     )
-                )
+                ) if (
+                    node not in key_nodes
+                    and not _has_typed_operand(node, vars_for_line, facts)
+                    and _may_wrap(name, node.args, constant_values)
+                ):
+                    diagnostics.append(
+                        Diagnostic(
+                            "VYD027",
+                            line_number(source, _node_span(source, start, node)[0]),
+                            f"{name} on constants alone in an index wraps at a width the "
+                            "target compiler may not choose; convert an operand to the intended "
+                            "type",
+                            "error",
+                        )
+                    )
     return source, [], diagnostics
 
 
-def _may_wrap(operation: str, arguments: str, constant_values: dict[str, int]) -> bool:
+def _may_wrap(name: str, arguments: list[ast.expr], constant_values: dict[str, int]) -> bool:
     """Return whether some integer type holds both arguments and not the result."""
     values = [
-        eval_integer_constant_expr(argument, constant_values)
-        for argument in split_top_level_args(arguments) or []
+        eval_integer_constant_expr(ast.unparse(argument), constant_values)
+        for argument in arguments
     ]
+    if name == "unsafe_div" and len(values) == 2 and values[1] not in {None, -1}:
+        return False
     if len(values) != 2 or None in values:
         return True
-    operator = {"add": "Add", "sub": "Sub", "mul": "Mult", "div": "FloorDiv"}[operation]
+    operator = {
+        "unsafe_add": "Add", "unsafe_sub": "Sub", "unsafe_mul": "Mult", "unsafe_div": "FloorDiv"
+    }[name]
     result = eval_integer_binary(operator, *values)
     return result is None or any(
         all(_integer_value_fits_type(value, type_name) for value in values)
@@ -789,12 +933,20 @@ def _may_wrap(operation: str, arguments: str, constant_values: dict[str, int]) -
     )
 
 
-def _has_typed_operand(expr: str, vars_for_line: dict[str, str], facts: SourceFacts) -> bool:
-    """Return whether anything but literals and constants can set the type of ``expr``."""
-    return re.search(r"\.\s*[A-Za-z_]|\bconvert\s*\(", expr) is not None or any(
-        name in vars_for_line
-        and re.search(r"\bconstant\s*\(", facts.global_vars.get(name, "")) is None
-        for name in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", expr)
+def _has_typed_operand(
+    call: ast.Call, vars_for_line: dict[str, str], facts: SourceFacts
+) -> bool:
+    """Return whether anything but literals and constants can set the type of ``call``."""
+    variables = {
+        name
+        for name in vars_for_line
+        if re.search(r"\bconstant\s*\(", facts.global_vars.get(name, "")) is None
+    }
+    return any(
+        isinstance(node, ast.Attribute)
+        or (isinstance(node, ast.Name) and (node.id == "convert" or node.id in variables))
+        for operand in _operands(call)
+        for node in _index_nodes(operand)
     )
 
 
@@ -809,26 +961,16 @@ def _code_text(source: str, mask: list[bool]) -> str:
     return code
 
 
-def _own_text(code: str, spans: Iterable[tuple[int, int]], start: int, end: int) -> str:
-    """Return the code from ``start`` to ``end``, blanking the spans inside it."""
-    text = code[start:end]
-    for inner_start, inner_end in spans:
-        if start <= inner_start and inner_end <= end and (inner_start, inner_end) != (start, end):
-            text = (
-                text[: inner_start - start]
-                + " " * (inner_end - inner_start)
-                + text[inner_end - start :]
-            )
-    return text
+_BUILTIN_TYPE = r"(?:u?int(?:\d+)?|bool|address|decimal|bytes\d*|Bytes|String|DynArray|HashMap)"
 
 
-def _without_signed_converts(expr: str) -> str:
-    """Blank the ``convert(..., intN)`` calls, whose operands don't set the type around them."""
-    for match in re.finditer(r"\bconvert\s*\(", expr):
-        close = find_matching(expr, match.end() - 1)
-        if close is not None and re.search(r",\s*int\d*\s*\Z", expr[match.end() : close]):
-            expr = expr[: match.start()] + " " * (close + 1 - match.start()) + expr[close + 1 :]
-    return expr
+def _subscripts_type(code: str, open_index: int, facts: SourceFacts) -> bool:
+    """Return whether the bracket at ``open_index`` holds the bounds of a type."""
+    name = _expression_before(code, open_index).split("[", 1)[0]
+    return (
+        name in facts.interfaces.keys() | facts.structs | facts.flags_or_enums
+        or re.fullmatch(_BUILTIN_TYPE, name) is not None
+    )
 
 
 def _mapping_key_type(
@@ -842,48 +984,26 @@ def _mapping_key_type(
     )
 
 
-def _call_argument_types(
-    code: str, start: int, end: int, vars_for_line: dict[str, str], facts: SourceFacts
-) -> dict[tuple[int, int], str]:
-    """Return the parameter type of each argument passed to a known contract function."""
-    types = {}
-    for call in re.compile(r"\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(").finditer(code, start, end):
-        target = _expression_before(code, call.start())
-        if target == "self":
-            params = facts.function_params.get(call[1], {})
-        else:
-            interface = target.split("(", 1)[0]
-            if interface not in facts.interface_params:
-                interface = normalize_type(infer_expr_type(target, vars_for_line, facts) or "")
-            params = facts.interface_params.get(interface, {}).get(call[1], {})
-        close = find_matching(code, call.end() - 1)
-        arguments = split_top_level_arg_spans(code[call.end() : close]) or []
-        for (argument_start, argument_end, _), type_name in zip(
-            arguments, params.values(), strict=False
-        ):
-            types[call.end() + argument_start, call.end() + argument_end] = type_name
-    return types
-
-
 def _expression_before(code: str, end: int) -> str:
-    """Return the name, attribute, call or subscript that ends at ``end``, without whitespace."""
+    """Return the name, attribute, call or subscript that ends at ``end``, on one line."""
     start = end
-    while part := re.search(r"(?:\.?\s*[A-Za-z_][A-Za-z0-9_]*|[)\]])\s*\Z", code[:start]):
-        if code[part.start()] in ")]":
-            opener = {")": "(", "]": "["}[code[part.start()]]
-            start = next(
-                index
-                for index in range(part.start() - 1, -1, -1)
-                if code[index] == opener
-                and find_matching(code, index, opener, code[part.start()]) == part.start()
+    while part := re.search(
+        r"(?:\.?[\s\\]*([A-Za-z_][A-Za-z0-9_]*)|[)\]])[\s\\]*\Z", code[:start]
+    ):
+        if opener := {")": "(", "]": "["}.get(code[part.start()]):
+            opening = find_matching_open(
+                code, part.start(), open_char=opener, close_char=code[part.start()]
             )
-        elif keyword.iskeyword(part[0].strip()):
+            if opening is None:
+                break
+            start = opening
+        elif keyword.iskeyword(part[1]):
             break
         else:
             start = part.start()
             if code[start] != ".":
                 break
-    return re.sub(r"\s+", "", code[start:end])
+    return re.sub(r"[\s\\]+", "", code[start:end])
 
 
 def _nonnegative_integer_literal(expr: str) -> bool:
@@ -1623,10 +1743,7 @@ def _inside_type_subscript(source: str, index: int) -> bool:
     if close_index is None or not (open_index < index < close_index):
         return False
     return bool(
-        re.search(
-            r"(?:u?int(?:\d+)?|bool|address|bytes\d*|Bytes|String|DynArray|HashMap)\s*$",
-            source[line_start:open_index],
-        )
+        re.search(_BUILTIN_TYPE + r"\s*$", source[line_start:open_index])
     )
 
 

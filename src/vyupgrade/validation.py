@@ -107,12 +107,15 @@ def _aggregate_compile_status(statuses: Iterable[str]) -> str:
     return "skipped"
 
 
+# These report a source version that no rule runs for, so there is no rewrite to hold back.
+_SOURCE_VERSION_ERRORS = {"VYD016", "VYD018"}
+
+
 def _error_diagnostic_issues(report: FileReport) -> tuple[ValidationIssue, ...]:
-    """An error diagnostic on a file left as it was has no rewrite to hold back."""
     return tuple(
         ValidationIssue("error_diagnostic", f"{diagnostic.rule}: {diagnostic.message}", report.path)
         for diagnostic in report.diagnostics
-        if report.changed and diagnostic.severity == "error"
+        if diagnostic.severity == "error" and diagnostic.rule not in _SOURCE_VERSION_ERRORS
     )
 
 

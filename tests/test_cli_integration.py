@@ -3018,3 +3018,20 @@ def f(n: int128) -> int128:
 
     assert main([str(contract), "--target-version", "0.4.3", "--write"]) == exit_code
     assert contract.read_text(encoding="utf-8") == source
+
+
+def test_closure_with_an_error_diagnostic_is_not_written(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "entry.vy").write_text(
+        """# @version >=0.3.10
+@external
+def f(xs: uint256[300]) -> uint256:
+    return xs[unsafe_mul(2, 127)]
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    args = ["entry.vy", "--source-version", "0.3.10", "--target-version", "0.4.3"]
+    args += ["--ignore", "VY001", "--include-dependencies", "--closure-output", "out"]
+
+    assert main(args) == 5
+    assert not (tmp_path / "out").exists()

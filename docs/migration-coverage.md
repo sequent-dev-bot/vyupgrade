@@ -236,8 +236,9 @@ modern Python interpreter.
   mixes types, such as `xs[n + N]` with an `int128` variable and an `int256`
   constant; older compilers read the constant as a bare number. `VYD027` blocks
   the write when `unsafe_add`, `unsafe_sub`, `unsafe_mul` or `unsafe_div` on
-  constants alone may wrap in an array index, because older compilers chose the
-  width from the values.
+  constants alone may wrap in an index, because older compilers chose the width
+  from the values. Arithmetic with a mapping key's type wraps at the key's width
+  and is not reported.
 - Dynamic `Bytes[N]` declarations and call arguments initialized from hex byte
   literals: `VY053` rewrites the literal to a byte string form accepted by
   modern Vyper.

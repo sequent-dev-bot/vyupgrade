@@ -404,7 +404,7 @@ def test_dependency_validation_aggregates_multiple_consumer_roots(
 
 
 @pytest.mark.parametrize("mode", ["direct", "consumer-roots"])
-def test_error_diagnostic_blocks_a_changed_file(tmp_path: Path, mode: str) -> None:
+def test_error_diagnostic_of_a_rule_blocks_validation(tmp_path: Path, mode: str) -> None:
     root = FileReport(tmp_path / "root.vy")
     report = FileReport(
         tmp_path / "entry.vy",
@@ -415,19 +415,19 @@ def test_error_diagnostic_blocks_a_changed_file(tmp_path: Path, mode: str) -> No
         abi_equal=True,
         method_ids_equal=True,
         storage_layout_equal=True,
-        diagnostics=[Diagnostic("VYD027", 1, "unsafe", "error"), Diagnostic("VYD009", 1, "evm")],
+        diagnostics=[Diagnostic("VYD016", 1, "newer", "error"), Diagnostic("VYD009", 1, "evm")],
     )
 
-    unchanged = decide_run_validation((root, report), _config(tmp_path))
-    report.changed = True
-    changed = decide_run_validation((root, report), _config(tmp_path))
+    untouched = decide_run_validation((root, report), _config(tmp_path))
+    report.diagnostics.append(Diagnostic("VYD027", 1, "unsafe", "error"))
+    unsafe = decide_run_validation((root, report), _config(tmp_path))
 
-    assert unchanged.write_allowed
-    assert [(issue.code, issue.message) for issue in changed.blockers] == [
+    assert untouched.write_allowed
+    assert [(issue.code, issue.message) for issue in unsafe.blockers] == [
         ("error_diagnostic", "VYD027: unsafe")
     ]
-    assert not changed.write_allowed
-    assert validation_exit_code(changed) == 5
+    assert not unsafe.write_allowed
+    assert validation_exit_code(unsafe) == 5
 
 
 def test_dependency_validation_fails_closed_without_consumer_roots(

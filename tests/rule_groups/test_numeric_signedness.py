@@ -1140,6 +1140,7 @@ def f(x: int256) -> int256:
 
 
 _INDEXES = """# @version 0.3.10
+import feed as Feed
 N: constant(int128) = 2
 U: constant(uint256) = 2
 BELOW: constant(int128) = -1
@@ -1151,6 +1152,7 @@ SPACED: public(constant (int16)) = 127
 
 interface Oracle:
     def at(a: int128, b: uint256) -> uint256: view
+    def signed(tag: Bytes[4]) -> int128: view
 
 @internal
 def arr() -> uint256[8]:
@@ -1158,6 +1160,14 @@ def arr() -> uint256[8]:
 
 @internal
 def pick(a: int128, b: uint256) -> int128:
+    return a
+
+@internal
+def idx(a: uint256) -> uint256:
+    return a
+
+@internal
+def tagged(tag: Bytes[1], a: uint256, b: int128) -> uint256:
     return a
 
 @external
@@ -1190,6 +1200,19 @@ def f(n: int128, u: uint256, narrow: uint8) -> uint256:
         "xs[convert(u >> convert(n, uint256), int256)]",
         "xs[convert(unsafe_add(n, 1), int256)]",
         "convert(ys[len(b'u')] + convert(N, int256), uint256)",
+        "self.arr()[self.idx(0 if i < 0 else 1)]",
+        "self.arr()[self.idx(0 if n < N else 1)]",
+        "self.m[0 if i < 0 else 1]",
+        "self.arr()[self.tagged(b'x', u, N)]",
+        "xs[convert(ys[u] + N, int256)]",
+        "self.arr()[convert(self.pick(N, u), int256)]",
+        "self.arr()[u + Feed(msg.sender).at(N)]",
+        "self.arr()[self.idx(i)]",
+        "xs[u >> (i - 1)]",
+        "xs[n >> N]",
+        "xs[staticcall Oracle(msg.sender).signed(b').at(') - N]",
+        "empty(uint256[2][N + U])[0][0]",
+        "empty(Oracle[N + U])[0].at(n, u)",
     ],
 )
 def test_index_operands_are_not_cast(config, index) -> None:
@@ -1211,7 +1234,29 @@ def test_index_operands_are_not_cast(config, index) -> None:
             "(self.nested[u]  # note\n            [N])",
             "(self.nested[u]  # note\n            [convert(N, uint256)])",
         ),
+        (
+            "self.nested[u] \\\n            [N]",
+            "self.nested[u] \\\n            [convert(N, uint256)]",
+        ),
+        (
+            "self.nested[xs[0]] \\\n            [N]",
+            "self.nested[xs[0]] \\\n            [convert(N, uint256)]",
+        ),
         ("convert(xs[u - N], int128)", "convert(xs[u - convert(N, uint256)], int128)"),
+        ("xs[convert(u - N, int128)]", "xs[convert(u - convert(N, uint256), int128)]"),
+        ("xs[self.idx(u) - N]", "xs[self.idx(u) - convert(N, uint256)]"),
+        (
+            "xs[Feed(msg.sender).at(max(u, N))]",
+            "xs[Feed(msg.sender).at(max(u, convert(N, uint256)))]",
+        ),
+        (
+            "xs[staticcall Oracle(self).at(n, convert(staticcall Oracle(self).signed(b''), uint256)) - N]",
+            "xs[staticcall Oracle(self).at(n, convert(staticcall Oracle(self).signed(b''), uint256))"
+            " - convert(N, uint256)]",
+        ),
+        ("xs[(u % 8) >> (N - 1)]", "xs[(u % 8) >> (convert(N, uint256) - 1)]"),
+        ("xs[7 >> N]", "xs[7 >> convert(N, uint256)]"),
+        ("xs[u if u < N else 0]", "xs[u if u < convert(N, uint256) else 0]"),
         (
             "xs[self.pick(N, N)]",
             "xs[self.pick(N, convert(N, uint256))]",
@@ -1236,13 +1281,15 @@ def test_signed_constants_are_cast_in_unsigned_indexes(config, index, expected) 
         "xs[unsafe_sub(len(b'n'), 128)]",
         "xs[unsafe_sub(N, 3)]",
         "xs[unsafe_mul(SPACED + SPACED, 127)]",
+        "self.m[0 if unsafe_sub(N, 3) < 0 else 1]",
+        "xs[unsafe_mul(N if convert(N, int256) == 2 else 1, 127)]",
     ],
 )
 def test_wrapping_arithmetic_on_constants_in_an_index_is_an_error(config, index) -> None:
     result = apply_rules(_INDEXES.format(index=index), config())
 
     errors = [(diag.rule, diag.line) for diag in result.diagnostics if diag.severity == "error"]
-    assert errors == [("VYD027", 27)]
+    assert errors == [("VYD027", 37)]
 
 
 @pytest.mark.parametrize(
@@ -1254,6 +1301,9 @@ def test_wrapping_arithmetic_on_constants_in_an_index_is_an_error(config, index)
         "xs[unsafe_add(N, 1)]",
         "xs[unsafe_add(200, 1)]",
         "self.nested[u][unsafe_mul(N, 127)]",
+        "self.nested[u] \\\n            [unsafe_mul(N, 127)]",
+        "self.nested[xs[0]] \\\n            [unsafe_mul(N, 127)]",
+        "xs[unsafe_div(min(N, 3), 1)]",
         "self.m[unsafe_mul(N, 127)]",
         "unsafe_mul(U, 127)",
     ],
