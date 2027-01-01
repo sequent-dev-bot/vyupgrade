@@ -1263,9 +1263,12 @@ def f(x: int256) -> int256:
         ("(n + W) if u > N else (n + U)", "(n + 2) if u > convert(N, uint256) else (n + 2)"),
         ("convert(u + N, int128) + n", "convert(u + convert(N, uint256), int128) + n"),
         ("i + N", "convert(i, uint256) + convert(N, uint256)"),
+        ("unsafe_mul(j, B) + N", "unsafe_mul(j, B) + convert(N, uint256)"),
         ("u >> (N + 1)", "u >> (convert(N, uint256) + 1)"),
         ("u + (K - 1)", "u + (convert(K, uint256) - 1)"),
-        ("Q + K", "Q + convert(K, int256)"),
+        ("Q + K", "Q + K"),
+        ("u >> unsafe_mul(B + 1, U)", "u >> unsafe_mul(B + 1, U)"),
+        ("u >> unsafe_mul(B, U / 2)", "u >> unsafe_mul(B, U // 2)"),
         ("convert(n, int8) + K", "convert(n, int8) + K"),
         ("u & max_value(uint8)", "u & convert(max_value(uint8), uint256)"),
         ("u >> max(k, B)", "u >> max(k, B)"),
@@ -1290,7 +1293,8 @@ V: constant(uint256) = max(1, 300)
 def f(n: int128, u: uint256, k: uint8, xs: uint256[8]) -> uint256:
     total: uint256 = 0
     for i in range(N):
-        total += xs[{index}]
+        for j in range(86):
+            total += xs[{index}]
     return total
 """
 

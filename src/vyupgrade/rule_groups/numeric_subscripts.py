@@ -93,20 +93,28 @@ def subscript_casts(rule_context: RuleContext, constant_values: dict[str, int]) 
             }
             counter_types = [operand_types[span] for span, name in names.items() if name in counters]
             declared = [type_ for span, type_ in operand_types.items() if span not in names]
-            # Old compilers folded constants to bare numbers, so a constant types the
-            # others last. A signed counter's type may be a guess: an index keeps it unsigned.
+            # A counter's type may be a guess: an index keeps it unsigned, and an unsigned
+            # constant of another type beside it stays for the target compiler to refuse.
+            guessed = expected is None and not declared
+            # Old compilers folded constants to bare numbers, so a constant types the others last.
             if expected is None and declared:
                 expected = declared[0]
             elif expected is None and counter_types:
                 signed = any(is_signed_integer_type(type_) for type_ in counter_types)
                 expected = "uint256" if signed else counter_types[0]
-            elif expected is None:
-                expected = min(operand_types.values(), key=is_unsigned_integer_type, default=None)
+            elif expected is None and len(set(operand_types.values())) == 1:
+                expected = next(iter(operand_types.values()))
+            if expected is None:
+                # Only constants, of different types: which one typed the folded result
+                # isn't known, so the target compiler decides.
+                continue
             # A shift count may have any unsigned type.
             if group.unsigned and is_signed_integer_type(expected):
                 expected = "uint256"
             for span, name in names.items():
-                if operand_types[span] == expected:
+                if operand_types[span] == expected or (
+                    guessed and is_unsigned_integer_type(operand_types[span])
+                ):
                     continue
                 value = constant_values.get(name)
                 if value is not None and (value < 0 or expected != "uint256"):
