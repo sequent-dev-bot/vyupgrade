@@ -552,6 +552,58 @@ def f(data: Bytes[32]) -> uint256:
         assert old == new, word
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "xs[(p if u > 2 else q).gas - ONE]",
+        "xs[u - FOLDED]",
+        "self.opened[unsafe_mul(TWO, 127)]",
+        "self.opened[FOLDED]",
+        "self.opened[len(raw_call(self, b'', max_outsize=32, gas=FOLDED * 50000))]",
+        "xs[unsafe_add(_abi_decode(DATA, uint256) % 2, 1)]",
+    ],
+)
+def test_declared_types_in_indexes_preserve_executed_results(tmp_path, value):
+    deployments = _migration_pair(tmp_path, f"""# @version 0.3.10
+ONE: constant(int128) = 1
+FOLDED: constant(int128) = min(1, 2)
+TWO: constant(uint256) = 2
+DATA: constant(Bytes[32]) = b"{'0' * 31}1"
+opened: public (HashMap[uint256, uint256])
+
+struct Position:
+    gas: int128
+
+@external
+def __default__():
+    pass
+
+@external
+def f(u: (uint256)) -> uint256:
+    xs: uint256[6] = [1, 2, 3, 4, 5, 6]
+    p: (Position) = Position({{gas: 2}})
+    q: Position = Position({{gas: 4}})
+    self.opened[0] = 7
+    self.opened[1] = 8
+    self.opened[254] = 9
+    return {value}
+""")
+
+    for u in (0, 1, 6, 7):
+        old, new = [_outcome(d, "f(uint256)", u) for d in deployments]
+        assert old == new, u
+
+
+def test_parenthesized_type_adds_no_cast_outside_an_index(tmp_path):
+    deployments = _migration_pair(tmp_path, """# @version 0.3.10
+@external
+def f(packed: (uint256), n: int256) -> int256:
+    return convert(packed >> convert(n, uint256), int256)
+""")
+
+    assert [_outcome(d, "f(uint256,int256)", 2**255, 255) for d in deployments] == [1, 1]
+
+
 def test_narrow_index_arithmetic_keeps_its_overflow_check(tmp_path):
     deployments = _migration_pair(tmp_path, """# @version 0.3.10
 @external

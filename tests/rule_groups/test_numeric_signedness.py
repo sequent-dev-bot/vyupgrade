@@ -1152,6 +1152,21 @@ SPACED: public(constant (int16)) = 127
 FOLDED: constant(int128) = min(2, 3)
 queue: DynArray[uint256, 8]
 spaced: HashMap [uint256, uint256]
+opened: public (HashMap[uint256, uint256])
+wrapped: public((DynArray[uint256, 2]))
+DATA: constant(Bytes[32]) = b""
+rows: (Row)[2]
+
+struct Position:
+    balance: int128
+    shares: (uint256)
+
+struct Reserve:
+    gas: int128
+    codesize: int128
+
+struct Row:
+    address: Reserve
 
 interface Oracle:
     def at(a: int128, b: uint256) -> uint256: view
@@ -1169,6 +1184,10 @@ def pick(a: int128, b: uint256) -> int128:
     return a
 
 @internal
+def pair() -> (uint256[2], int128[2]):
+    return empty(uint256[2]), empty(int128[2])
+
+@internal
 def idx(a: uint256) -> uint256:
     return a
 
@@ -1177,9 +1196,10 @@ def tagged(tag: Bytes[1], a: uint256, b: int128) -> uint256:
     return a
 
 @external
-def f(n: int128, u: uint256, narrow: uint8) -> uint256:
+def f(n: int128, u: uint256, narrow: uint8, v: (uint256)) -> uint256:
     xs: uint256[8] = empty(uint256[8])
     ys: int256[8] = empty(int256[8])
+    p: (Position) = empty(Position)
     for i in range(N):
         total: uint256 = {index}
     return 0
@@ -1215,6 +1235,14 @@ def f(n: int128, u: uint256, narrow: uint8) -> uint256:
         "self.arr()[u + Feed(msg.sender).at(N)]",
         "self.arr()[self.idx(i)]",
         "xs[u >> (i - 1)]",
+        "xs[p.balance - N]",
+        "xs[(p if u > 2 else p).balance - N]",
+        "xs[[p, p][1].balance - N]",
+        "ys[abs(ys[0]) + N]",
+        "xs[self.rows[0].address.codesize - N]",
+        "xs[Reserve(gas=N - n, codesize=N).gas]",
+        "xs[feed.Reserve(gas=N - n).gas]",
+        "xs[self.pair()[1][0] - N]",
         "xs[n >> N]",
         "xs[staticcall Oracle(msg.sender).signed(b').at(') - N]",
         "xs[extract32(b'', 0, output_type=int128) - N]",
@@ -1291,6 +1319,28 @@ def test_index_operands_are_not_cast(config, index) -> None:
         ("xs[msg.sender.balance - N]", "xs[msg.sender.balance - convert(N, uint256)]"),
         ("xs[[N, u][1] - N]", "xs[[convert(N, uint256), u][1] - convert(N, uint256)]"),
         ("xs[block.gaslimit - N]", "xs[block.gaslimit - convert(N, uint256)]"),
+        ("xs[v - N]", "xs[v - convert(N, uint256)]"),
+        ("xs[self.wrapped[1] - N]", "xs[self.wrapped[1] - convert(N, uint256)]"),
+        ("xs[self.wrapped.pop() - N]", "xs[self.wrapped.pop() - convert(N, uint256)]"),
+        ("xs[self.pair()[0][1] - N]", "xs[self.pair()[0][1] - convert(N, uint256)]"),
+        ("self.opened[N]", "self.opened[convert(N, uint256)]"),
+        (
+            "xs[(p if u > 2 else p).shares - N]",
+            "xs[(p if u > 2 else p).shares - convert(N, uint256)]",
+        ),
+        (
+            "xs[(tx.origin if u > 2 else msg.sender).codesize - N]",
+            "xs[(tx.origin if u > 2 else msg.sender).codesize - convert(N, uint256)]",
+        ),
+        (
+            "xs[Oracle(self).address.balance - N]",
+            "xs[Oracle(self).address.balance - convert(N, uint256)]",
+        ),
+        (
+            "xs[len(raw_call(self, b'', max_outsize=32, gas=N, value=N + 1))]",
+            "xs[len(raw_call(self, b'', max_outsize=32, gas=convert(N, uint256),"
+            " value=convert(N, uint256) + 1))]",
+        ),
         ("xs[self.queue.pop() - N]", "xs[self.queue.pop() - convert(N, uint256)]"),
         (
             "xs[_abi_decode(b'', uint256) - N]",
@@ -1320,13 +1370,18 @@ def test_signed_constants_are_cast_in_unsigned_indexes(config, index, expected) 
         "xs[unsafe_mul(SPACED + SPACED, 127)]",
         "self.m[0 if unsafe_sub(N, 3) < 0 else 1]",
         "xs[unsafe_mul(N if convert(N, int256) == 2 else 1, 127)]",
+        "xs[unsafe_sub(len(DATA), 128)]",
+        "xs[unsafe_mul(len(method_id('f()')), 127)]",
+        "xs[unsafe_mul([pow_mod256(2, 1), isqrt(4)][0], 255)]",
+        "xs[unsafe_mul([min(2, 3), min(n, 3)][0], 255)]",
+        "xs[unsafe_mul([[FOLDED, isqrt(4)], [isqrt(1), isqrt(4)]][0][0], 255)]",
     ],
 )
 def test_wrapping_arithmetic_on_constants_in_an_index_is_an_error(config, index) -> None:
     result = apply_rules(_INDEXES.format(index=index), config())
 
     errors = [(diag.rule, diag.line) for diag in result.diagnostics if diag.severity == "error"]
-    assert errors == [("VYD027", 43)]
+    assert errors == [("VYD027", 63)]
 
 
 @pytest.mark.parametrize(
@@ -1334,6 +1389,13 @@ def test_wrapping_arithmetic_on_constants_in_an_index_is_an_error(config, index)
     [
         "xs[unsafe_sub(n, N)]",
         "xs[unsafe_sub(convert(N, int16), 1)]",
+        "xs[unsafe_add(_abi_decode(DATA, uint256) % 2, 1)]",
+        "xs[unsafe_mul(isqrt(4), 127)]",
+        "xs[unsafe_mul([isqrt(4), isqrt(9)][0], 127)]",
+        "xs[unsafe_mul([min(2, 3), isqrt(4)][u], 127)]",
+        "xs[unsafe_mul([n, 2][0], 127)]",
+        "xs[unsafe_mul([N, n][0], 127)]",
+        "self.opened[unsafe_mul(U, 127)]",
         "xs[unsafe_sub(msg.value, 1)]",
         "xs[unsafe_add(N, 1)]",
         "xs[unsafe_add(200, 1)]",

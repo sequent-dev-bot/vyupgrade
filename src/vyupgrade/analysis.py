@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import tokenize
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 
 from .constant_evaluation import integer_constant_values
@@ -67,6 +67,8 @@ class SourceFacts:
     flags_or_enums: set[str] = field(default_factory=set)
     storage_vars: dict[str, str] = field(default_factory=dict)
     global_vars: dict[str, str] = field(default_factory=dict)
+    # Declared as ``public (...)``, with a space. Only ``with_plain_types`` has them.
+    spaced_declarations: dict[str, str] = field(default_factory=dict)
     local_declarations: dict[int, tuple[str, str]] = field(default_factory=dict)
     assignment_rhs_columns: dict[int, int] = field(default_factory=dict)
     function_vars: dict[int, dict[str, str]] = field(default_factory=dict)
@@ -122,6 +124,26 @@ class SourceFacts:
             else:
                 variables[binding.name] = typ
         return variables
+
+    def with_plain_types(self) -> SourceFacts:
+        """Return these facts with the types of everything but variables spelled plainly."""
+        return replace(
+            self,
+            interface_returns={
+                name: plain_types(returns) for name, returns in self.interface_returns.items()
+            },
+            interface_params={
+                name: {method: plain_types(params) for method, params in methods.items()}
+                for name, methods in self.interface_params.items()
+            },
+            struct_fields={name: plain_types(types) for name, types in self.struct_fields.items()},
+            global_vars=self.global_vars | self.spaced_declarations,
+            storage_vars=plain_types(self.storage_vars | self.spaced_declarations),
+            function_return_names=plain_types(self.function_return_names),
+            function_params={
+                name: plain_types(params) for name, params in self.function_params.items()
+            },
+        )
 
     def return_type_at_line(self, line_number: int) -> str | None:
         for start, return_type in sorted(self.function_returns.items()):
@@ -220,6 +242,12 @@ def parse_source_facts(source: str) -> SourceFacts:
                 storage_type = _unwrap_public_or_constant(typ, _known_type_names(facts))
                 if storage_type:
                     facts.storage_vars[name] = storage_type
+            elif decl := _parse_var_decl(
+                re.sub(r"\b(public|constant|immutable)\s+\(", r"\1(", header),
+                _known_type_names(facts),
+            ):
+                name, typ = decl
+                facts.spaced_declarations[name] = typ
             decorators.clear()
         elif interface is not None:
             if first.string == "def" and (match := DEF_RE.match(_statement_text(tokens))):
@@ -362,6 +390,24 @@ def unwrap_type(type_name: str) -> str:
     type_name = type_name.strip()
     wrapper = TYPE_WRAPPER_RE.match(type_name)
     return wrapper.group(1).strip() if wrapper else type_name
+
+
+def plain_types(types: dict[str, str]) -> dict[str, str]:
+    """Return declared types without wrappers such as ``public`` and redundant parentheses."""
+    return {name: _plain_type(type_name) for name, type_name in types.items()}
+
+
+def _plain_type(type_name: str) -> str:
+    type_name = re.sub(r"\b(?:public|constant|immutable)\s*(?=\()", "", type_name)
+    for opening in reversed([match.start() for match in re.finditer(r"(?<!\w)\(", type_name)]):
+        closing = find_matching(type_name, opening)
+        inner = type_name[opening + 1 : closing]
+        # A comma makes the parentheses a tuple's.
+        if closing is not None and len(split_top_level_args(inner) or ()) == 1 and (
+            not inner.rstrip().endswith(",")
+        ):
+            type_name = type_name[:opening] + inner + type_name[closing + 1 :]
+    return type_name.strip()
 
 
 def dynamic_array_element_type(type_name: str | None) -> str | None:

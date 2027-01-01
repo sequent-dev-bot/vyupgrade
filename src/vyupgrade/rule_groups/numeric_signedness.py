@@ -13,6 +13,7 @@ from ..analysis import (
     indexed_key_type,
     normalize_type,
     parse_source_facts,
+    plain_types,
 )
 from ..constant_evaluation import (
     eval_integer_binary,
@@ -685,12 +686,13 @@ def _index_operand_casts(
     """
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
+    facts = facts.with_plain_types()
     for start, end in indexes:
         index = _parse_index(source, start, end)
         if index is None or _subscripts_type(code, start - 1, facts):
             continue
         line_no = line_number(source, start)
-        vars_for_line = facts.vars_at_line(line_no)
+        vars_for_line = plain_types(facts.vars_at_line(line_no))
         counters = facts.loop_vars_at_line(line_no)
         key_type = _mapping_key_type(code, start - 1, vars_for_line, facts)
         key_operands = [] if key_type is None else list(_operands(index))
@@ -789,7 +791,20 @@ _UINT256_BUILTINS = {
 }
 # These take their integer arguments as uint256 too, but don't return one.
 _UINT256_PARAMETERS = {"blockhash", "ecmul", "ecrecover", "extract32", "slice"}
-_UINT256_MEMBERS = {"balance", "codesize", "gas", "gaslimit", "gasprice"}
+# Type inference doesn't know these.
+_ENVIRONMENT_TYPES = {
+    "block.coinbase": "address", "block.gaslimit": "uint256", "msg.gas": "uint256",
+    "msg.sender": "address", "self": "address", "tx.gasprice": "uint256", "tx.origin": "address",
+}
+_ADDRESS_BUILTINS = {
+    "create_copy_of", "create_forwarder_to", "create_from_blueprint", "create_minimal_proxy_to",
+    "ecrecover",
+}
+# Compilers before 0.4.0 could fold these to a bare number, which has no type of its own.
+_FOLDED_BUILTINS = _SAME_TYPE_BUILTINS | _UINT256_BUILTINS - {"isqrt"} | {
+    "abs", "as_wei_value", "ceil", "epsilon", "floor", "keccak256", "len", "max_value",
+    "method_id", "min_value", "sha256", "shift", "uint2str",
+}
 
 
 def _same_type_parts(node: ast.expr) -> list[ast.expr]:
@@ -854,19 +869,27 @@ def _node_type(
 ) -> str | None:
     # Type inference reads text. It knows ``empty(T)``, which stands in for a call returning T,
     # and could take a call in an argument for the outer one.
-    plain = deepcopy(node)
-    for call in ast.walk(plain):
-        if not isinstance(call, ast.Call):
+    # It doesn't know a ternary or a literal list either, which have the type of their parts.
+    plain = next(_operands(deepcopy(node)))
+    for part in ast.walk(plain):
+        if isinstance(part, ast.Attribute | ast.Subscript):
+            part.value = next(_operands(part.value))
+        if not isinstance(part, ast.Call):
             continue
-        if result := _call_type(call, vars_for_line, facts):
-            call.func, call.args, call.keywords = ast.Name("empty"), [ast.Name(result)], []
-        elif isinstance(call.func, ast.Attribute):
-            call.args, call.keywords = [], []
-    type_name = infer_expr_type(
-        ast.unparse(plain), vars_for_line, facts, preserve_shape=preserve_shape
+        if result := _call_type(part, vars_for_line, facts):
+            part.func, part.args, part.keywords = ast.Name("empty"), [ast.Name(result)], []
+        elif isinstance(part.func, ast.Attribute):
+            part.args, part.keywords = [], []
+    text = ast.unparse(plain)
+    type_name = _ENVIRONMENT_TYPES.get(text) or infer_expr_type(
+        text, vars_for_line, facts, preserve_shape=preserve_shape
     )
-    if type_name is None and isinstance(node, ast.Attribute) and node.attr in _UINT256_MEMBERS:
-        return "uint256"
+    if type_name is None and isinstance(plain, ast.Attribute):
+        receiver_type = _node_type(plain.value, vars_for_line, facts)
+        if plain.attr == "address" and receiver_type in facts.interfaces:
+            return "address"
+        if plain.attr in {"balance", "codesize"} and receiver_type == "address":
+            return "uint256"
     return type_name
 
 
@@ -877,6 +900,8 @@ def _call_type(
     match call:
         case ast.Call(func=ast.Name(id=name)) if name in _UINT256_BUILTINS:
             return "uint256"
+        case ast.Call(func=ast.Name(id=name)) if name in _ADDRESS_BUILTINS:
+            return "address"
         case ast.Call(
             func=ast.Name(id="extract32"), keywords=[ast.keyword(value=output_type)]
         ) | ast.Call(func=ast.Name(id="_abi_decode" | "abi_decode"), args=[_, output_type]):
@@ -895,18 +920,27 @@ def _argument_types(
     call: ast.Call, vars_for_line: dict[str, str], facts: SourceFacts
 ) -> dict[ast.expr, str]:
     """Return the types that the parameters of ``call`` give its arguments, where known."""
+    options = {
+        option.value: "uint256"
+        for option in call.keywords
+        if option.arg in {"code_offset", "gas", "value"}
+    }
     match call.func:
         case ast.Name(id=name) if name in _UINT256_BUILTINS | _UINT256_PARAMETERS:
             return dict.fromkeys(call.args, "uint256")
+        case ast.Name(id=name) if name == "raw_call" or name in _ADDRESS_BUILTINS:
+            return options
         case ast.Attribute(value=ast.Name(id="self"), attr=name):
             params = facts.function_params.get(name, {})
+        case ast.Attribute(value=ast.Name(id=name)) if name not in vars_for_line:
+            # A struct of an imported module, whose fields can have any type.
+            return {}
         case ast.Attribute(value=receiver, attr=name):
             interface = _node_type(receiver, vars_for_line, facts)
             params = facts.interface_params.get(interface or "", {}).get(name, {})
         case _:
             return {}
-    options = [option.value for option in call.keywords if option.arg in {"gas", "value"}]
-    return dict(zip(call.args, params.values(), strict=False)) | dict.fromkeys(options, "uint256")
+    return dict(zip(call.args, params.values(), strict=False)) | options
 
 
 def _constant_wrapping_index(
@@ -918,12 +952,12 @@ def _constant_wrapping_index(
     arithmetic wraps at from their values. In an index only a mapping's key type sets it.
     """
     source = rule_context.source
-    facts = rule_context.facts
+    facts = rule_context.facts.with_plain_types()
     constant_values = integer_constant_values(source, rule_context.compiler_facts.ast)
     code = _code_text(source, rule_context.code_mask)
     diagnostics = []
     for start, end in index_spans(source):
-        vars_for_line = facts.vars_at_line(line_number(source, start))
+        vars_for_line = plain_types(facts.vars_at_line(line_number(source, start)))
         index = _parse_index(source, start, end)
         if index is None or _subscripts_type(code, start - 1, facts):
             continue
@@ -980,13 +1014,38 @@ def _has_typed_operand(
 ) -> bool:
     """Return whether anything but literals and constants can set the type of ``call``."""
     variables = {name for name in vars_for_line if not _is_constant(name, facts)}
-    return any(
-        isinstance(node, ast.Attribute)
-        or (isinstance(node, ast.Name) and (node.id == "convert" or node.id in variables))
+    return _sets_type(call, variables)
+
+
+def _sets_type(node: ast.AST, variables: set[str]) -> bool:
+    match node:
+        case ast.Attribute():
+            return True
+        case ast.Name(id=name):
+            return name in variables
+        case ast.Call(func=function) if ast.unparse(function) not in _FOLDED_BUILTINS:
+            return True
+        case ast.Subscript(value=ast.List(elts=items), slice=position) if _sets_type(
+            position, variables
+        ):
+            return any(_sets_type(item, variables) for item in items)
+        # Old compilers could fold a list to one element if all were the same kind of expression,
+        # which a bare number and a typed element, or a variable and an untyped one, never are.
+        case ast.List(elts=items):
+            stays = any(
+                isinstance(item, ast.Constant | ast.Attribute)
+                or (isinstance(item, ast.Name) and item.id in variables)
+                for item in items
+            )
+            return (any if stays else all)(_sets_type(item, variables) for item in items)
+        case ast.Subscript(value=ast.List() as items):
+            return _sets_type(items, variables)
         # Only 256-bit integers can be shifted by a variable.
-        for operand in [*_operands(call), *_shift_amounts(call)]
-        for node in _index_nodes(operand)
-    )
+        case ast.BinOp(left=left, right=right):
+            parts = [left, right]
+        case _:
+            parts = _same_type_parts(node) or _index_children(node)
+    return any(_sets_type(part, variables) for part in parts)
 
 
 def _is_constant(name: str, facts: SourceFacts) -> bool:
