@@ -526,6 +526,32 @@ def f(data: Bytes[32]) -> uint256:
         assert old == new, word
 
 
+@pytest.mark.parametrize(
+    "index",
+    [
+        "self.queue.pop() - ONE",
+        "_abi_decode(data, uint256) - ONE",
+        "block.gaslimit % 2 + 3 - ONE",
+        "unsafe_add(4 >> 1, 1)",
+    ],
+)
+def test_call_and_shift_indexes_preserve_executed_results(tmp_path, index):
+    deployments = _migration_pair(tmp_path, f"""# @version 0.3.10
+ONE: constant(int128) = min(1, 2)
+queue: DynArray[uint256, 2]
+
+@external
+def f(data: Bytes[32]) -> uint256:
+    xs: uint256[6] = [1, 2, 3, 4, 5, 6]
+    self.queue = [4, _abi_decode(data, uint256)]
+    return xs[{index}]
+""")
+
+    for word in (0, 1, 6, 7):
+        old, new = [_outcome(d, "f(bytes)", 32, 32, word) for d in deployments]
+        assert old == new, word
+
+
 def test_narrow_index_arithmetic_keeps_its_overflow_check(tmp_path):
     deployments = _migration_pair(tmp_path, """# @version 0.3.10
 @external

@@ -108,4 +108,8 @@ def eval_integer_binary(operator: str, left: int, right: int) -> int | None:
         if abs(left) > 1 and left.bit_length() * right > _MAX_BITS:
             return None
         return _bounded(left**right)
+    if operator == "LShift" and 0 <= right <= 256:
+        return _bounded(left << right)
+    if operator == "RShift" and 0 <= right <= 256:
+        return left >> right
     return None

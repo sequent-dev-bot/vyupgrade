@@ -8,6 +8,7 @@ from copy import deepcopy
 
 from ..analysis import (
     SourceFacts,
+    dynamic_array_element_type,
     infer_expr_type,
     indexed_key_type,
     normalize_type,
@@ -63,12 +64,7 @@ def _mixed_signed_unsigned_arithmetic(
         if not line_starts_in_code(source, mask, offset):
             offset += len(raw_line)
             continue
-        code_line = raw_line.rstrip("\r\n")
-        if any(char in code_line for char in "'\"#"):
-            # Keep source columns while excluding strings and comments from type evidence.
-            code_line = "".join(
-                char if mask[offset + i] else " " for i, char in enumerate(code_line)
-            ).rstrip()
+        code_line = code[offset : offset + len(raw_line)].rstrip()
         if not code_line.startswith((" ", "\t")) or not (
             re.search(r"[-+*/%<>]=?|==|!=", code_line)
             or re.search(r":\s*[^=]+=", code_line)
@@ -722,7 +718,9 @@ def _index_operand_casts(
                 or not (
                     operand in key_operands
                     if operand.id in counters
-                    else _integer_value_fits_type(constant_values.get(operand.id, -1), "uint256")
+                    else _is_constant(operand.id, facts)
+                    # Beside an unsigned operand the source compiler took no negative value.
+                    and _integer_value_fits_type(constant_values.get(operand.id, 0), "uint256")
                 )
             ):
                 continue
@@ -791,7 +789,7 @@ _UINT256_BUILTINS = {
 }
 # These take their integer arguments as uint256 too, but don't return one.
 _UINT256_PARAMETERS = {"blockhash", "ecmul", "ecrecover", "extract32", "slice"}
-_UINT256_MEMBERS = {"balance", "codesize", "gas", "gasprice"}
+_UINT256_MEMBERS = {"balance", "codesize", "gas", "gaslimit", "gasprice"}
 
 
 def _same_type_parts(node: ast.expr) -> list[ast.expr]:
@@ -848,38 +846,49 @@ def _typed_groups(
 
 
 def _node_type(
-    node: ast.expr, vars_for_line: dict[str, str], facts: SourceFacts
+    node: ast.expr,
+    vars_for_line: dict[str, str],
+    facts: SourceFacts,
+    *,
+    preserve_shape: bool = False,
 ) -> str | None:
-    match node:
-        case ast.Call(func=ast.Name(id=name)) if name in _UINT256_BUILTINS:
-            return "uint256"
-        case ast.Call(
-            func=ast.Name(id="extract32"), keywords=[ast.keyword(value=ast.Name(id=output_type))]
-        ):
-            return output_type
-    # Type inference reads text, where a call in an argument can pass for the outer one.
+    # Type inference reads text. It knows ``empty(T)``, which stands in for a call returning T,
+    # and could take a call in an argument for the outer one.
     plain = deepcopy(node)
     for call in ast.walk(plain):
-        if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute):
+        if not isinstance(call, ast.Call):
+            continue
+        if result := _call_type(call, vars_for_line, facts):
+            call.func, call.args, call.keywords = ast.Name("empty"), [ast.Name(result)], []
+        elif isinstance(call.func, ast.Attribute):
             call.args, call.keywords = [], []
-            interface = _receiver_interface(call.func.value, vars_for_line, facts)
-            if interface in facts.interface_returns:
-                call.func.value = ast.Call(ast.Name(interface), [ast.Name("self")], [])
-    type_name = infer_expr_type(ast.unparse(plain), vars_for_line, facts)
+    type_name = infer_expr_type(
+        ast.unparse(plain), vars_for_line, facts, preserve_shape=preserve_shape
+    )
     if type_name is None and isinstance(node, ast.Attribute) and node.attr in _UINT256_MEMBERS:
         return "uint256"
     return type_name
 
 
-def _receiver_interface(
-    receiver: ast.expr, vars_for_line: dict[str, str], facts: SourceFacts
-) -> str:
-    """Return the interface an external call goes through, or "" if it isn't known."""
-    match receiver:
-        case ast.Call(func=ast.Name(id=interface)) if interface in facts.interface_returns:
-            return interface
-        case _:
-            return normalize_type(_node_type(receiver, vars_for_line, facts) or "")
+def _call_type(
+    call: ast.Call, vars_for_line: dict[str, str], facts: SourceFacts
+) -> str | None:
+    """Return what ``call`` returns, where type inference can't tell from its text."""
+    match call:
+        case ast.Call(func=ast.Name(id=name)) if name in _UINT256_BUILTINS:
+            return "uint256"
+        case ast.Call(
+            func=ast.Name(id="extract32"), keywords=[ast.keyword(value=output_type)]
+        ) | ast.Call(func=ast.Name(id="_abi_decode" | "abi_decode"), args=[_, output_type]):
+            return ast.unparse(output_type)
+        case ast.Call(func=ast.Name(id=name)) if name in facts.structs | facts.interfaces.keys():
+            return name
+        case ast.Call(func=ast.Attribute(value=receiver, attr=name)):
+            receiver_type = _node_type(receiver, vars_for_line, facts, preserve_shape=True)
+            if name == "pop" and (element := dynamic_array_element_type(receiver_type)):
+                return element
+            return facts.interface_returns.get(receiver_type or "", {}).get(name)
+    return None
 
 
 def _argument_types(
@@ -892,8 +901,8 @@ def _argument_types(
         case ast.Attribute(value=ast.Name(id="self"), attr=name):
             params = facts.function_params.get(name, {})
         case ast.Attribute(value=receiver, attr=name):
-            interface = _receiver_interface(receiver, vars_for_line, facts)
-            params = facts.interface_params.get(interface, {}).get(name, {})
+            interface = _node_type(receiver, vars_for_line, facts)
+            params = facts.interface_params.get(interface or "", {}).get(name, {})
         case _:
             return {}
     options = [option.value for option in call.keywords if option.arg in {"gas", "value"}]
@@ -970,11 +979,7 @@ def _has_typed_operand(
     call: ast.Call, vars_for_line: dict[str, str], facts: SourceFacts
 ) -> bool:
     """Return whether anything but literals and constants can set the type of ``call``."""
-    variables = {
-        name
-        for name in vars_for_line
-        if re.search(r"\bconstant\s*\(", facts.global_vars.get(name, "")) is None
-    }
+    variables = {name for name in vars_for_line if not _is_constant(name, facts)}
     return any(
         isinstance(node, ast.Attribute)
         or (isinstance(node, ast.Name) and (node.id == "convert" or node.id in variables))
@@ -984,14 +989,18 @@ def _has_typed_operand(
     )
 
 
+def _is_constant(name: str, facts: SourceFacts) -> bool:
+    return re.search(r"\bconstant\s*\(", facts.global_vars.get(name, "")) is not None
+
+
 def _code_text(source: str, mask: list[bool]) -> str:
     """Return ``source`` with its strings and comments blanked, every offset unchanged."""
     code = "".join(
         char if is_code or char == "\n" else " " for char, is_code in zip(source, mask, strict=True)
     )
-    # The mask counts the prefix of a bytes literal as code.
-    for prefix in re.finditer(r"\b[bx](?=[\"'])", source):
-        code = code[: prefix.start()] + " " + code[prefix.end() :]
+    # The mask counts the prefix of a literal as code.
+    for prefix in re.finditer(r"\b(?:[brux]|br|rb)(?=[\"'])", source, re.IGNORECASE):
+        code = code[: prefix.start()] + " " * len(prefix[0]) + code[prefix.end() :]
     return code
 
 

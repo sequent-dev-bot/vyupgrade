@@ -1149,6 +1149,9 @@ m: HashMap[uint256, uint256]
 signed: HashMap[int128, uint256]
 nested: HashMap[uint256, HashMap[uint256, uint256]]
 SPACED: public(constant (int16)) = 127
+FOLDED: constant(int128) = min(2, 3)
+queue: DynArray[uint256, 8]
+spaced: HashMap [uint256, uint256]
 
 interface Oracle:
     def at(a: int128, b: uint256) -> uint256: view
@@ -1287,6 +1290,18 @@ def test_index_operands_are_not_cast(config, index) -> None:
         ("xs[bitwise_and(u, N) - N]", "xs[(u & convert(N, uint256)) - convert(N, uint256)]"),
         ("xs[msg.sender.balance - N]", "xs[msg.sender.balance - convert(N, uint256)]"),
         ("xs[[N, u][1] - N]", "xs[[convert(N, uint256), u][1] - convert(N, uint256)]"),
+        ("xs[block.gaslimit - N]", "xs[block.gaslimit - convert(N, uint256)]"),
+        ("xs[self.queue.pop() - N]", "xs[self.queue.pop() - convert(N, uint256)]"),
+        (
+            "xs[_abi_decode(b'', uint256) - N]",
+            "xs[abi_decode(b'', uint256) - convert(N, uint256)]",
+        ),
+        (
+            "xs[_abi_decode(b'', uint256[2])[0] - N]",
+            "xs[abi_decode(b'', uint256[2])[0] - convert(N, uint256)]",
+        ),
+        ("xs[u - FOLDED]", "xs[u - convert(FOLDED, uint256)]"),
+        ("self.spaced[N]", "self.spaced[convert(N, uint256)]"),
     ],
 )
 def test_signed_constants_are_cast_in_unsigned_indexes(config, index, expected) -> None:
@@ -1311,7 +1326,7 @@ def test_wrapping_arithmetic_on_constants_in_an_index_is_an_error(config, index)
     result = apply_rules(_INDEXES.format(index=index), config())
 
     errors = [(diag.rule, diag.line) for diag in result.diagnostics if diag.severity == "error"]
-    assert errors == [("VYD027", 40)]
+    assert errors == [("VYD027", 43)]
 
 
 @pytest.mark.parametrize(
@@ -1327,6 +1342,8 @@ def test_wrapping_arithmetic_on_constants_in_an_index_is_an_error(config, index)
         "self.nested[xs[0]] \\\n            [unsafe_mul(N, 127)]",
         "xs[unsafe_div(min(N, 3), 1)]",
         "xs[unsafe_sub(1 >> u, 2)]",
+        "xs[unsafe_add(4 >> 1, 1)]",
+        "self.spaced[unsafe_mul(N, 127)]",
         "self.m[unsafe_mul(N, 127)]",
         "unsafe_mul(U, 127)",
     ],
@@ -1358,3 +1375,16 @@ def test_index_diagnostic_applies_no_casts_of_a_disabled_rule(config, options) -
 
     assert "xs[u - N] + xs[unsafe_sub(N, 3)]" in result.source
     assert "VYD027" in {diag.rule for diag in result.diagnostics}
+
+
+@pytest.mark.parametrize("prefix", ["b", "B", "br"])
+def test_literal_prefix_is_not_an_unsigned_operand(config, prefix) -> None:
+    line = f"    return convert(offsets[len({prefix}'u')] + N, int256)\n"
+    result = apply_rules(f"""# @version 0.3.1
+N: constant(int128) = 2
+
+@external
+def f({prefix}: uint256, offsets: int128[8]) -> int256:
+{line}""", config())
+
+    assert line in result.source

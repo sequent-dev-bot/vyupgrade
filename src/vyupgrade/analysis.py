@@ -419,21 +419,23 @@ def indexed_value_type(type_name: str | None) -> str | None:
         # Without a position a heterogeneous tuple has no single element type.
         element = parts[0].strip()
         return element if all(part.strip() == element for part in parts) else None
-    if type_name.startswith("HashMap[") and type_name.endswith("]"):
-        parts = split_top_level_args(type_name.removeprefix("HashMap[").removesuffix("]"))
-        if parts and len(parts) == 2:
-            return parts[1].strip()
+    if parts := _mapping_types(type_name):
+        return parts[1].strip()
     return iterable_element_type(type_name)
 
 
 def indexed_key_type(type_name: str | None) -> str | None:
     if type_name is None:
         return None
-    type_name = unwrap_type(type_name)
-    if not (type_name.startswith("HashMap[") and type_name.endswith("]")):
-        return None
-    parts = split_top_level_args(type_name.removeprefix("HashMap[").removesuffix("]"))
-    return parts[0].strip() if parts and len(parts) == 2 else None
+    parts = _mapping_types(unwrap_type(type_name))
+    return parts[0].strip() if parts else None
+
+
+def _mapping_types(type_name: str) -> list[str] | None:
+    """Return the key and value types of a mapping, or None for another type."""
+    mapping = re.fullmatch(r"HashMap\s*\[(.+)\]", _strip_outer_parens(type_name), re.DOTALL)
+    parts = split_top_level_args(mapping[1]) if mapping else None
+    return parts if parts and len(parts) == 2 else None
 
 
 def infer_expr_type(

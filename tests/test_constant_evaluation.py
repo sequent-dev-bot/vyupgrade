@@ -9,6 +9,7 @@ from vyupgrade.rule_groups.numeric_constant_helpers import eval_integer_constant
     ("-5 // 3", -1), ("5 // -3", -1), ("-5 // -3", 1),
     ("-5 % 3", -2), ("5 % -3", 2), ("-5 % -3", -2),
     ("2**256 - 1", 2**256 - 1),
+    ("1 << 3", 8), ("5 >> 1", 2), ("-5 >> 1", -3),
 ])
 def test_fallback_uses_vyper_integer_semantics(expression, expected):
     assert eval_integer_constant_expr(expression, {}) == expected
@@ -16,6 +17,7 @@ def test_fallback_uses_vyper_integer_semantics(expression, expected):
 
 @pytest.mark.parametrize("expression", [
     "2 ** 1000000000", "2 ** -1", "2**1024", "1 // 0", "1 % 0",
+    "1 << 257", "1 << -1", "1 >> 257", "1 >> -1",
     "True", "max_value(int7)", "max_value(int264)", "max_value(int8, x=1)",
     "1+" * 300 + "1", "unknown(1)", "max_value(bytes32)",
 ])
