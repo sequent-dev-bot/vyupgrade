@@ -206,20 +206,24 @@ def f(n: int128) -> uint256:
             assert _outcome(deployment, "f(int128)", n) == expected
 
 
-def test_narrow_unsigned_loop_index_keeps_wrapping(tmp_path):
-    deployments = _migration_pair(tmp_path, """# @version 0.3.10
+@pytest.mark.parametrize(
+    ("index", "expected"), [("unsafe_add(i, i)", 22), ("one >> unsafe_add(i, i)", 44)]
+)
+def test_narrow_unsigned_loop_index_keeps_wrapping(tmp_path, index, expected):
+    deployments = _migration_pair(tmp_path, f"""# @version 0.3.10
 @external
 @pure
 def f() -> uint256:
+    one: uint256 = 1
     xs: uint256[2] = [11, 22]
     vals: uint8[2] = [128, 0]
     total: uint256 = 0
     for i in vals:
-        total += xs[unsafe_add(i, i)]
+        total += xs[{index}]
     return total
 """)
     for deployment in deployments:
-        assert _outcome(deployment, "f()") == 22
+        assert _outcome(deployment, "f()") == expected
 
 
 def test_signed_unsafe_sub_index_keeps_results_for_negative_operands(tmp_path):

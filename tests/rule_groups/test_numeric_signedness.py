@@ -1268,6 +1268,10 @@ def f(x: int256) -> int256:
         ("Q + K", "Q + convert(K, int256)"),
         ("convert(n, int8) + K", "convert(n, int8) + K"),
         ("u & max_value(uint8)", "u & convert(max_value(uint8), uint256)"),
+        ("u >> max(k, B)", "u >> max(k, B)"),
+        ("k + U", "k + 2"),
+        ("k + (V - V)", "k + (V - V)"),
+        ("k + K", "k + K"),
     ],
 )
 def test_array_index_constants_take_the_type_of_the_declared_operand(
@@ -1279,9 +1283,11 @@ W: constant(int256) = 2
 N: constant(int128) = 3
 U: constant(uint256) = 2
 K: constant(int128) = max(1, 3)
+B: constant(uint8) = 1
+V: constant(uint256) = max(1, 300)
 
 @external
-def f(n: int128, u: uint256, xs: uint256[8]) -> uint256:
+def f(n: int128, u: uint256, k: uint8, xs: uint256[8]) -> uint256:
     total: uint256 = 0
     for i in range(N):
         total += xs[{index}]

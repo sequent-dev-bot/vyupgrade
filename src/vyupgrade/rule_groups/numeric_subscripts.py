@@ -48,7 +48,8 @@ class SubscriptCasts:
 class _Group:
     """Operands that must share a type, given here only when their context sets it."""
 
-    type: str | None
+    type: str | None = None
+    unsigned: bool = False
     operands: list[tuple[int, int]] = field(default_factory=list)
 
 
@@ -101,16 +102,19 @@ def subscript_casts(rule_context: RuleContext, constant_values: dict[str, int]) 
                 expected = "uint256" if signed else counter_types[0]
             elif expected is None:
                 expected = min(operand_types.values(), key=is_unsigned_integer_type, default=None)
+            # A shift count may have any unsigned type.
+            if group.unsigned and is_signed_integer_type(expected):
+                expected = "uint256"
             for span, name in names.items():
                 if operand_types[span] == expected:
                     continue
                 value = constant_values.get(name)
-                if value is not None and (value < 0 or is_signed_integer_type(expected)):
+                if value is not None and (value < 0 or expected != "uint256"):
                     replacement = f"({value})" if value < 0 else str(value)
                 elif (
                     name in counters
-                    or is_unsigned_integer_type(expected)
-                    or _bits(expected) > _bits(operand_types[span])
+                    or expected == "uint256"
+                    or _always_fits(operand_types[span], expected)
                 ):
                     replacement = f"convert({name}, {expected})"
                 else:
@@ -131,8 +135,11 @@ def subscript_casts(rule_context: RuleContext, constant_values: dict[str, int]) 
     return result
 
 
-def _bits(integer_type: str) -> int:
-    return int(integer_type.lstrip("uint"))
+def _always_fits(source_type: str, target_type: str) -> bool:
+    source_bits, target_bits = (int(type_.lstrip("uint")) for type_ in (source_type, target_type))
+    return source_bits < target_bits and (
+        is_signed_integer_type(target_type) or is_unsigned_integer_type(source_type)
+    )
 
 
 def _is_constant(operand: str, facts: SourceFacts) -> bool:
@@ -177,14 +184,14 @@ def _same_type_groups(source: str, start: int, end: int, key_type: str | None) -
             start - 1 + ast_offset(python, offsets, node.end_lineno, node.end_col_offset),
         )
 
-    def collect(pending: list[ast.expr], group_type: str | None = None) -> None:
-        group = _Group(group_type)
+    def collect(pending: list[ast.expr], group: _Group | None = None) -> None:
+        group = group or _Group()
         groups.append(group)
         while pending:
             match pending.pop(0):
                 case ast.BinOp(left=left, op=ast.LShift() | ast.RShift(), right=right):
                     pending.insert(0, left)
-                    collect([right], "uint256")
+                    collect([right], _Group(unsigned=True))
                 case ast.BinOp(left=left, right=right):
                     pending[:0] = [left, right]
                 case ast.UnaryOp(op=ast.Not(), operand=operand):
@@ -206,5 +213,5 @@ def _same_type_groups(source: str, start: int, end: int, key_type: str | None) -
                 case operand:
                     group.operands.append(span(operand))
 
-    collect([tree], key_type)
+    collect([tree], _Group(key_type))
     return groups
