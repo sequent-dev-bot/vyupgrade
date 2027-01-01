@@ -1280,6 +1280,13 @@ def f(x: int256) -> int256:
         ("k + U", "k + 2"),
         ("k + (V - V)", "k + (V - V)"),
         ("k + K", "k + K"),
+        ("u >> unsafe_mul(B, len([[b'a'], [d]][0][0]))", "u >> unsafe_mul(B, len([[b'a'], [d]][0][0]))"),
+        ("Oracle(FEED).index() + N", "staticcall Oracle(FEED).index() + convert(N, uint256)"),
+        ("FEED.balance + N", "FEED.balance + convert(N, uint256)"),
+        ("[k, B][j] + B", "[k, B][j] + B"),
+        ("isqrt(U) + N", "isqrt(U) + convert(N, uint256)"),
+        ("\uff4d + Q / W", "\uff4d + (-7) // 2"),
+        ("j * s", "j * s"),
     ],
 )
 def test_array_index_constants_take_the_type_of_the_declared_operand(
@@ -1294,14 +1301,21 @@ K: constant(int128) = max(1, 3)
 B: constant(uint8) = 1
 C: constant(uint8[2]) = [3, 7]
 V: constant(uint256) = max(1, 300)
+FEED: constant(address) = 0x0000000000000000000000000000000000000004
 k: uint8
 
+interface Oracle:
+    def index() -> uint256: view
+
 @external
-def f(n: int128, u: uint256, k: uint8, xs: uint256[8]) -> uint256:
+def f(
+    n: int128, \uff4d: int128, u: uint256, k: uint8, d: Bytes[1], small: uint8[2], xs: uint256[8]
+) -> uint256:
     total: uint256 = 0
     for i in range(N):
         for j in range(86):
-            total += xs[{index}]
+            for s in small:
+                total += xs[{index}]
     return total
 """
 

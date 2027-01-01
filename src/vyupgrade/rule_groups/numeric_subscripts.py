@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+import unicodedata
 from dataclasses import dataclass, field
 
 from ..analysis import (
@@ -30,8 +31,29 @@ from .numeric_types import is_signed_integer_type, is_unsigned_integer_type
 _SAME_TYPE_BUILTINS = frozenset(
     {"max", "min", "unsafe_add", "unsafe_div", "unsafe_mul", "unsafe_sub"}
 )
-# Besides variables, what an operand reads that no compiler folds to a bare number.
-_NEVER_FOLDED = frozenset({"block", "chain", "convert", "msg", "self", "tx"})
+# Calls that old compilers folded over constants, or typed by arguments they had folded.
+_FOLDED_BUILTINS = _SAME_TYPE_BUILTINS | {
+    "abs",
+    "as_wei_value",
+    "bitwise_and",
+    "bitwise_not",
+    "bitwise_or",
+    "bitwise_xor",
+    "ceil",
+    "epsilon",
+    "floor",
+    "keccak256",
+    "len",
+    "max_value",
+    "method_id",
+    "min_value",
+    "pow_mod256",
+    "sha256",
+    "shift",
+    "uint256_addmod",
+    "uint256_mulmod",
+    "uint2str",
+}
 
 
 @dataclass
@@ -48,10 +70,10 @@ class SubscriptCasts:
 
 @dataclass
 class _Group:
-    """The names each operand reads. The operands share a type, given only if their context sets it."""
+    """Operands that share a type, given only if their context sets it."""
 
     type: str | None = None
-    operands: dict[tuple[int, int], set[str]] = field(default_factory=dict)
+    operands: dict[tuple[int, int], ast.expr] = field(default_factory=dict)
 
 
 def subscript_casts(rule_context: RuleContext, constant_values: dict[str, int]) -> SubscriptCasts:
@@ -77,6 +99,11 @@ def subscript_casts(rule_context: RuleContext, constant_values: dict[str, int]) 
             continue
         result.indexes.append((start, end))
         counters = facts.loop_vars_at_line(line)
+        variables = {
+            unicodedata.normalize("NFKC", name)
+            for name in types.keys() | counters
+            if not _is_constant(name, facts)
+        }
         for group in _same_type_groups(source, start, end, key_type):
             expected = group.type
             result.operands.update(group.operands)
@@ -92,27 +119,24 @@ def subscript_casts(rule_context: RuleContext, constant_values: dict[str, int]) 
                 for span in operand_types
                 if (name := source[slice(*span)]) in counters or _is_constant(name, facts)
             }
-            # Old compilers folded the other operands to bare numbers, so those don't show
-            # which type the group had.
-            unfolded = {
-                name
-                for name in _NEVER_FOLDED | types.keys() | counters
-                if not _is_constant(name, facts)
-            }
-            declared = [
-                type_
-                for span, type_ in operand_types.items()
-                if span not in names and group.operands[span] & unfolded
+            # A folded operand was a bare number, so it doesn't show which type the group had.
+            unfolded = [
+                operand_types.get(span)
+                for span, operand in group.operands.items()
+                if span not in names and not _may_fold(operand, variables)
             ]
+            declared = [type_ for type_ in unfolded if type_ is not None]
             counter_types = [operand_types[span] for span, name in names.items() if name in counters]
-            # A counter's type may be a guess: an index keeps it unsigned, and an unsigned
-            # constant of another type beside it stays for the target compiler to refuse.
+            # Without a declared type the group's is a guess: unsigned beside a signed counter or
+            # an operand of unknown type, else the counter's. An unsigned constant or counter of
+            # another type then stays for the target compiler to refuse.
             guessed = expected is None and not declared
             if expected is None and declared:
                 expected = declared[0]
+            elif expected is None and (unfolded or any(map(is_signed_integer_type, counter_types))):
+                expected = "uint256"
             elif expected is None and counter_types:
-                signed = any(is_signed_integer_type(type_) for type_ in counter_types)
-                expected = "uint256" if signed else counter_types[0]
+                expected = counter_types[0]
             if expected is None:
                 continue
             for span, name in names.items():
@@ -159,6 +183,21 @@ def _is_constant(operand: str, facts: SourceFacts) -> bool:
         "constant(" in facts.global_vars.get(operand, "")
         or re.match(r"(?:max|min)_value\b", operand) is not None
     )
+
+
+def _may_fold(node: ast.AST, variables: set[str]) -> bool:
+    """Whether an old compiler may have folded an operand to a bare number."""
+    match node:
+        case ast.Name(id=name):
+            return name not in variables
+        case ast.List():
+            # Folding a subscript drops the elements it doesn't select.
+            return True
+        case ast.Call(func=ast.Name(id=name), args=args):
+            return name in _FOLDED_BUILTINS and all(_may_fold(arg, variables) for arg in args)
+        case ast.Attribute() | ast.Call():
+            return False
+    return all(_may_fold(child, variables) for child in ast.iter_child_nodes(node))
 
 
 def _root(source: str, open_index: int) -> str:
@@ -223,9 +262,7 @@ def _same_type_groups(source: str, start: int, end: int, key_type: str | None) -
                 case ast.Constant():
                     pass
                 case operand:
-                    group.operands[span(operand)] = {
-                        node.id for node in ast.walk(operand) if isinstance(node, ast.Name)
-                    }
+                    group.operands[span(operand)] = operand
 
     collect([tree], key_type)
     return groups
