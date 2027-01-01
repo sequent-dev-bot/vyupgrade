@@ -1154,6 +1154,9 @@ interface Oracle:
     def at(a: int128, b: uint256) -> uint256: view
     def signed(tag: Bytes[4]) -> int128: view
 
+interface Registry:
+    def oracle() -> Oracle: view
+
 @internal
 def arr() -> uint256[8]:
     return empty(uint256[8])
@@ -1211,7 +1214,9 @@ def f(n: int128, u: uint256, narrow: uint8) -> uint256:
         "xs[u >> (i - 1)]",
         "xs[n >> N]",
         "xs[staticcall Oracle(msg.sender).signed(b').at(') - N]",
+        "xs[extract32(b'', 0, output_type=int128) - N]",
         "empty(uint256[2][N + U])[0][0]",
+        "empty((uint256)[N + U])[0]",
         "empty(Oracle[N + U])[0].at(n, u)",
     ],
 )
@@ -1265,6 +1270,23 @@ def test_index_operands_are_not_cast(config, index) -> None:
             "xs[Oracle(msg.sender).at(N, N)]",
             "xs[staticcall Oracle(msg.sender).at(N, convert(N, uint256))]",
         ),
+        (
+            "xs[staticcall Oracle(self).at(n, u, gas=u - N, value=N)]",
+            "xs[staticcall Oracle(self).at(n, u, gas=u - convert(N, uint256),"
+            " value=convert(N, uint256))]",
+        ),
+        (
+            "xs[staticcall (staticcall Registry(self).oracle()).at(N, N) - N]",
+            "xs[staticcall (staticcall Registry(self).oracle()).at(N, convert(N, uint256))"
+            " - convert(N, uint256)]",
+        ),
+        (
+            "xs[extract32(b'', N, output_type=uint256) - N]",
+            "xs[extract32(b'', convert(N, uint256), output_type=uint256) - convert(N, uint256)]",
+        ),
+        ("xs[bitwise_and(u, N) - N]", "xs[(u & convert(N, uint256)) - convert(N, uint256)]"),
+        ("xs[msg.sender.balance - N]", "xs[msg.sender.balance - convert(N, uint256)]"),
+        ("xs[[N, u][1] - N]", "xs[[convert(N, uint256), u][1] - convert(N, uint256)]"),
     ],
 )
 def test_signed_constants_are_cast_in_unsigned_indexes(config, index, expected) -> None:
@@ -1289,7 +1311,7 @@ def test_wrapping_arithmetic_on_constants_in_an_index_is_an_error(config, index)
     result = apply_rules(_INDEXES.format(index=index), config())
 
     errors = [(diag.rule, diag.line) for diag in result.diagnostics if diag.severity == "error"]
-    assert errors == [("VYD027", 37)]
+    assert errors == [("VYD027", 40)]
 
 
 @pytest.mark.parametrize(
@@ -1304,6 +1326,7 @@ def test_wrapping_arithmetic_on_constants_in_an_index_is_an_error(config, index)
         "self.nested[u] \\\n            [unsafe_mul(N, 127)]",
         "self.nested[xs[0]] \\\n            [unsafe_mul(N, 127)]",
         "xs[unsafe_div(min(N, 3), 1)]",
+        "xs[unsafe_sub(1 >> u, 2)]",
         "self.m[unsafe_mul(N, 127)]",
         "unsafe_mul(U, 127)",
     ],

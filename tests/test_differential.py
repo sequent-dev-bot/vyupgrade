@@ -461,6 +461,7 @@ def f(data: bytes32) -> bool:
         "return xs[n + 3]",
         "return xs[unsafe_sub(n, -3)]",
         "return xs[unsafe_add(TWO, 1)]",
+        "return xs[unsafe_sub(1 >> (packed >> 255), 3) % 6]",
         "return xs[abs(n + BELOW)]",
         "return xs[convert(packed >> convert(n + 251, uint256), int256) % 6]",
         "return self.arr()[n + 3]",
@@ -504,6 +505,25 @@ def f(ys: uint256[6], n: int256, packed: uint256) -> uint256:
         assert _outcome(source_contract, signature, *arguments) == _outcome(
             migrated, signature, *arguments
         ), n
+
+
+@pytest.mark.parametrize(
+    "index", ["extract32(data, ONE - 1, output_type=uint256) - ONE", "bitwise_not(ONE) % 6"]
+)
+def test_unsigned_builtin_indexes_preserve_executed_results(tmp_path, index):
+    deployments = _migration_pair(tmp_path, f"""# @version 0.3.1
+ONE: constant(int128) = 1
+slots: (uint256)[ONE + 5]
+
+@external
+def f(data: Bytes[32]) -> uint256:
+    self.slots = [1, 2, 3, 4, 5, 6]
+    return self.slots[{index}]
+""")
+
+    for word in (0, 1, 6, 7):
+        old, new = [_outcome(d, "f(bytes)", 32, 32, word) for d in deployments]
+        assert old == new, word
 
 
 def test_narrow_index_arithmetic_keeps_its_overflow_check(tmp_path):

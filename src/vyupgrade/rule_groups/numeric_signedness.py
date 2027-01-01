@@ -5,7 +5,6 @@ import keyword
 import re
 from collections.abc import Iterator
 from copy import deepcopy
-from itertools import zip_longest
 
 from ..analysis import (
     SourceFacts,
@@ -712,9 +711,8 @@ def _index_operand_casts(
                 amounts = [
                     operand
                     for part in expressions
-                    for node in _same_type_nodes(part)
-                    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.LShift | ast.RShift)
-                    for operand in _operands(node.right)
+                    for amount in _shift_amounts(part)
+                    for operand in _operands(amount)
                 ]
                 unsigned |= dict.fromkeys(operands + amounts)
         for operand in unsigned:
@@ -776,15 +774,24 @@ def _node_span(source: str, index_start: int, node: ast.expr) -> tuple[int, int]
 def _index_nodes(node: ast.AST) -> Iterator[ast.AST]:
     """Walk an index, leaving out the indexes inside it, which have their own types."""
     yield node
+    for child in _index_children(node):
+        yield from _index_nodes(child)
+
+
+def _index_children(node: ast.AST) -> Iterator[ast.AST]:
     for child in ast.iter_child_nodes(node):
         if not (isinstance(node, ast.Subscript) and child is node.slice):
-            yield from _index_nodes(child)
+            yield child.value if isinstance(child, ast.keyword) else child
 
 
-_SAME_TYPE_BUILTINS = {
-    "max", "min", "unsafe_add", "unsafe_div", "unsafe_mul", "unsafe_sub",
-    "pow_mod256", "uint256_addmod", "uint256_mulmod",
+_SAME_TYPE_BUILTINS = {"max", "min", "unsafe_add", "unsafe_div", "unsafe_mul", "unsafe_sub"}
+_UINT256_BUILTINS = {
+    "bitwise_and", "bitwise_not", "bitwise_or", "bitwise_xor",
+    "isqrt", "pow_mod256", "uint256_addmod", "uint256_mulmod",
 }
+# These take their integer arguments as uint256 too, but don't return one.
+_UINT256_PARAMETERS = {"blockhash", "ecmul", "ecrecover", "extract32", "slice"}
+_UINT256_MEMBERS = {"balance", "codesize", "gas", "gasprice"}
 
 
 def _same_type_parts(node: ast.expr) -> list[ast.expr]:
@@ -802,6 +809,8 @@ def _same_type_parts(node: ast.expr) -> list[ast.expr]:
             return node.args[:1]
         case ast.Call(func=ast.Name(id=name)) if name in _SAME_TYPE_BUILTINS:
             return node.args
+        case ast.Subscript(value=ast.List(elts=items)):
+            return items
     return []
 
 
@@ -816,55 +825,79 @@ def _operands(node: ast.expr) -> Iterator[ast.expr]:
     return (part for part in _same_type_nodes(node) if not _same_type_parts(part))
 
 
+def _shift_amounts(node: ast.expr) -> Iterator[ast.expr]:
+    """Yield the amounts that operands of ``node`` are shifted by."""
+    for part in _same_type_nodes(node):
+        if isinstance(part, ast.BinOp) and isinstance(part.op, ast.LShift | ast.RShift):
+            yield part.right
+
+
 def _typed_groups(
     index: ast.expr, key_type: str | None, vars_for_line: dict[str, str], facts: SourceFacts
 ) -> Iterator[tuple[list[ast.expr], str | None]]:
     """Group the parts of an index that share a type, each group with the type it must have."""
     yield [index], key_type
     for node in _index_nodes(index):
-        match node:
-            case ast.Compare():
-                yield [node.left, *node.comparators], None
-            case ast.BinOp(op=ast.LShift() | ast.RShift(), right=amount):
-                yield [amount], None
-            case ast.Call(func=ast.Name(id=name)) if name in {*_SAME_TYPE_BUILTINS, "shift"}:
-                pass
-            case ast.Call(func=function, args=arguments):
-                params = _call_params(function, vars_for_line, facts)
-                for argument, type_name in zip_longest(arguments, params[: len(arguments)]):
-                    yield [argument], type_name
+        if isinstance(node, ast.Compare):
+            yield [node.left, *node.comparators], None
+            continue
+        types = _argument_types(node, vars_for_line, facts) if isinstance(node, ast.Call) else {}
+        for child in _index_children(node):
+            if isinstance(child, ast.expr) and child not in _same_type_parts(node):
+                yield [child], types.get(child)
 
 
 def _node_type(
     node: ast.expr, vars_for_line: dict[str, str], facts: SourceFacts
 ) -> str | None:
+    match node:
+        case ast.Call(func=ast.Name(id=name)) if name in _UINT256_BUILTINS:
+            return "uint256"
+        case ast.Call(
+            func=ast.Name(id="extract32"), keywords=[ast.keyword(value=ast.Name(id=output_type))]
+        ):
+            return output_type
     # Type inference reads text, where a call in an argument can pass for the outer one.
-    node = deepcopy(node)
-    for call in ast.walk(node):
+    plain = deepcopy(node)
+    for call in ast.walk(plain):
         if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute):
             call.args, call.keywords = [], []
-    return infer_expr_type(ast.unparse(node), vars_for_line, facts)
+            interface = _receiver_interface(call.func.value, vars_for_line, facts)
+            if interface in facts.interface_returns:
+                call.func.value = ast.Call(ast.Name(interface), [ast.Name("self")], [])
+    type_name = infer_expr_type(ast.unparse(plain), vars_for_line, facts)
+    if type_name is None and isinstance(node, ast.Attribute) and node.attr in _UINT256_MEMBERS:
+        return "uint256"
+    return type_name
 
 
-def _call_params(
-    function: ast.expr, vars_for_line: dict[str, str], facts: SourceFacts
-) -> list[str]:
-    """Return the parameter types of a contract function, or none if they aren't known."""
-    match function:
+def _receiver_interface(
+    receiver: ast.expr, vars_for_line: dict[str, str], facts: SourceFacts
+) -> str:
+    """Return the interface an external call goes through, or "" if it isn't known."""
+    match receiver:
+        case ast.Call(func=ast.Name(id=interface)) if interface in facts.interface_returns:
+            return interface
+        case _:
+            return normalize_type(_node_type(receiver, vars_for_line, facts) or "")
+
+
+def _argument_types(
+    call: ast.Call, vars_for_line: dict[str, str], facts: SourceFacts
+) -> dict[ast.expr, str]:
+    """Return the types that the parameters of ``call`` give its arguments, where known."""
+    match call.func:
+        case ast.Name(id=name) if name in _UINT256_BUILTINS | _UINT256_PARAMETERS:
+            return dict.fromkeys(call.args, "uint256")
         case ast.Attribute(value=ast.Name(id="self"), attr=name):
             params = facts.function_params.get(name, {})
-        case ast.Attribute(value=ast.Call(func=ast.Name(id=interface)), attr=name) if (
-            interface in facts.interface_params
-        ):
-            params = facts.interface_params[interface].get(name, {})
-        case ast.Attribute(value=target, attr=name):
-            target_type = _node_type(target, vars_for_line, facts)
-            params = facts.interface_params.get(normalize_type(target_type or ""), {}).get(
-                name, {}
-            )
+        case ast.Attribute(value=receiver, attr=name):
+            interface = _receiver_interface(receiver, vars_for_line, facts)
+            params = facts.interface_params.get(interface, {}).get(name, {})
         case _:
-            return []
-    return list(params.values())
+            return {}
+    options = [option.value for option in call.keywords if option.arg in {"gas", "value"}]
+    return dict(zip(call.args, params.values(), strict=False)) | dict.fromkeys(options, "uint256")
 
 
 def _constant_wrapping_index(
@@ -945,7 +978,8 @@ def _has_typed_operand(
     return any(
         isinstance(node, ast.Attribute)
         or (isinstance(node, ast.Name) and (node.id == "convert" or node.id in variables))
-        for operand in _operands(call)
+        # Only 256-bit integers can be shifted by a variable.
+        for operand in [*_operands(call), *_shift_amounts(call)]
         for node in _index_nodes(operand)
     )
 
@@ -966,7 +1000,7 @@ _BUILTIN_TYPE = r"(?:u?int(?:\d+)?|bool|address|decimal|bytes\d*|Bytes|String|Dy
 
 def _subscripts_type(code: str, open_index: int, facts: SourceFacts) -> bool:
     """Return whether the bracket at ``open_index`` holds the bounds of a type."""
-    name = _expression_before(code, open_index).split("[", 1)[0]
+    name = _expression_before(code, open_index).split("[", 1)[0].strip("()")
     return (
         name in facts.interfaces.keys() | facts.structs | facts.flags_or_enums
         or re.fullmatch(_BUILTIN_TYPE, name) is not None
