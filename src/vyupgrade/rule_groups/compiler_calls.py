@@ -58,6 +58,21 @@ class _Tokens:
         return self.lines[row - 1] + column
 
 
+def _without_prevrandao_casts(statement: list[TokenInfo]) -> list[TokenInfo]:
+    """Drop the `convert(` and `, uint256)` that VY135 puts around `block.prevrandao`."""
+    texts = [token.string for token in statement]
+    dropped: set[int] = set()
+    for start in range(len(texts)):
+        if texts[start : start + 2] != ["convert", "("]:
+            continue
+        end = start + 2
+        while end < len(texts) and texts[end] in {"(", "block", ".", "prevrandao", ")"}:
+            end += 1
+        if end > start + 2 and texts[end : end + 3] == [",", "uint256", ")"]:
+            dropped.update((start, start + 1, end, end + 1, end + 2))
+    return [token for index, token in enumerate(statement) if index not in dropped]
+
+
 @dataclass(frozen=True)
 class _FunctionOffsets:
     starts: dict[int, int] = field(default_factory=dict)
@@ -126,6 +141,8 @@ class _Alignment:
     def _matches(self, old: TokenInfo, new: TokenInfo, renames: set[tuple[str, str]]) -> bool:
         if old.string == new.string:
             return True
+        if (old.string, new.string) == ("difficulty", "prevrandao"):  # VY220
+            return True
         if old.type == new.type == NAME:
             return (
                 self.original.offset(old.start) in self.original_names
@@ -151,10 +168,12 @@ class _Alignment:
                 return None
             if any(token.type == NAME and token.string in self.changed_bindings for token in left):
                 return None
-            if len(left) == len(right) and all(
-                self._matches(a, b, renames) for a, b in zip(left, right, strict=True)
+            old_tokens = _without_prevrandao_casts(left)
+            new_tokens = _without_prevrandao_casts(right)
+            if len(old_tokens) == len(new_tokens) and all(
+                self._matches(a, b, renames) for a, b in zip(old_tokens, new_tokens, strict=True)
             ):
-                for a, b in zip(left, right, strict=True):
+                for a, b in zip(old_tokens, new_tokens, strict=True):
                     start = self.original.offset(a.start)
                     offsets.starts[start] = self.current.offset(b.start)
                     offsets.ends[self.original.offset(a.end)] = self.current.offset(b.end)
