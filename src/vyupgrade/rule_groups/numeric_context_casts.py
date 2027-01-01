@@ -28,6 +28,7 @@ from .numeric_casts import (
     inside_convert_call,
 )
 from .numeric_constant_helpers import constant_range_iteration_bound
+from .numeric_subscripts import subscript_casts
 from .numeric_types import (
     is_signed_integer_type as _is_signed_integer_type,
     is_unsigned_integer_type as _is_unsigned_integer_type,
@@ -161,6 +162,7 @@ def _unsigned_range_bound_signed_constants(
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
     constant_values = integer_constant_values(source, rule_context.compiler_facts.ast)
+    subscripts = subscript_casts(rule_context, constant_values)
     for match in re.finditer(
         r"\bfor\s+[A-Za-z_][A-Za-z0-9_]*\s*:\s*(?P<loop_type>uint(?:\d+)?)\s+in\s+range\s*\(",
         source,
@@ -204,7 +206,11 @@ def _unsigned_range_bound_signed_constants(
                     continue
                 start = args_start + name_match.start()
                 end = args_start + name_match.end()
-                if inside_convert_call(source, start) or not span_is_code(mask, start, end):
+                if (
+                    subscripts.inside_index(start)
+                    or inside_convert_call(source, start)
+                    or not span_is_code(mask, start, end)
+                ):
                     continue
                 replacement = f"convert({name}, {loop_type})"
                 edits.append(TextEdit(start, end, replacement))

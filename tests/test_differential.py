@@ -190,6 +190,38 @@ def __init__():
         assert after == before, index
 
 
+def test_signed_index_in_range_bound_keeps_negative_terms(tmp_path):
+    deployments = _migration_pair(tmp_path, """# @version 0.3.10
+@external
+@pure
+def f(n: int128) -> uint256:
+    xs: uint256[3] = [1, 2, 3]
+    total: uint256 = 0
+    for i in range(xs[n + 3], bound=8):
+        total += 1
+    return total
+""")
+    for n, expected in ((-3, 1), (-1, 3), (0, "revert"), (-4, "revert")):
+        for deployment in deployments:
+            assert _outcome(deployment, "f(int128)", n) == expected
+
+
+def test_narrow_unsigned_loop_index_keeps_wrapping(tmp_path):
+    deployments = _migration_pair(tmp_path, """# @version 0.3.10
+@external
+@pure
+def f() -> uint256:
+    xs: uint256[2] = [11, 22]
+    vals: uint8[2] = [128, 0]
+    total: uint256 = 0
+    for i in vals:
+        total += xs[unsafe_add(i, i)]
+    return total
+""")
+    for deployment in deployments:
+        assert _outcome(deployment, "f()") == 22
+
+
 def test_signed_unsafe_sub_index_keeps_results_for_negative_operands(tmp_path):
     deployments = _migration_pair(tmp_path, """# @version 0.3.10
 items: uint256[2]

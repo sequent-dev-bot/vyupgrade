@@ -29,7 +29,7 @@ from ..source import (
     span_is_code,
 )
 from .numeric_casts import inside_convert_call
-from .numeric_subscripts import subscript_casts
+from .numeric_subscripts import SubscriptCasts, subscript_casts
 from .numeric_types import (
     is_signed_integer_type as _is_signed_integer_type,
     is_unsigned_integer_type as _is_unsigned_integer_type,
@@ -357,7 +357,7 @@ def _mixed_signed_unsigned_arithmetic(
             line_no,
             vars_for_line,
             facts,
-            subscripts.operands,
+            subscripts,
         )
         edits.extend(mixed_edits)
         fixes.extend(mixed_fixes)
@@ -371,6 +371,7 @@ def _mixed_signed_unsigned_arithmetic(
             line_no,
             vars_for_line,
             facts,
+            subscripts,
         )
         edits.extend(unsafe_edits)
         fixes.extend(unsafe_fixes)
@@ -675,7 +676,7 @@ def _signed_convert_mixed_integer_casts(
     line_no: int,
     vars_for_line: dict[str, str],
     facts: SourceFacts,
-    subscript_operands: set[tuple[int, int]],
+    subscripts: SubscriptCasts,
 ) -> tuple[list[TextEdit], list[Fix]]:
     if not _expression_has_signed_integer(expr, vars_for_line, facts):
         return [], []
@@ -686,7 +687,7 @@ def _signed_convert_mixed_integer_casts(
         for match in re.finditer(rf"\b{re.escape(name)}\b", expr):
             start = expr_start + match.start()
             end = expr_start + match.end()
-            if (start, end) in subscript_operands or _inside_nested_convert_call(
+            if subscripts.inside_index(start) or _inside_nested_convert_call(
                 source, start, expr_start - 1
             ) or _inside_type_subscript(source, start) or _unsigned_internal_call_arg_context(
                 source, start, facts
@@ -724,13 +725,16 @@ def _signed_convert_unsafe_literal_casts(
     line_no: int,
     vars_for_line: dict[str, str],
     facts: SourceFacts,
+    subscripts: SubscriptCasts,
 ) -> tuple[list[TextEdit], list[Fix]]:
     if not _is_signed_integer_type(target_type):
         return [], []
     replacements: list[tuple[int, int, str, str]] = []
     for match in re.finditer(r"\bunsafe_(?:add|mul|sub)\s*\(", expr):
         absolute_open = expr_start + match.end() - 1
-        if _inside_nested_convert_call(source, absolute_open, expr_start - 1):
+        if subscripts.inside_index(absolute_open) or _inside_nested_convert_call(
+            source, absolute_open, expr_start - 1
+        ):
             continue
         absolute_close = find_matching(source, absolute_open)
         if absolute_close is None:

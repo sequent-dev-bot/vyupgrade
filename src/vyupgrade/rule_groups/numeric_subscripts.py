@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass, field
 
 from ..analysis import (
+    SourceFacts,
     indexed_key_type,
     indexed_value_type,
     infer_expr_type,
@@ -37,6 +38,18 @@ class SubscriptCasts:
 
     casts: list[tuple[TextEdit, Fix]] = field(default_factory=list)
     operands: set[tuple[int, int]] = field(default_factory=set)
+    indexes: list[tuple[int, int]] = field(default_factory=list)
+
+    def inside_index(self, position: int) -> bool:
+        return any(start <= position < end for start, end in self.indexes)
+
+
+@dataclass
+class _Group:
+    """Operands that must share a type, given here only when their context sets it."""
+
+    type: str | None
+    operands: list[tuple[int, int]] = field(default_factory=list)
 
 
 def subscript_casts(rule_context: RuleContext, constant_values: dict[str, int]) -> SubscriptCasts:
@@ -60,13 +73,14 @@ def subscript_casts(rule_context: RuleContext, constant_values: dict[str, int]) 
             key_type is None or is_unsigned_integer_type(key_type)
         ):
             continue
+        result.indexes.append((start, end))
         counters = facts.loop_vars_at_line(line)
-        for group in _same_type_groups(source, start, end):
-            expected, key_type = key_type, None
-            result.operands.update(group)
+        for group in _same_type_groups(source, start, end, key_type):
+            expected = group.type
+            result.operands.update(group.operands)
             operand_types = {
                 span: normalize_type(operand_type)
-                for span in group
+                for span in group.operands
                 if is_integer_type(
                     operand_type := infer_expr_type(source[slice(*span)], types, facts)
                 )
@@ -74,15 +88,17 @@ def subscript_casts(rule_context: RuleContext, constant_values: dict[str, int]) 
             names = {
                 span: name
                 for span in operand_types
-                if (name := source[slice(*span)]) in counters or name in constant_values
+                if (name := source[slice(*span)]) in counters or _is_constant(name, facts)
             }
+            counter_types = [operand_types[span] for span, name in names.items() if name in counters]
             declared = [type_ for span, type_ in operand_types.items() if span not in names]
             # Old compilers folded constants to bare numbers, so a constant types the
-            # others last. A counter's type may be a guess: an index keeps it unsigned.
+            # others last. A signed counter's type may be a guess: an index keeps it unsigned.
             if expected is None and declared:
                 expected = declared[0]
-            elif expected is None and not counters.isdisjoint(names.values()):
-                expected = "uint256"
+            elif expected is None and counter_types:
+                signed = any(is_signed_integer_type(type_) for type_ in counter_types)
+                expected = "uint256" if signed else counter_types[0]
             elif expected is None:
                 expected = min(operand_types.values(), key=is_unsigned_integer_type, default=None)
             for span, name in names.items():
@@ -91,8 +107,15 @@ def subscript_casts(rule_context: RuleContext, constant_values: dict[str, int]) 
                 value = constant_values.get(name)
                 if value is not None and (value < 0 or is_signed_integer_type(expected)):
                     replacement = f"({value})" if value < 0 else str(value)
-                else:
+                elif (
+                    name in counters
+                    or is_unsigned_integer_type(expected)
+                    or _bits(expected) > _bits(operand_types[span])
+                ):
                     replacement = f"convert({name}, {expected})"
+                else:
+                    # A constant of unknown value may not fit: the target compiler decides.
+                    continue
                 result.casts.append(
                     (
                         TextEdit(*span, replacement),
@@ -108,6 +131,17 @@ def subscript_casts(rule_context: RuleContext, constant_values: dict[str, int]) 
     return result
 
 
+def _bits(integer_type: str) -> int:
+    return int(integer_type.lstrip("uint"))
+
+
+def _is_constant(operand: str, facts: SourceFacts) -> bool:
+    return (
+        "constant(" in facts.global_vars.get(operand, "")
+        or re.match(r"(?:max|min)_value\b", operand) is not None
+    )
+
+
 def _root(source: str, open_index: int) -> str:
     """Return the indexed expression: a dotted name with any subscripts of its own."""
     start = open_index
@@ -121,8 +155,8 @@ def _root(source: str, open_index: int) -> str:
     return ""
 
 
-def _same_type_groups(source: str, start: int, end: int) -> list[list[tuple[int, int]]]:
-    """Return the spans of the operands that must share a type, the index's own first."""
+def _same_type_groups(source: str, start: int, end: int, key_type: str | None) -> list[_Group]:
+    """Split an index into the groups of operands that must share a type."""
     # Python spells an awaited call like Vyper's external one.
     python = re.sub(
         r"\b(?:staticcall|extcall)\b",
@@ -134,6 +168,7 @@ def _same_type_groups(source: str, start: int, end: int) -> list[list[tuple[int,
     except (SyntaxError, ValueError, RecursionError):
         return []
     offsets = line_offsets(python)
+    groups: list[_Group] = []
 
     def span(node: ast.expr) -> tuple[int, int]:
         assert node.end_lineno is not None and node.end_col_offset is not None
@@ -142,35 +177,34 @@ def _same_type_groups(source: str, start: int, end: int) -> list[list[tuple[int,
             start - 1 + ast_offset(python, offsets, node.end_lineno, node.end_col_offset),
         )
 
-    groups: list[list[ast.expr]] = []
-    _collect([tree], groups)
-    return [[span(node) for node in group if not isinstance(node, ast.Constant)] for group in groups]
+    def collect(pending: list[ast.expr], group_type: str | None = None) -> None:
+        group = _Group(group_type)
+        groups.append(group)
+        while pending:
+            match pending.pop(0):
+                case ast.BinOp(left=left, op=ast.LShift() | ast.RShift(), right=right):
+                    pending.insert(0, left)
+                    collect([right], "uint256")
+                case ast.BinOp(left=left, right=right):
+                    pending[:0] = [left, right]
+                case ast.UnaryOp(op=ast.Not(), operand=operand):
+                    collect([operand])
+                case ast.UnaryOp(operand=operand):
+                    pending.insert(0, operand)
+                case ast.Call(func=ast.Name(id=name), args=args) if name in _SAME_TYPE_BUILTINS:
+                    pending[:0] = args
+                case ast.IfExp(test=test, body=body, orelse=orelse):
+                    pending[:0] = [body, orelse]
+                    collect([test])
+                case ast.Compare(left=left, comparators=comparators):
+                    collect([left, *comparators])
+                case ast.BoolOp(values=values):
+                    for value in values:
+                        collect([value])
+                case ast.Constant():
+                    pass
+                case operand:
+                    group.operands.append(span(operand))
 
-
-def _collect(pending: list[ast.expr], groups: list[list[ast.expr]]) -> None:
-    """Split expressions of one type into a group of operands, and nested ones into their own."""
-    group: list[ast.expr] = []
-    groups.append(group)
-    while pending:
-        match pending.pop(0):
-            case ast.BinOp(left=left, op=ast.LShift() | ast.RShift(), right=right):
-                pending.insert(0, left)
-                _collect([right], groups)
-            case ast.BinOp(left=left, right=right):
-                pending[:0] = [left, right]
-            case ast.UnaryOp(op=ast.Not(), operand=operand):
-                _collect([operand], groups)
-            case ast.UnaryOp(operand=operand):
-                pending.insert(0, operand)
-            case ast.Call(func=ast.Name(id=name), args=args) if name in _SAME_TYPE_BUILTINS:
-                pending[:0] = args
-            case ast.IfExp(test=test, body=body, orelse=orelse):
-                pending[:0] = [body, orelse]
-                _collect([test], groups)
-            case ast.Compare(left=left, comparators=comparators):
-                _collect([left, *comparators], groups)
-            case ast.BoolOp(values=values):
-                for value in values:
-                    _collect([value], groups)
-            case operand:
-                group.append(operand)
+    collect([tree], key_type)
+    return groups
