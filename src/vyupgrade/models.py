@@ -412,6 +412,14 @@ class Config:
 
 
 @dataclass(frozen=True)
+class IntegerConstant:
+    """A module-level constant as declared and folded."""
+
+    type: str
+    value: int
+
+
+@dataclass(frozen=True)
 class CompilerFacts:
     """Optional rewrite evidence from one source compilation."""
 

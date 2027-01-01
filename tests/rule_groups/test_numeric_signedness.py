@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from vyupgrade.rules import apply_rules
 
 
@@ -40,7 +42,7 @@ def f(fee: uint256) -> uint256:
     result = apply_rules(source, config())
 
     assert (
-        "fee * convert(N_COINS, uint256) // (4 * (convert(N_COINS, uint256) - 1))" in result.source
+        "fee * convert(N_COINS, uint256) // (convert(4 * (N_COINS - 1), uint256))" in result.source
     )
     assert "for i: int128 in range(N_COINS):" in result.source
 
@@ -168,7 +170,7 @@ def f(pool: address, i: uint256) -> uint256:
 
     result = apply_rules(source, config())
 
-    assert "staticcall Pool(pool).calc(i - (convert(N_STABLECOINS, uint256) - 1))" in result.source
+    assert "staticcall Pool(pool).calc(i - (convert(N_STABLECOINS - 1, uint256)))" in result.source
 
 
 def test_signed_time_constant_converted_in_uint_comparison(config) -> None:
@@ -252,6 +254,273 @@ def f() -> bool:
         "staticcall self.token.balanceOf(self) >= "
         "convert(amount_per_draw, uint256) * convert(ultra_rare_bonus, uint256) * 10"
     ) in result.source
+
+
+@pytest.mark.parametrize(
+    ("statement", "expected"),
+    [
+        ("wide *= (W - max(N, 3)) + 7", "wide *= convert((W - max(N, 3)) + 7, uint256)"),
+        ("small = A / B + small", "small = convert(A // B, int8) + small"),
+        ("assert wide >= P * B", "assert wide >= convert(P * B, uint256)"),
+        (
+            "assert wide >= N + P * 2",
+            "assert wide >= convert(N, uint256) + convert(P, uint256) * 2",
+        ),
+        ("wide += len(xs) + N", "wide += len(xs) + convert(N, uint256)"),
+        # Signed constants take the type beside them too.
+        ("narrow_total *= N + 1", "narrow_total *= convert(N + 1, uint8)"),
+        ("assert middle + max(N, 1) > 5", "assert middle + convert(max(N, 1), uint128) > 5"),
+        (
+            "assert (N + 1 if narrow > 0 else 3) + middle > 5",
+            "assert (convert(N + 1, uint128) if narrow > 0 else 3) + middle > 5",
+        ),
+        # No cast gives these the old compiler's value.
+        ("assert wide >= W - N + P", "assert wide >= W - N + P"),
+        ("wide *= UNKNOWN - 1", "wide *= UNKNOWN - 1"),
+        # Only constants could stand beside another type.
+        ("assert 1 <= (narrow * Q)", "assert 1 <= (narrow * Q)"),
+        ("assert wide >= FIXED * 2", "assert wide >= FIXED * 2"),
+        ("assert wide >= self.stored * 2", "assert wide >= self.stored * 2"),
+        # These operands have a type of their own.
+        ("wide += as_wei_value(unsafe_sub(W, 3), 'wei')",) * 2,
+        ("assert wide >= convert(max(narrow, P), uint256) + 1",) * 2,
+        ("total = convert(unsafe_sub(B, 101) if total > 0 else narrow, int256)",) * 2,
+        ("total = convert(narrow * narrow if total > 0 else narrow, int256)",) * 2,
+        ("total = convert(unsafe_add(100 + 0, 50), int256)",) * 2,
+        ("total = convert(unsafe_add(100 + 0, 20) + 10, int256)",) * 2,
+        ("total = convert(unsafe_add(1000 - 900, 50), int256)",) * 2,
+        # A type limit is part of the operand it stands in.
+        ("assert wide >= max_value(uint8) - P", "assert wide >= convert(max_value(uint8) - P, uint256)"),
+        ("wide &= wide | max_value(uint8) - B", "wide &= wide | convert(max_value(uint8) - B, uint256)"),
+        ("wide = Q ^ max_value(uint8) - 3", "wide = Q ^ convert(max_value(uint8), uint256) - 3"),
+        ("assert wide >= max_value(uint8) - 256 + 2",) * 2,
+        # Nothing of another type stands beside the constant, whatever a literal may be.
+        ("assert narrow + P <= 255",) * 2,
+        ("assert self.half(P) + narrow <= 255",) * 2,
+        ("assert self.parts[P + 1] + narrow <= 255",) * 2,
+        ("assert self.tiny(len(xs)) + P <= 255",) * 2,
+        ("assert narrow + P <= len(b'abcd')",) * 2,
+        (
+            "assert narrow > 1 and 300 < (B - (P * len(b'ab')))",
+            "assert narrow > 1 and 300 < (convert(B, uint256) - (convert(P, uint256) * len(b'ab')))",
+        ),
+        ("assert narrow >= bitwise_and(P, 3)", "assert narrow >= (P & 3)"),
+        ("assert (narrow if total > 0 else P) + P <= 255",) * 2,
+        ("assert extract32(msg.data, 0, output_type=uint8) + P <= 255",) * 2,
+        ("assert wide > 3 and narrow + P <= 255",) * 2,
+        ("assert (narrow + P <= 255\n        and wide > 3)",) * 2,
+        ("if wide >= 1: narrow_total -= P",) * 2,
+        ("if wide >= 1: narrow_total += 1 + (narrow if wide > 3 else P)",) * 2,
+        ("assert wide > 3 and middle + middle * P > 5", "assert wide > 3 and middle + middle * convert(P, uint128) > 5"),
+        ("assert P * B * 3 <= 900", "assert convert(P, uint256) * convert(B, uint256) * 3 <= 900"),
+        # A conditional's test gives its arms no type, and neither does an assignment to a comparison.
+        ("total = convert((TINY - 101 + 2 if narrow > 0 else 0) + 127, int256)",) * 2,
+        ("assert (TINY - 101 + 2 if narrow > 0 else 0) + 127 > 5",) * 2,
+        ("wide = 1 if (TINY + 0 if narrow > 0 else 0) + 100 > 5 else 0",) * 2,
+        ("total = 1 if (B + 0 if narrow > 0 else 0) + 100 > 5 else 0",) * 2,
+        ("total = convert((TINY + 0 if narrow > 0 else Q + 0) + 100, int256)",) * 2,
+        ("total = convert((B + TINY - B if narrow > 0 else 0) + 127, int256)",) * 2,
+        ("total = convert(((Q + W if narrow > 0 else 1) if total > 0 else 2) + 100, int256)",) * 2,
+        (
+            "total = convert((B + TINY - 99 if total > 0 else 3) + narrow, int256)",
+            "total = convert((B + convert(TINY, uint8) - 99 if total > 0 else 3) + narrow, int256)",
+        ),
+        (
+            "total = convert(B + TINY if total > 0 else 0, int256)",
+            "total = convert(B + convert(TINY, uint256) if total > 0 else 0, int256)",
+        ),
+        (
+            "total = convert((TINY + 0 if total > 0 else narrow) + 1, int256)",
+            "total = convert((convert(TINY + 0, uint8) if total > 0 else narrow) + 1, int256)",
+        ),
+        # A shift has the type of its value, not of its amount.
+        ("total = convert((N >> wide) - 2, int256)",) * 2,
+        ("assert (N << narrow) - 2 < 0",) * 2,
+        ("assert (total >> wide) + N > 0",) * 2,
+        ("wide = 1 if ((W + 1) << narrow) < 5 else 0",) * 2,
+        ("total = 1 if (Q << narrow) < 5 else 0",) * 2,
+        ("assert (W >> narrow) - ((Q - 1) >> narrow) <= 5",) * 2,
+        ("assert ((Q - 1) >> narrow) - 99 < W",) * 2,
+        ("total = 1 if (Q + 1) * wide > 0 else 0",) * 2,
+        ("small = 1 if (P + 10) + narrow < 250 else 0",) * 2,
+        ("wide = W << narrow", "wide = convert(W, uint256) << narrow"),
+        # Only the signed constant is cast. The target refuses the rest.
+        ("wide *= N + (P + 1) ** 2", "wide *= convert(N, uint256) + (P + 1) ** 2"),
+        ("wide *= N + P", "wide *= convert(N, uint256) + P"),
+        ("wide *= N + max_value(uint8)", "wide *= convert(N, uint256) + max_value(uint8)"),
+        # Python can't read these calls alone.
+        (
+            "total = convert(unsafe_add(Feed(msg.sender).quote(), 1), int256)",
+            "total = convert(unsafe_add(staticcall Feed(msg.sender).quote(), 1), int256)",
+        ),
+        ("total = convert(unsafe_mul\n        (10**32, 3), int256)",) * 2,
+        # The space hides none of these types.
+        ("wide *= (W - SPACED) + Q",) * 2,
+    ],
+)
+def test_constants_are_cast_by_what_the_old_compiler_folded(
+    config, statement: str, expected: str
+) -> None:
+    source = f"""# @version 0.3.10
+interface Feed:
+    def quote() -> uint8: view
+W: constant(int256) = 2
+N: constant(int256) = 3
+UNKNOWN: constant(int256) = convert(3, int256)
+A: constant(uint8) = 130
+B: constant(uint8) = 100
+P: public(constant(uint8)) = 2
+Q: constant(uint256) = 7
+SPACED: constant (uint256) = 3
+TINY: constant(int8) = 100
+FIXED: immutable(uint8)
+stored: uint8
+parts: uint8[9]
+@external
+def __init__():
+    FIXED = 1
+@internal
+def half(x: uint8) -> uint8:
+    return x
+@internal
+def tiny(x: uint256) -> uint8:
+    return 1
+@external
+def f(a: uint256, narrow: uint8, b: int8, xs: DynArray[uint256, 3], middle: uint128):
+    wide: uint256 = a
+    small: int8 = b
+    total: int256 = 1
+    narrow_total: uint8 = 9
+    {statement}
+"""
+
+    migrated = apply_rules(source, config()).source
+
+    assert migrated.endswith(f"    {expected}\n")
+    assert apply_rules(migrated, config()).source == migrated
+
+
+@pytest.mark.parametrize(
+    ("version", "statement", "expected"),
+    [
+        ("0.3.10", "wide = self.whole(W)", "wide = self.whole(convert(W, uint256))"),
+        ("0.3.10", "if a > 1: wide = self.whole(W)", "if a > 1: wide = self.whole(convert(W, uint256))"),
+        ("0.3.10", "wide = Feed(self).take(W)", "wide = extcall Feed(self).take(convert(W, uint256))"),
+        ("0.3.10", "wide = isqrt(W)", "wide = isqrt(convert(W, uint256))"),
+        ("0.3.10", "total = abs(Q)", "total = abs(convert(Q, int256))"),
+        ("0.3.10", "wide = self.pair([W, 1])", "wide = self.pair([convert(W, uint256), 1])"),
+        ("0.3.10", "point: Point = Point({x: W})", "point: Point = Point(x=convert(W, uint256))"),
+        (
+            "0.3.10",
+            "point: Point = Point(x=(W + 1) << a)",
+            "point: Point = Point(x=(convert(W + 1, uint256)) << a)",
+        ),
+        ("0.3.10", "return W", "return convert(W, uint256)"),
+        ("0.3.10", "return ((W + 1) << a) - 1", "return ((convert(W + 1, uint256)) << a) - 1"),
+        # A shift of a constant by a constant was folded as well. Its amount has its own type.
+        ("0.3.10", "wide = a + (W << 2)", "wide = a + (convert(W << 2, uint256))"),
+        ("0.3.10", "wide = a + shift(W, 2)", "wide = a + convert((W << 2), uint256)"),
+        ("0.3.10", "wide = a << W", "wide = a << convert(W, uint256)"),
+        # Only the part that was folded has another type.
+        (
+            "0.3.10",
+            "total = ((Q + 1) << a) - 100",
+            "total = ((convert(Q + 1, int256)) << a) - 100",
+        ),
+        ("0.3.10", "total = ((1 << a) - 9) / 3", "total = ((1 << a) - 9) // 3"),
+        (
+            "0.3.10",
+            "total = [Q + 0, 3][a % 2] - 10",
+            "total = [convert(Q + 0, int256), 3][a % 2] - 10",
+        ),
+        # An argument inside an unsafe_* call has the type of its parameter.
+        (
+            "0.3.10",
+            "wide = unsafe_add(self.whole(W), 1)",
+            "wide = unsafe_add(self.whole(convert(W, uint256)), 1)",
+        ),
+        ("0.3.10", "wide = unsafe_add([W, 3][a % 2], a)", "wide = unsafe_add([W, 3][a % 2], a)"),
+        # Another width is left for the target compiler to refuse.
+        ("0.3.10", "wide = P", "wide = P"),
+        ("0.3.10", "wide = self.whole(P)", "wide = self.whole(P)"),
+        # `~` folded to a negative number until 0.3.7, and to a uint256 since.
+        ("0.3.10", "wide = a & ~W", "wide = a & ~convert(W, uint256)"),
+        ("0.3.7", "wide = ~W + 20", "wide = ~W + 20"),
+        ("0.3.7", "total = ~Q", "total = ~Q"),
+        (
+            "0.3.7",
+            "wide = self.parts[([W + 0, 3][a % 2] - 10) % 3]",
+            "wide = self.parts[([convert(W, uint256) + 0, 3][a % 2] - 10) % 3]",
+        ),
+    ],
+)
+def test_constant_takes_the_type_of_where_its_value_goes(
+    config, version: str, statement: str, expected: str
+) -> None:
+    source = f"""# @version {version}
+interface Feed:
+    def take(x: uint256) -> uint256: nonpayable
+struct Point:
+    x: uint256
+W: constant(int256) = 2
+Q: constant(uint256) = 7
+P: constant(uint8) = 100
+parts: uint256[3]
+@internal
+def whole(x: uint256) -> uint256:
+    return x
+@internal
+def pair(xs: uint256[2]) -> uint256:
+    return xs[0]
+@external
+def f(a: uint256, b: int256) -> uint256:
+    wide: uint256 = a
+    total: int256 = b
+    {statement}
+"""
+
+    migrated = apply_rules(source, config()).source
+
+    assert migrated.endswith(f"    {expected}\n")
+    assert apply_rules(migrated, config()).source == migrated
+
+
+@pytest.mark.parametrize(
+    ("returned", "expected"),
+    [
+        (
+            "((W + 1) << a) - 1, Q + 1",
+            "((convert(W + 1, uint256)) << a) - 1, convert(Q + 1, int256)",
+        ),
+        ("(a, shift(Q + 1, 2))", "(a, convert(((Q + 1) << 2), int256))"),
+        ("Q, W", "Q, W"),
+    ],
+)
+def test_each_returned_value_has_its_own_type(config, returned: str, expected: str) -> None:
+    source = f"""# @version 0.3.10
+W: constant(int256) = 2
+Q: constant(uint256) = 7
+@external
+def f(a: uint256) -> (uint256, int256):
+    return {returned}
+"""
+
+    migrated = apply_rules(source, config()).source
+
+    assert migrated.endswith(f"    return {expected}\n")
+
+
+def test_width_error_inside_an_array_index(config) -> None:
+    source = """# @version 0.3.10
+xs: uint256[300]
+@external
+def f() -> uint256:
+    return self.xs[convert(unsafe_add(1000 - 900, 50) + 106, uint256)]
+"""
+
+    result = apply_rules(source, config())
+
+    assert [(d.rule, d.line, d.severity) for d in result.diagnostics] == [("VYD027", 5, "error")]
 
 
 def test_signed_constant_converted_in_unsigned_index_comparison(config) -> None:
@@ -845,7 +1114,7 @@ def f(pool: address, amount: uint256, i: uint256) -> uint256:
 
     assert (
         "staticcall StableSwap(pool).calc_withdraw_one_coin("
-        "amount, convert(i - (convert(N_COINS, uint256) - 1), int128)"
+        "amount, convert(i - (convert(N_COINS - 1, uint256)), int128)"
         ")"
     ) in result.source
 
@@ -919,7 +1188,7 @@ def f(i: uint256, dx: uint256) -> uint256[N_STABLECOINS]:
     assert "amounts[i - (convert(N_COINS, uint256) - 1)] = dx" in result.source
 
 
-def test_unsigned_local_converted_inside_signed_external_arg_expression(config) -> None:
+def test_signed_cast_of_unsigned_arithmetic_keeps_its_revert(config) -> None:
     source = """# @version 0.2.16
 interface CurvePool:
     def balances(i: int128) -> uint256: view
@@ -937,7 +1206,7 @@ def f(pool: address, base_coin_idx: uint256) -> uint256:
     result = apply_rules(source, config())
 
     assert (
-        "staticcall CurvePool(pool).balances((i - convert(base_coin_idx, int128)))"
+        "staticcall CurvePool(pool).balances(convert(i - base_coin_idx, int128))"
         in result.source
     )
 
@@ -958,8 +1227,215 @@ def f(pool: address, amount: uint256) -> uint256:
 
     assert (
         "staticcall StableSwap(pool).calc_withdraw_one_coin("
-        "amount, convert(META_N_COINS, int128) - 1)"
+        "amount, convert(META_N_COINS - 1, int128))"
     ) in result.source
+
+
+@pytest.mark.parametrize(
+    ("version", "expression", "changes"),
+    [
+        # The old compiler picked int8 for these numbers, the target takes uint8 from SMALL.
+        ("0.3.10", "unsafe_add(SMALL + min_value(uint8), SMALL + 0) if n > 0 else 0", True),
+        ("0.3.10", "unsafe_add(unsafe_add(SMALL + 0, 3), 50)", True),
+        ("0.3.10", "unsafe_add(SMALL + 0, 3) + 50", True),
+        ("0.3.10", "unsafe_add(UNKNOWN + 0, 3)", True),
+        # Nothing here shows which type the old compiler picked.
+        ("0.3.10", "unsafe_add(SMALL + 0, 50) + (1 if n > 0 else 0)", True),
+        ("0.3.10", "unsafe_add(BRACKETED + min_value(uint8), BRACKETED + 0)", True),
+        ("0.3.10", "unsafe_add(WRAPPED + min_value(uint8), WRAPPED + 0)", True),
+        ("0.3.10", "unsafe_add(LIST[0] + 0, 50)", True),
+        # From 0.3.4, a number in a constant list has the declared type.
+        ("0.3.10", "unsafe_add(LIST[0], 50)", False),
+        ("0.3.3", "unsafe_add(LIST[0], 50)", True),
+        ("0.3.3", "unsafe_add(LIST[narrow % 2], 50)", True),
+        ("0.3.10", "unsafe_add(FOLDED_LIST[0], 50)", True),
+        ("0.3.10", "unsafe_add(NESTED[0][LIST[1] - 2], 50)", False),
+        ("0.3.10", "unsafe_add(NESTED[0][narrow % 2], 50)", False),
+        ("0.3.10", "unsafe_add([1000, 100][1], 50)", True),
+        # The old compiler picked int8 for what such a list can hold.
+        ("0.3.10", "unsafe_add([SMALL + 0, 50][narrow % 2], 50)", True),
+        ("0.3.10", "unsafe_add([[SMALL + 0, 50], [1, 2]][0][narrow % 2], 50)", True),
+        ("0.3.10", "unsafe_add([[SMALL + 0, 50], [1, 2]][narrow % 2][0], 50)", True),
+        ("0.3.10", "unsafe_add([[SMALL + 0, 50], [1, 2]][0][narrow % 2], narrow)", False),
+        ("0.3.10", "unsafe_add(127, len(method_id('foo()')))", True),
+        ("0.3.10", "unsafe_add(127, len(uint2str(12345)))", True),
+        ("0.3.10", "unsafe_add(127, len(slice(msg.data, 0, 4)))", False),
+        ("0.3.10", "unsafe_add(SMALL + 0, 50) + (narrow if n > 0 else 1)", False),
+        ("0.3.10", "unsafe_add(LIST[narrow % 2] + 0, 50)", False),
+        # The old compiler folded the element to 100, whatever the other list holds.
+        ("0.3.10", "unsafe_add(abs([[100], [n]][0][0]), 50)", True),
+        ("0.3.10", "unsafe_add(abs([[100], [convert(narrow, int256)]][0][0]), 50)", True),
+        ("0.3.10", "unsafe_add(abs(n), 50)", False),
+        ("0.3.10", "unsafe_add(SMALL + 0, 20)", False),
+        ("0.3.10", "unsafe_add(SMALL, 200)", False),
+        ("0.3.10", "unsafe_add(narrow, SMALL + 100)", False),
+        ("0.3.10", "unsafe_add(100 + 0, 50)", False),
+        # The target takes the width from 1000 and 200, the source compiler from 100.
+        ("0.3.10", "unsafe_add(1000 - 900, 50)", True),
+        ("0.3.10", "unsafe_mul(200 - 100, 3)", True),
+        ("0.3.3", "unsafe_add(SMALL, 200)", True),
+        # The value of these is a folded call, which has no type.
+        ("0.3.10", "unsafe_add(LARGER, 50)", True),
+        ("0.3.10", "unsafe_add(SHIFTED, 50)", True),
+        ("0.3.10", "unsafe_add(ALIAS, 50)", True),
+        ("0.3.10", "unsafe_add(LARGER, SMALL)", False),
+        ("0.3.3", "unsafe_add(100, 50)", True),
+        ("0.3.3", "unsafe_add(100, 20)", False),
+        # A type limit has a type from 0.3.8.
+        ("0.3.7", "unsafe_sub(min_value(uint8), 1)", True),
+        ("0.3.8", "unsafe_sub(min_value(uint8), 1)", False),
+        ("0.3.7", "unsafe_sub(LIMIT, 1)", True),
+        ("0.3.8", "unsafe_sub(LIMIT, 1)", False),
+        ("0.3.7", "unsafe_sub(LIMIT_ALIAS, 1)", True),
+        ("0.3.8", "unsafe_sub(LIMIT_ALIAS, 1)", False),
+        ("0.3.7", "unsafe_sub(min_value(uint8), narrow)", False),
+    ],
+)
+def test_constant_unsafe_call_with_another_width_in_the_target_is_an_error(
+    config, version: str, expression: str, changes: bool
+) -> None:
+    source = f"""# @version {version}
+SMALL: constant(uint8) = 100
+UNKNOWN: constant(uint8) = convert(3, uint8)
+(BRACKETED): constant(uint8) = 100
+WRAPPED: constant((uint8)) = 100
+LIST: constant(uint8[2]) = [100, 2]
+FOLDED_LIST: constant(uint8[2]) = [max(1, 100), 2]
+NESTED: constant(uint8[2][2]) = [[100, 2], [7, 3]]
+LARGER: constant(uint8) = max(1, 100)
+SHIFTED: public(constant(uint8)) = shift(50, 1)
+ALIAS: constant(uint8) = LARGER
+LIMIT: constant(uint8) = min_value(uint8)
+LIMIT_ALIAS: constant(uint8) = LIMIT
+
+@external
+def f(n: int256, narrow: uint8) -> int256:
+    return convert({expression}, int256)
+"""
+    result = apply_rules(source, config())
+    expected = [("VYD027", 17, "error")] if changes else []
+    assert [(d.rule, d.line, d.severity) for d in result.diagnostics] == expected
+    assert f"return convert({expression}, int256)" in result.source
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        # The source compiler folded these to 300, which has no place in uint8.
+        ("assert THREE * NARROW[0] > 5", None),
+        ("assert THREE * NESTED[0][0] > 5", None),
+        ("assert THREE * NESTED[0][NARROW[1] - 2] > 5", None),
+        ("narrow += THREE * NARROW[0] / 3", None),
+        # These fit the element's type, so only the other constant is cast.
+        ("assert THREE * NARROW[1] > 5", "assert convert(THREE, uint8) * NARROW[1] > 5"),
+        ("assert THREE * NESTED[1][1] > 5", "assert convert(THREE, uint8) * NESTED[1][1] > 5"),
+        ("assert THREE * WIDE[0] > 5", "assert convert(THREE, uint256) * WIDE[0] > 5"),
+        ("assert WIDE[0] > THREE", "assert WIDE[0] > convert(THREE, uint256)"),
+        ("wide += WIDE[0] * THREE", "wide += WIDE[0] * convert(THREE, uint256)"),
+        ("assert wide > THREE * WIDE[0]", "assert wide > convert(THREE, uint256) * WIDE[0]"),
+        # An element can't be cast to the type of what stands beside it.
+        ("assert wide > THREE * NARROW[0]", None),
+        # An element at a variable index has the declared type.
+        ("assert NARROW[narrow % 2] > THREE", "assert NARROW[narrow % 2] > convert(THREE, uint8)"),
+        ("assert NESTED[0][narrow % 2] > THREE", "assert NESTED[0][narrow % 2] > convert(THREE, uint8)"),
+        ("assert NARROW[0] > THREE", "assert NARROW[0] > convert(THREE, uint8)"),
+        # Nothing shows the type of a list literal at a variable index.
+        ("assert THREE * [ONE + 0, 50][narrow % 2] > 5", None),
+        ("assert THREE * [[ONE + 0, 50], [1, 2]][0][narrow % 2] > 5", None),
+        ("assert THREE * [[ONE + 0, 50], [1, 2]][narrow % 2][0] > 5", None),
+        # A variable does.
+        ("assert wides[0] > THREE", "assert wides[0] > convert(THREE, uint256)"),
+        ("assert grid[1][narrow % 2] > THREE", "assert grid[1][narrow % 2] > convert(THREE, uint8)"),
+    ],
+)
+def test_constant_beside_a_list_element(config, line: str, expected: str | None) -> None:
+    source = f"""# @version 0.3.10
+ONE: constant(uint8) = 1
+THREE: constant(int128) = 3
+NARROW: constant(uint8[2]) = [100, 2]
+NESTED: constant(uint8[2][2]) = [[100, 2], [7, 3]]
+WIDE: constant(uint256[2]) = [100, 2]
+
+@external
+def f(n: uint8, w: uint256, wides: uint256[2], grid: uint8[2][2]):
+    narrow: uint8 = n
+    wide: uint256 = w
+    {line}
+"""
+    result = apply_rules(source, config())
+    assert f"    {expected or line.replace(' / ', ' // ')}\n" in result.source
+    assert apply_rules(result.source, config()).source == result.source
+
+
+@pytest.mark.parametrize("depth", [190, 300, 900])
+@pytest.mark.parametrize(
+    "line",
+    [
+        "x = convert(unsafe_add(ONE{terms}, 50), int256)",
+        "x = convert(unsafe_add(1{terms}, 50), int256)",
+        "x = unsafe_add(1{terms}, 50)",
+        "x = unsafe_add(x{terms}, ONE)",
+        "x = x * (ONE{terms})",
+        "assert x > ONE{terms}",
+        "x = unsafe_add({max}ONE{ends}, 50)",
+        "x = convert(unsafe_add({max}1{ends}, 50), int256)",
+        "x = convert({unsafe}1{ends}, int256)",
+        "x = x + {lists}ONE{indexes}",
+        "x = x + {abs}ONE{closes}",
+    ],
+)
+def test_very_long_constant_expression_does_not_crash(config, line: str, depth: int) -> None:
+    line = line.format(
+        terms=" + 1" * depth,
+        max="max(" * depth,
+        unsafe="unsafe_add(" * depth,
+        ends=", 1)" * depth,
+        abs="abs(" * depth,
+        closes=")" * depth,
+        lists="[" * depth,
+        indexes="][0]" * depth,
+    )
+    source = f"""# @version 0.3.10
+ONE: constant(uint8) = 1
+
+@external
+def f(n: int256):
+    x: int256 = n
+    {line}
+"""
+    result = apply_rules(source, config())
+    assert depth < 200 or line in result.source
+
+
+@pytest.mark.parametrize(
+    ("condition", "changes"),
+    [
+        # The old compiler picked int8 for the counter and these numbers.
+        ("unsafe_add(WIDE + 0, 50) < i", True),
+        ("unsafe_add(i, 127) > 3", True),
+        ("unsafe_sub(WIDE, i) > 3", False),
+        ("unsafe_add(Feed(msg.sender).quote(), SMALL + 50) > 3", False),
+    ],
+)
+def test_unsafe_call_beside_what_later_rules_rewrite(
+    config, condition: str, changes: bool
+) -> None:
+    source = f"""# @version 0.3.10
+interface Feed:
+    def quote() -> uint8: view
+
+WIDE: constant(uint256) = 100
+SMALL: constant(uint8) = 100
+
+@external
+def f():
+    for i in range(4):
+        assert {condition}
+"""
+    diagnostics = apply_rules(source, config()).diagnostics
+    errors = [d for d in diagnostics if d.severity == "error"]
+    assert [d.rule for d in errors] == ["VYD027"] * changes
+    assert all(d.message.startswith("nothing here fixes the width") for d in errors)
 
 
 def test_unsafe_mul_literal_casts_to_enclosing_signed_convert(config) -> None:

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+import math
 import re
+from fractions import Fraction
 
 from .ast_facts import integer_constants as ast_integer_constants
 from .source import code_mask, span_is_code
@@ -109,3 +111,124 @@ def eval_integer_binary(operator: str, left: int, right: int) -> int | None:
             return None
         return _bounded(left**right)
     return None
+
+
+# The plain operation that each one wraps the result of.
+UNSAFE_OPERATORS = {
+    "unsafe_add": "Add",
+    "unsafe_div": "FloorDiv",
+    "unsafe_mul": "Mult",
+    "unsafe_sub": "Sub",
+}
+
+_WEI_UNITS = {
+    unit: 10**power
+    for power, units in {
+        0: "wei",
+        3: "babbage femtoether kwei",
+        6: "lovelace mwei picoether",
+        9: "gwei nanoether shannon",
+        12: "microether szabo",
+        15: "finney milliether",
+        18: "ether",
+        21: "grand kether",
+    }.items()
+    for unit in units.split()
+}
+
+
+def folded_value(node: ast.expr, values: dict[str, int]) -> int | None:
+    """Evaluate what old compilers fold, and `unsafe_*` calls on it before any wrapping."""
+    operands = folded_operands(node)
+    known = [
+        value for operand in operands if (value := folded_value(operand, values)) is not None
+    ]
+    if len(known) < len(operands):
+        return None
+    match node:
+        case ast.BinOp(op=ast.BitAnd()):
+            return known[0] & known[1]
+        case ast.BinOp(op=ast.BitOr()):
+            return known[0] | known[1]
+        case ast.BinOp(op=ast.BitXor()):
+            return known[0] ^ known[1]
+        case ast.BinOp(op=ast.LShift() | ast.RShift() as shift):
+            value, bits = known
+            if not 0 <= bits <= 256:
+                return None
+            return _bounded(value << bits if isinstance(shift, ast.LShift) else value >> bits)
+        case ast.BinOp(op=operator):
+            # `/` between integers, where its operands' types aren't known yet.
+            name = "FloorDiv" if isinstance(operator, ast.Div) else type(operator).__name__
+            return eval_integer_binary(name, *known)
+        case ast.UnaryOp(op=ast.USub()):
+            return -known[0]
+        case ast.Call(func=ast.Name(id="len"), args=[ast.Constant(value=bytes() | str() as text)]):
+            return len(text)
+        case ast.Call(func=ast.Name(id="ceil" | "floor" as name), args=[number]):
+            decimal = _decimal(number)
+            return None if decimal is None else getattr(math, name)(decimal)
+        case ast.Call(
+            func=ast.Name(id="as_wei_value"), args=[amount, ast.Constant(value=str() as unit)]
+        ) if unit in _WEI_UNITS:
+            return int((known[0] if known else _decimal(amount)) * _WEI_UNITS[unit])
+        case ast.Call(func=ast.Name(id=name)) if operands:
+            return _folded_call(name, known)
+    return _eval_integer_ast(node, values)
+
+
+def _decimal(node: ast.expr) -> Fraction | None:
+    """Read a decimal literal. With Vyper's ten places, a float this small has every digit."""
+    try:
+        number = ast.literal_eval(node)
+    except ValueError:
+        return None
+    return Fraction(repr(number)) if isinstance(number, float) and abs(number) < 10**5 else None
+
+
+def _folded_call(name: str, arguments: list[int]) -> int | None:
+    match name, arguments:
+        case _, [left, right] if name in UNSAFE_OPERATORS:
+            return eval_integer_binary(UNSAFE_OPERATORS[name], left, right)
+        case "abs", [value]:
+            return abs(value)
+        case "max", _:
+            return max(arguments)
+        case "min", _:
+            return min(arguments)
+        case "bitwise_and", [left, right]:
+            return left & right
+        case "bitwise_or", [left, right]:
+            return left | right
+        case "bitwise_xor", [left, right]:
+            return left ^ right
+        case "bitwise_not", [value]:
+            return 2**256 - 1 - value
+        case "pow_mod256", [base, exponent] if exponent >= 0:
+            return pow(base, exponent, 2**256)
+        case "shift", [value, bits] if value >= 0 and abs(bits) <= 256:
+            return (value << bits) % 2**256 if bits >= 0 else value >> -bits
+        case "uint256_addmod", [left, right, modulus] if modulus:
+            return (left + right) % modulus
+        case "uint256_mulmod", [left, right, modulus] if modulus:
+            return (left * right) % modulus
+    return None
+
+
+def folded_operands(node: ast.expr) -> list[ast.expr]:
+    match node:
+        case ast.BinOp(left=left, right=right):
+            return [left, right]
+        case ast.UnaryOp(operand=operand):
+            return [operand]
+        case ast.Call(func=ast.Name(id="as_wei_value"), args=[amount, _]):
+            return [amount] if _decimal(amount) is None else []
+        case ast.Call(func=ast.Name(id=name), args=arguments) if name not in {
+            "ceil",
+            "floor",
+            "len",
+            "max_value",
+            "min_value",
+        }:
+            return arguments
+    return []

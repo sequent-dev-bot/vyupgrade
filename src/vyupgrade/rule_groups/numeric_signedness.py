@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from functools import partial
 
 from ..analysis import (
     SourceFacts,
@@ -29,8 +30,20 @@ from ..source import (
     split_top_level_args,
     span_is_code,
 )
+from .constant_operands import (
+    ConstantCasts,
+    Peers,
+    changed_unsafe_widths,
+    constant_casts,
+    destination_types,
+    literal_call_fits_every_width,
+    operands_to_cast,
+    untyped_names,
+)
 from .numeric_casts import inside_convert_call
+from .operand_kinds import INTEGER_TYPES
 from .numeric_types import (
+    integer_value_fits_type,
     is_signed_integer_type as _is_signed_integer_type,
     is_unsigned_integer_type as _is_unsigned_integer_type,
 )
@@ -42,9 +55,43 @@ def _mixed_signed_unsigned_arithmetic(
     source = rule_context.source
     facts = rule_context.facts
     constant_values = integer_constant_values(source, rule_context.compiler_facts.ast)
+    casts = constant_casts(rule_context, constant_values)
+    peers: dict[tuple[int, int], Peers] = {}
+    destinations: dict[tuple[int, int], str | None] = {}
+    for statement, scope in casts.statements:
+        line_vars = facts.vars_at_line(line_number(source, statement.start))
+        infer_type = partial(infer_expr_type, vars_for_line=line_vars, facts=facts)
+        peers |= operands_to_cast(source, statement, infer_type, scope)
+        casts.closed.extend(untyped_names(statement, scope))
+        infer_shape = partial(infer_type, preserve_shape=True)
+        for span, type_name in destination_types(source, statement, infer_shape, facts).items():
+            if source[slice(*span)] in facts.constant_types:
+                destinations[span] = normalize_type(type_name) if type_name else None
     mask = rule_context.code_mask
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
+    for (start, end), type_name in destinations.items():
+        name = source[start:end]
+        declared = facts.constant_types[name]
+        if type_name in INTEGER_TYPES and (
+            _is_signed_integer_type(type_name) != _is_signed_integer_type(declared)
+        ):
+            literal = None
+            if _is_signed_integer_type(type_name) and _is_unsigned_integer_type(declared):
+                literal = _signed_division_unsigned_constant_literal(
+                    _local_expression(source, start), name, type_name, constant_values
+                )
+            for edit in casts.cast(start, end, type_name, literal=literal):
+                edits.append(edit)
+                fixes.append(
+                    Fix(
+                        "VY052",
+                        line_number(source, start),
+                        "converted integer constant to the type of where its value goes",
+                        source[edit.start : edit.end],
+                        edit.replacement,
+                    )
+                )
     offset = 0
     for raw_line in source.splitlines(keepends=True):
         if not line_starts_in_code(source, mask, offset):
@@ -124,7 +171,7 @@ def _mixed_signed_unsigned_arithmetic(
                 name
                 for name, type_name in vars_for_line.items()
                 if _is_signed_integer_type(type_name)
-                and (name in facts.global_vars or name in loop_vars)
+                and (name in facts.constant_types or name in loop_vars)
             ),
             key=len,
             reverse=True,
@@ -133,26 +180,31 @@ def _mixed_signed_unsigned_arithmetic(
             for match in re.finditer(rf"\b{re.escape(name)}\b", rhs):
                 start = rhs_start + match.start()
                 end = start + len(name)
-                comparison_target = _unsigned_comparison_target_type_at(
+                if destinations.get((start, end)):
+                    continue
+                target_type = _unsigned_comparison_target_type_at(
                     source, start, name, vars_for_line, facts
+                ) or _unsigned_context_type(
+                    rhs,
+                    match.start(),
+                    name,
+                    lhs_type,
+                    vars_for_line,
+                    facts,
+                    peers.get((start, end)),
+                    (start, end) in destinations,
                 )
                 if (
-                    _inside_attribute_access(source, start, end)
+                    target_type is None
+                    or _inside_attribute_access(source, start, end)
                     or _inside_dict_key(source, start, end)
-                    or inside_convert_call(source, start)
+                    or _inside_any_convert_call(source, start)
                     or _inside_loop_declaration(source, start, end)
                     or _inside_range_header(source, start)
                     # VY111 preserves the signed amount expression, including its
                     # checked arithmetic and conversions, before choosing direction.
                     or _inside_shift_amount(source, start)
                     or _inside_type_subscript(source, start)
-                    or (
-                        name in constant_values
-                        and comparison_target is not None
-                        and not _integer_value_fits_type(
-                            constant_values[name], comparison_target
-                        )
-                    )
                     or _signed_comparison_target_type_at(source, start, name, vars_for_line)
                     is not None
                     or _signed_internal_call_arg_target_type(source, start, name, facts) is not None
@@ -162,25 +214,19 @@ def _mixed_signed_unsigned_arithmetic(
                     is not None
                     or _signed_subscript_key_target_type(source, start, name, vars_for_line, facts)
                     is not None
-                    or (
-                        comparison_target is None
-                        and not _signed_name_has_unsigned_context(
-                            rhs, match.start(), name, lhs_type, vars_for_line, facts
-                        )
-                    )
                 ):
                     continue
-                replacement = f"convert({name}, {comparison_target or 'uint256'})"
-                edits.append(TextEdit(start, end, replacement))
-                fixes.append(
-                    Fix(
-                        "VY052",
-                        line_no,
-                        "converted signed integer constant in uint256 arithmetic",
-                        name,
-                        replacement,
+                for edit in casts.cast(start, end, target_type):
+                    edits.append(edit)
+                    fixes.append(
+                        Fix(
+                            "VY052",
+                            line_no,
+                            "converted signed integer constant in uint256 arithmetic",
+                            source[edit.start : edit.end],
+                            edit.replacement,
+                        )
                     )
-                )
         unsigned_loop_names = sorted(
             (
                 name
@@ -215,7 +261,7 @@ def _mixed_signed_unsigned_arithmetic(
                     comparison_peer in constant_values
                     and comparison_peer in facts.global_vars
                     and _is_signed_integer_type(vars_for_line.get(comparison_peer))
-                    and _integer_value_fits_type(
+                    and integer_value_fits_type(
                         constant_values[comparison_peer], loop_type
                     )
                 ):
@@ -270,7 +316,7 @@ def _mixed_signed_unsigned_arithmetic(
             (
                 name
                 for name, type_name in vars_for_line.items()
-                if _is_unsigned_integer_type(type_name) and name in facts.global_vars
+                if _is_unsigned_integer_type(type_name) and name in facts.constant_types
             ),
             key=len,
             reverse=True,
@@ -279,6 +325,8 @@ def _mixed_signed_unsigned_arithmetic(
             for match in re.finditer(rf"\b{re.escape(name)}\b", rhs):
                 start = rhs_start + match.start()
                 end = start + len(name)
+                if destinations.get((start, end)):
+                    continue
                 call_target = _signed_external_call_arg_target_type(
                     source, start, name, facts, vars_for_line
                 )
@@ -307,7 +355,11 @@ def _mixed_signed_unsigned_arithmetic(
                     None
                     if _comparison_peer(comparison_expr, name) is not None
                     else _unsigned_name_signed_arithmetic_target_type(
-                        local_expr, name, lhs_type, vars_for_line, facts
+                        local_expr,
+                        name,
+                        destinations.get((start, end)),
+                        vars_for_line,
+                        facts,
                     )
                 )
                 division_target = _unsigned_name_signed_division_target_type(
@@ -321,17 +373,17 @@ def _mixed_signed_unsigned_arithmetic(
                 )
                 if literal is None and division_target is not None:
                     continue
-                replacement = literal or f"convert({name}, {target_type})"
-                edits.append(TextEdit(start, end, replacement))
-                fixes.append(
-                    Fix(
-                        "VY052",
-                        line_no,
-                        "converted unsigned integer constant in signed division",
-                        name,
-                        replacement,
+                for edit in casts.cast(start, end, target_type, literal=literal):
+                    edits.append(edit)
+                    fixes.append(
+                        Fix(
+                            "VY052",
+                            line_no,
+                            "converted unsigned integer constant in signed division",
+                            source[edit.start : edit.end],
+                            edit.replacement,
+                        )
                     )
-                )
         offset += len(raw_line)
     for match in re.finditer(r"\bconvert\s*\(", source):
         close = find_matching(source, match.end() - 1)
@@ -346,25 +398,11 @@ def _mixed_signed_unsigned_arithmetic(
             continue
         line_no = line_number(source, match.start())
         vars_for_line = facts.vars_at_line(line_no)
-        mixed_edits, mixed_fixes = _signed_convert_mixed_integer_casts(
-            source,
-            expr,
-            match.start(),
-            close + 1,
-            match.end() + expr_start,
-            target_type,
-            line_no,
-            vars_for_line,
-            facts,
-        )
-        edits.extend(mixed_edits)
-        fixes.extend(mixed_fixes)
         unsafe_edits, unsafe_fixes = _signed_convert_unsafe_literal_casts(
             source,
             expr,
             match.start(),
             close + 1,
-            match.end() + expr_start,
             target_type,
             line_no,
             vars_for_line,
@@ -372,13 +410,11 @@ def _mixed_signed_unsigned_arithmetic(
         )
         edits.extend(unsafe_edits)
         fixes.extend(unsafe_fixes)
-        if not _has_unsigned_context(expr, vars_for_line):
-            continue
         absolute_expr_start = match.end() + expr_start
         for name, type_name in sorted(
             vars_for_line.items(), key=lambda item: len(item[0]), reverse=True
         ):
-            if not (_is_signed_integer_type(type_name) and name in facts.global_vars):
+            if not (_is_signed_integer_type(type_name) and name in facts.constant_types):
                 continue
             for name_match in re.finditer(rf"\b{re.escape(name)}\b", expr):
                 start = absolute_expr_start + name_match.start()
@@ -389,28 +425,31 @@ def _mixed_signed_unsigned_arithmetic(
                     or _inside_type_subscript(source, start)
                 ):
                     continue
-                replacement = f"convert({name}, uint256)"
-                edits.append(TextEdit(start, end, replacement))
-                fixes.append(
-                    Fix(
-                        "VY052",
-                        line_no,
-                        "converted signed integer constant inside uint arithmetic before signed cast",
-                        name,
-                        replacement,
+                unsigned_type = peers[start, end].unsigned_type if (start, end) in peers else None
+                if unsigned_type is None:
+                    continue
+                for edit in casts.cast(start, end, unsigned_type):
+                    edits.append(edit)
+                    fixes.append(
+                        Fix(
+                            "VY052",
+                            line_no,
+                            "converted signed integer constant inside uint arithmetic before signed cast",
+                            source[edit.start : edit.end],
+                            edit.replacement,
+                        )
                     )
-                )
     mask = rule_context.code_mask
-    max_value_edits, max_value_fixes = _max_value_comparison_casts(source, facts, mask)
+    max_value_edits, max_value_fixes = _max_value_comparison_casts(source, facts, mask, casts)
     edits.extend(max_value_edits)
     fixes.extend(max_value_fixes)
     bitwise_max_value_edits, bitwise_max_value_fixes = _max_value_bitwise_casts(
-        source, facts, mask
+        source, facts, mask, casts
     )
     edits.extend(bitwise_max_value_edits)
     fixes.extend(bitwise_max_value_fixes)
     narrow_comparison_edits, narrow_comparison_fixes = (
-        _narrow_unsigned_comparison_arithmetic_casts(source, facts, mask)
+        _narrow_unsigned_comparison_arithmetic_casts(source, facts, peers, casts)
     )
     edits.extend(narrow_comparison_edits)
     fixes.extend(narrow_comparison_fixes)
@@ -472,7 +511,7 @@ def _mixed_signed_unsigned_arithmetic(
 
 
 def _max_value_comparison_casts(
-    source: str, facts: SourceFacts, mask: list[bool]
+    source: str, facts: SourceFacts, mask: list[bool], casts: ConstantCasts
 ) -> tuple[list[TextEdit], list[Fix]]:
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
@@ -493,23 +532,22 @@ def _max_value_comparison_casts(
             and left_type != right_type
         ):
             continue
-        before = match.group("right")
-        after = f"convert({before}, {left_type})"
-        edits.append(TextEdit(match.start("right"), match.end("right"), after))
-        fixes.append(
-            Fix(
-                "VY052",
-                line_number(source, match.start("right")),
-                "converted max_value comparison to unsigned peer type",
-                before,
-                after,
+        for edit in casts.cast(match.start("right"), match.end("right"), left_type):
+            edits.append(edit)
+            fixes.append(
+                Fix(
+                    "VY052",
+                    line_number(source, match.start("right")),
+                    "converted max_value comparison to unsigned peer type",
+                    source[edit.start : edit.end],
+                    edit.replacement,
+                )
             )
-        )
     return edits, fixes
 
 
 def _max_value_bitwise_casts(
-    source: str, facts: SourceFacts, mask: list[bool]
+    source: str, facts: SourceFacts, mask: list[bool], casts: ConstantCasts
 ) -> tuple[list[TextEdit], list[Fix]]:
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
@@ -542,18 +580,17 @@ def _max_value_bitwise_casts(
             max_type = normalize_type(match.group("max_type"))
             if not (_is_unsigned_integer_type(peer_type) and peer_type != max_type):
                 continue
-            before = match.group("max")
-            after = f"convert({before}, {peer_type})"
-            edits.append(TextEdit(match.start("max"), match.end("max"), after))
-            fixes.append(
-                Fix(
-                    "VY052",
-                    line_number(source, match.start("max")),
-                    "converted max_value bitwise operand to unsigned peer type",
-                    before,
-                    after,
+            for edit in casts.cast(match.start("max"), match.end("max"), peer_type):
+                edits.append(edit)
+                fixes.append(
+                    Fix(
+                        "VY052",
+                        line_number(source, match.start("max")),
+                        "converted max_value bitwise operand to unsigned peer type",
+                        source[edit.start : edit.end],
+                        edit.replacement,
+                    )
                 )
-            )
     return edits, fixes
 
 
@@ -635,7 +672,10 @@ def _expression_is_signed_integer(
 
 
 def _narrow_unsigned_comparison_arithmetic_casts(
-    source: str, facts: SourceFacts, mask: list[bool]
+    source: str,
+    facts: SourceFacts,
+    peers: dict[tuple[int, int], Peers],
+    casts: ConstantCasts,
 ) -> tuple[list[TextEdit], list[Fix]]:
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
@@ -671,25 +711,28 @@ def _narrow_unsigned_comparison_arithmetic_casts(
         if not re.search(r"[-+*/%]", target_expr):
             offset += len(raw_line)
             continue
-        for name, type_name in sorted(vars_for_line.items(), key=lambda item: len(item[0]), reverse=True):
+        for name, type_name in facts.constant_types.items():
             if not _is_narrow_unsigned_integer_type(type_name):
                 continue
             for name_match in re.finditer(rf"\b{re.escape(name)}\b", target_expr):
                 start = target_start + name_match.start()
                 end = target_start + name_match.end()
-                if inside_convert_call(source, start) or not span_is_code(mask, start, end):
+                if (start, end) not in peers or _inside_any_convert_call(source, start):
                     continue
-                replacement = f"convert({name}, {target_type})"
-                edits.append(TextEdit(start, end, replacement))
-                fixes.append(
-                    Fix(
-                        "VY052",
-                        line_no,
-                        "converted narrow unsigned comparison operand to peer type",
-                        name,
-                        replacement,
+                cast_type = peers[start, end].type_name or target_type
+                if cast_type == type_name:
+                    continue
+                for edit in casts.cast(start, end, cast_type):
+                    edits.append(edit)
+                    fixes.append(
+                        Fix(
+                            "VY052",
+                            line_no,
+                            "converted narrow unsigned comparison operand to peer type",
+                            source[edit.start : edit.end],
+                            edit.replacement,
+                        )
                     )
-                )
         offset += len(raw_line)
     return edits, fixes
 
@@ -763,60 +806,11 @@ def _is_unsigned_integer_expression(
     return all(_is_unsigned_integer_type(infer_expr_type(name, vars_for_line, facts)) for name in identifiers)
 
 
-def _signed_convert_mixed_integer_casts(
-    source: str,
-    expr: str,
-    convert_start: int,
-    convert_end: int,
-    expr_start: int,
-    target_type: str,
-    line_no: int,
-    vars_for_line: dict[str, str],
-    facts: SourceFacts,
-) -> tuple[list[TextEdit], list[Fix]]:
-    if not _expression_has_signed_integer(expr, vars_for_line, facts):
-        return [], []
-    replacements: list[tuple[int, int, str, str]] = []
-    for name, type_name in sorted(vars_for_line.items(), key=lambda item: len(item[0]), reverse=True):
-        if not _is_unsigned_integer_type(type_name):
-            continue
-        for match in re.finditer(rf"\b{re.escape(name)}\b", expr):
-            start = expr_start + match.start()
-            end = expr_start + match.end()
-            if _inside_nested_convert_call(source, start, expr_start - 1) or _inside_type_subscript(
-                source, start
-            ) or _unsigned_internal_call_arg_context(
-                source, start, facts
-            ) or _unsigned_external_call_arg_context(
-                source, start, name, facts, vars_for_line
-            ):
-                continue
-            replacement = f"convert({name}, {normalize_type(target_type)})"
-            replacements.append((match.start(), match.end(), name, replacement))
-    if not replacements:
-        return [], []
-    new_expr = expr
-    for start, end, _name, replacement in sorted(replacements, reverse=True):
-        new_expr = new_expr[:start] + replacement + new_expr[end:]
-    outer_replacement = f"({new_expr})" if re.search(r"[-+*/%<>=|&]", new_expr) else new_expr
-    fixes = [
-        Fix(
-            "VY052",
-            line_no,
-            "converted unsigned operand inside signed integer cast",
-            source[convert_start:convert_end],
-            outer_replacement,
-        )
-    ]
-    return [TextEdit(convert_start, convert_end, outer_replacement)], fixes
-
-
 def _signed_convert_unsafe_literal_casts(
     source: str,
     expr: str,
     convert_start: int,
     convert_end: int,
-    expr_start: int,
     target_type: str,
     line_no: int,
     vars_for_line: dict[str, str],
@@ -824,38 +818,34 @@ def _signed_convert_unsafe_literal_casts(
 ) -> tuple[list[TextEdit], list[Fix]]:
     if not _is_signed_integer_type(target_type):
         return [], []
-    replacements: list[tuple[int, int, str, str]] = []
-    for match in re.finditer(r"\bunsafe_(?:add|mul|sub)\s*\(", expr):
-        absolute_open = expr_start + match.end() - 1
-        if _inside_nested_convert_call(source, absolute_open, expr_start - 1):
-            continue
-        absolute_close = find_matching(source, absolute_open)
-        if absolute_close is None:
-            continue
-        relative_close = absolute_close - expr_start
-        if relative_close > len(expr):
-            continue
-        arg_spans = split_top_level_arg_spans(source[absolute_open + 1 : absolute_close])
-        if arg_spans is None or len(arg_spans) != 2:
-            continue
-        args = [(start, end, arg.strip()) for start, end, arg in arg_spans]
-        for index, (start, end, arg) in enumerate(args):
-            if not _nonnegative_integer_literal(arg):
-                continue
-            other_arg = args[1 - index][2]
-            other_type = infer_expr_type(other_arg, vars_for_line, facts)
-            if _is_unsigned_integer_type(other_type):
-                continue
-            if not _integer_expression_suggests_wide_type(other_arg):
-                continue
+    call = expr.strip()
+    match = re.match(r"unsafe_(?:add|mul|sub)\s*\(", call)
+    # The cast moves into the call, where another type could wrap at another width.
+    if (
+        match is None
+        or find_matching(call, match.end() - 1) != len(call) - 1
+        or not literal_call_fits_every_width(call)
+    ):
+        return [], []
+    arg_spans = split_top_level_arg_spans(call[match.end() : -1])
+    if arg_spans is None or len(arg_spans) != 2:
+        return [], []
+    args_start = expr.index(call) + match.end()
+    args = [(start, end, arg.strip()) for start, end, arg in arg_spans]
+    replacements: list[tuple[int, int, str]] = []
+    for index, (start, end, arg) in enumerate(args):
+        other_arg = args[1 - index][2]
+        if (
+            _nonnegative_integer_literal(arg)
+            and not _is_unsigned_integer_type(infer_expr_type(other_arg, vars_for_line, facts))
+            and _integer_expression_suggests_wide_type(other_arg)
+        ):
             replacement = f"convert({arg}, {normalize_type(target_type)})"
-            absolute_start = absolute_open + 1 + start
-            absolute_end = absolute_open + 1 + end
-            replacements.append((absolute_start - expr_start, absolute_end - expr_start, arg, replacement))
+            replacements.append((args_start + start, args_start + end, replacement))
     if not replacements:
         return [], []
     new_expr = expr
-    for start, end, _arg, replacement in sorted(replacements, reverse=True):
+    for start, end, replacement in sorted(replacements, reverse=True):
         new_expr = new_expr[:start] + replacement + new_expr[end:]
     fixes = [
         Fix(
@@ -965,27 +955,19 @@ def _signed_return_unsigned_unsafe_shift_casts(
     return edits, fixes
 
 
-def _expression_has_signed_integer(
-    expr: str, vars_for_line: dict[str, str], facts: SourceFacts
-) -> bool:
-    for name in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", expr):
-        if name not in facts.global_vars and _is_signed_integer_type(
-            infer_expr_type(name, vars_for_line, facts)
-        ):
-            return True
-    return False
-
-
-def _signed_name_has_unsigned_context(
+def _unsigned_context_type(
     source: str,
     index: int,
     name: str,
     lhs_type: str | None,
     vars_for_line: dict[str, str],
     facts: SourceFacts,
-) -> bool:
+    peers: Peers | None,
+    has_destination: bool,
+) -> str | None:
+    """Return the unsigned type that a signed name must have where it stands."""
     if _is_signed_integer_type(lhs_type):
-        return False
+        return None
     peer = _comparison_peer(_local_expression(source, index), name)
     if (
         peer is not None
@@ -993,14 +975,18 @@ def _signed_name_has_unsigned_context(
         and peer in facts.global_vars
         and _is_unsigned_integer_type(vars_for_line.get(peer))
     ):
-        return False
-    if _is_unsigned_integer_type(lhs_type):
-        return True
+        return None
     if _inside_array_subscript(source, index, vars_for_line):
-        return True
-    return _has_unsigned_context(
-        _local_expression(source, index), vars_for_line
-    ) or _enclosing_argument_has_unsigned_context(source, index, vars_for_line)
+        return "uint256"
+    if name in facts.constant_types and (peers or not has_destination):
+        return peers.unsigned_type if peers else None
+    if (
+        _is_unsigned_integer_type(lhs_type)
+        or _has_unsigned_context(_local_expression(source, index), vars_for_line)
+        or _enclosing_argument_has_unsigned_context(source, index, vars_for_line)
+    ):
+        return "uint256"
+    return None
 
 
 def _has_unsigned_context(line: str, vars_for_line: dict[str, str]) -> bool:
@@ -1079,19 +1065,9 @@ def _signed_division_unsigned_constant_literal(
     if "/" not in expr:
         return None
     value = constant_values.get(name)
-    if value is None or not _integer_value_fits_type(value, target_type):
+    if value is None or not integer_value_fits_type(value, target_type):
         return None
     return str(value)
-
-
-def _integer_value_fits_type(value: int, type_name: str) -> bool:
-    match = re.fullmatch(r"(u?)int(\d+)", normalize_type(type_name))
-    if match is None:
-        return False
-    bits = int(match.group(2))
-    if match.group(1):
-        return 0 <= value < 2**bits
-    return -(2 ** (bits - 1)) <= value < 2 ** (bits - 1)
 
 
 def _is_narrow_unsigned_integer_type(type_name: str | None) -> bool:
@@ -1556,6 +1532,32 @@ def _inside_dict_key(source: str, start: int, end: int) -> bool:
 
 
 
+def _constant_unsafe_arithmetic(
+    rule_context: RuleContext,
+) -> tuple[str, list[Fix], list[Diagnostic]]:
+    source = rule_context.source
+    values = integer_constant_values(source, rule_context.compiler_facts.ast)
+    diagnostics = [
+        Diagnostic(
+            "VYD027",
+            line_number(source, position),
+            "nothing here fixes the width this unsafe_* call wraps at; the target can choose "
+            "another one than the source compiler did, which can change the result",
+            "error",
+        )
+        for position in sorted(set(changed_unsafe_widths(rule_context, values)))
+    ]
+    return source, [], diagnostics
+
+
+# Before loop counters get a type, which the source compiler chose from their use.
+UNSAFE_WIDTH_RULES = (
+    Rule(
+        "constant_unsafe_arithmetic",
+        runner=_constant_unsafe_arithmetic,
+        changes=(crossing("VYD027", (0, 4, 0)),),
+    ),
+)
 RULES = (
     Rule(
         "mixed_signed_unsigned_arithmetic",

@@ -1,5 +1,42 @@
 # Changelog
 
+## Unreleased
+
+- Cast only constants next to an integer of another type in comparisons, never a
+  variable (`VY052`), which could drop an overflow revert.
+  `1 <= (small * WIDE)` with a `uint8` variable is now left for the target
+  compiler to refuse. A constant with nothing of another type beside it is no
+  longer cast either, as in `small + ONE <= 255`.
+- Cast an operand made only of constants as a whole (`VY052`), as in
+  `x *= convert(A - B + C, uint256)`. Casting each name could revert where the old
+  compiler had folded the operand to a valid number. When no cast keeps that
+  number, the operand is left for the target compiler to refuse.
+- No longer take a constant's type from the test of a conditional, the amount of a
+  shift, or what a comparison is assigned to (`VY052`).
+  Cast a signed constant to the unsigned type beside it, not always to `uint256`.
+- Cast a constant to the type of where its value goes when one is signed and the other
+  isn't (`VY052`): a variable, a parameter, a struct field, an element of a list or
+  the caller. In `x: int256 = ((ONE + 7) << s) - 100` with a `uint256` `ONE`, the
+  whole value was converted instead, which could revert or change the result.
+- Read shifts of constants by a constant amount (`VY052`), and cast the amount apart
+  from the shifted value.
+- Outside array indexes, no longer cast a constant inside an `unsafe_*` call
+  (`VY052`), which changed the width it wraps at.
+- Report an error for an `unsafe_*` call whose operands don't fix its type, such as
+  constants the old compiler folded and unannotated loop counters, when the target
+  could wrap it at another width (`VYD027`), as in `unsafe_add(SMALL + 0, 50)`.
+  Number literals inside such a call are cast only if its result can't wrap.
+- Count an element at a fixed index of a constant list as the number that old
+  compilers folded it into (`VY052`), as in `SMALL * LIST[0]`. It is never cast.
+- An error-severity diagnostic in a migrated file now blocks `--write` and closure
+  output, with exit code `5`. With `--check`, that is `5` instead of `1` when the
+  file would also change.
+- Leave `convert(...)` to a signed type as written when its argument mixes signed
+  and unsigned names (`VY052`). Casting the names inside it could drop an overflow
+  revert.
+- Know the type of a constant declared with a space, as in `constant (uint256)`, when
+  casting in statements (`VY052`) and checking `unsafe_*` calls (`VYD027`).
+
 ## 0.11.0 - 2026-11-18
 
 - JSON report schema `7` moves declared sources and resolved packages into

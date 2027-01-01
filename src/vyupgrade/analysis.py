@@ -31,7 +31,7 @@ DEF_RE = re.compile(
 INTERFACE_RE = re.compile(r"^interface\s+([A-Za-z_][A-Za-z0-9_]*)(?:\([^)]*\))?[ \t]*:\s*$")
 STRUCT_RE = re.compile(r"^struct\s+([A-Za-z_][A-Za-z0-9_]*):\s*$")
 FLAG_RE = re.compile(r"^(?:enum|flag)\s+([A-Za-z_][A-Za-z0-9_]*):\s*$")
-TYPE_WRAPPER_RE = re.compile(r"(?:public|constant|immutable)\((.+)\)$")
+TYPE_WRAPPER_RE = re.compile(r"(?:public|constant|immutable)\s*\((.+)\)$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,21 +83,31 @@ class SourceFacts:
     _source: str = field(default="", repr=False, compare=False)
 
     @cached_property
-    def module_integer_constants(self) -> dict[str, int]:
+    def constant_types(self) -> dict[str, str]:
+        """The declared type of each integer constant of the module."""
+        types = {}
+        for name, declared in self.global_vars.items():
+            match = re.fullmatch(r"(?:public\s*\(\s*)?constant\s*\(\s*(\w+)[\s)]*", declared)
+            if match is not None and is_integer_type(match[1]):
+                types[name] = match[1]
         # In valid source, locals cannot shadow a module constant. Rule-only
         # clients can supply invalid source, so reject any ambiguous binding.
-        values = {
-            name: value for name, value in integer_constant_values(self._source).items()
-            if is_integer_type(self.storage_vars.get(name))
-        }
         seen = set()
         for head in self._bindings_by_line.values():
             binding = head
             while binding is not None and id(binding) not in seen:
                 seen.add(id(binding))
-                values.pop(binding.name, None)
+                types.pop(binding.name, None)
                 binding = binding.outer
-        return values
+        return types
+
+    @cached_property
+    def module_integer_constants(self) -> dict[str, int]:
+        return {
+            name: value
+            for name, value in integer_constant_values(self._source).items()
+            if name in self.constant_types
+        }
 
     def _visible_bindings(self, line_number: int) -> Iterator[_Binding]:
         head = self._bindings_by_line.get(line_number)
@@ -107,6 +117,9 @@ class SourceFacts:
                 seen.add(head.name)
                 yield head
             head = head.outer
+
+    def local_names_at_line(self, line_number: int) -> set[str]:
+        return {binding.name for binding in self._visible_bindings(line_number)}
 
     def vars_at_line(
         self, line_number: int, inferred_loop_types: dict[int, str] | None = None

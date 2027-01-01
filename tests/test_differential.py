@@ -31,12 +31,16 @@ def _deploy(path: Path, source: str, version: str) -> tuple[EthereumTester, str,
     return vm, sender, receipt["contract_address"]
 
 
-def _migration_pair(tmp_path: Path, source: str):
-    path = tmp_path / "entry.vy"
+def _migrate(path: Path, source: str):
     path.write_text(source, encoding="utf-8")
     config = Config(paths=(path,), target_version="0.4.3")
     batch = engine.prepare_migrations([engine.bounded_migration_request(path, source, config)], config)
-    decision = engine.validate_migrations(batch, config)
+    return batch, engine.validate_migrations(batch, config)
+
+
+def _migration_pair(tmp_path: Path, source: str):
+    path = tmp_path / "entry.vy"
+    batch, decision = _migrate(path, source)
     assert decision.status == "passed", batch.reports
     target = batch.files[0].rewrite.source
     return _deploy(path, source, batch.files[0].source_compiler), _deploy(path, target, "0.4.3")
@@ -112,6 +116,162 @@ def step(x: int128) -> int128:
         assert states[0] == states[1]
         assert states[0][0] == int(value != 0)
     assert _call(original, "counter()") == 3
+
+
+def test_constant_operands_keep_the_values_the_source_compiler_folded(tmp_path):
+    deployments = _migration_pair(tmp_path, """# @version 0.3.10
+Q: constant(int256) = 7
+W: constant(int256) = 2
+N: constant(int256) = 3
+A: constant(uint8) = 130
+B: constant(uint8) = 100
+C: constant(int8) = 100
+WIDE: constant(uint256[2]) = [100, 2]
+NARROW: constant(uint8[2]) = [100, 2]
+WIDE_ONE: constant(uint256) = 1
+
+@external
+def below_zero(total: uint256) -> uint256:
+    x: uint256 = total
+    x *= (W - max(N, 3)) + max(Q, W)
+    return x
+
+@external
+def too_wide(y: int8) -> int8:
+    x: int8 = A / B + y
+    return x
+
+@external
+def converted_maximum(y: uint256, n: uint8) -> bool:
+    return y >= convert(max(n, B), uint256) + 1
+
+@external
+def wrapped(y: uint256) -> bool:
+    return y >= as_wei_value(unsafe_sub(B, 101), "wei") + 1
+
+@external
+def wrapped_if_positive(n: int256, z: uint8) -> int256:
+    return convert(unsafe_sub(B, 101) if n > 0 else z, int256)
+
+@external
+def squared_if_positive(n: int256, z: uint8) -> int256:
+    return convert(z * z if n > 0 else z, int256)
+
+@external
+def wrapped_literals() -> int256:
+    return convert(unsafe_add(100 + 0, 50), int256)
+
+@external
+def beside_a_literal(n: uint8) -> bool:
+    return n + B <= 255
+
+@external
+def folded_if_positive(n: uint8) -> int256:
+    return convert((C - 101 + 2 if n > 0 else 0) + 127, int256)
+
+@external
+def signed_beside_uint128(n: uint128, total: uint128) -> uint128:
+    x: uint128 = total
+    x += N + 1
+    return (Q + 1 if total > 5 else 3) * n + x
+
+@external
+def beside_an_element(total: uint256) -> bool:
+    return total > N * WIDE[0]
+
+@external
+def wrapped_element() -> int256:
+    return convert(unsafe_sub(NARROW[1], 3), int256)
+
+@external
+def shifted(s: uint256) -> int256:
+    x: int256 = ((WIDE_ONE + 7) << s) - 100
+    return x
+
+@external
+def shifted_numbers(s: uint256) -> int256:
+    x: int256 = ((1 << s) - 9) / 3
+    return x
+
+@external
+def picked(s: uint256) -> int256:
+    x: int256 = [WIDE_ONE + 6, 3][s % 2] - 10
+    return x
+
+@internal
+def whole(x: uint256) -> uint256:
+    return x
+
+@external
+def passed(n: uint256) -> uint256:
+    return self.whole(Q + 1) + n
+
+@external
+def returned(s: uint256) -> uint256:
+    return ((Q + 1) << s) - 100
+""")
+    for signature, arguments, expected in [
+        ("below_zero(uint256)", (5,), 30),
+        ("below_zero(uint256)", (2**255,), "revert"),
+        ("too_wide(int8)", (126,), 127),
+        ("too_wide(int8)", (127,), "revert"),
+        ("converted_maximum(uint256,uint8)", (101, 7), 1),
+        ("converted_maximum(uint256,uint8)", (255, 255), 0),
+        ("wrapped(uint256)", (255,), 0),
+        ("wrapped(uint256)", (256,), 1),
+        ("wrapped_if_positive(int256,uint8)", (1, 7), 255),
+        ("squared_if_positive(int256,uint8)", (1, 15), 225),
+        ("squared_if_positive(int256,uint8)", (1, 16), "revert"),
+        ("wrapped_literals()", (), 2**256 - 106),
+        ("beside_a_literal(uint8)", (155,), 1),
+        ("beside_a_literal(uint8)", (156,), "revert"),
+        ("folded_if_positive(uint8)", (0,), 127),
+        ("folded_if_positive(uint8)", (1,), "revert"),
+        ("signed_beside_uint128(uint128,uint128)", (10, 6), 90),
+        ("signed_beside_uint128(uint128,uint128)", (2**125, 6), "revert"),
+        ("beside_an_element(uint256)", (300,), 0),
+        ("beside_an_element(uint256)", (301,), 1),
+        ("wrapped_element()", (), 255),
+        ("shifted(uint256)", (1,), 2**256 - 84),
+        ("shifted(uint256)", (4,), 28),
+        ("shifted_numbers(uint256)", (1,), 2**256 - 2),
+        ("picked(uint256)", (0,), 2**256 - 3),
+        ("picked(uint256)", (1,), 2**256 - 7),
+        ("passed(uint256)", (1,), 9),
+        ("passed(uint256)", (2**256 - 1,), "revert"),
+        ("returned(uint256)", (4,), 28),
+        ("returned(uint256)", (1,), "revert"),
+    ]:
+        assert [_outcome(d, signature, *arguments) for d in deployments] == [expected] * 2
+
+
+@pytest.mark.parametrize(
+    ("version", "line", "blockers"),
+    [
+        # A cast of the variable would lose its overflow check.
+        ("0.3.1", "return 1 <= (n * Q)", ["target_compile_failed"]),
+        # The source compiler folded this to 300, which a uint8 can't hold.
+        ("0.3.10", "return N * L[0] > 5", ["target_compile_failed"]),
+        # The source compiler picked int8 here, and the target uint8. The error blocks it.
+        ("0.3.10", "return unsafe_add([[B + 0, 50], [1, 2]][0][n % 2], 50) < 0", []),
+        # The source compiler folded ~Q to -8, and the target takes it for a uint256.
+        ("0.3.7", "return max(~Q, convert(n, int256)) > 0", ["target_compile_failed"]),
+    ],
+)
+def test_constants_without_a_safe_cast_are_not_migrated(tmp_path, version, line, blockers):
+    _batch, decision = _migrate(tmp_path / "entry.vy", f"""# @version {version}
+Q: constant(uint256) = 7
+N: constant(int128) = 3
+B: constant(uint8) = 100
+L: constant(uint8[2]) = [100, 2]
+
+@external
+def f(n: uint8) -> bool:
+    {line}
+""")
+
+    assert decision.status == "blocked"
+    assert [issue.code for issue in decision.blockers] == blockers
 
 
 def _legacy_shift(x: int, n: int) -> int:

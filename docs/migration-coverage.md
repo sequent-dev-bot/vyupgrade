@@ -232,7 +232,19 @@ modern Python interpreter.
 - Signed constants in unsigned arithmetic: `VY052` converts known signed global
   constants, such as old `N_COINS: constant(int128)` values, inside `uint256`
   arithmetic expressions. It also casts signed operands of `unsafe_sub(...)`
-  when the call is used as an unsigned array index.
+  when the call is used as an unsigned array index. A constant whose value goes to a
+  variable, a parameter, a struct field, an element of a list or the caller is cast to
+  that type when one is signed and the other isn't.
+  Outside array indexes, an operand made only of constants is cast as a whole. An
+  element at a fixed index of a constant list counts as a constant, but is not cast
+  itself. Nothing is cast beside an element of a list literal at a variable index.
+  Variables next to a wider constant and constants inside `unsafe_*` calls are not
+  cast. An operand that the rule doesn't find, such as `A + B` in `wide *= A + B`
+  with unsigned constants, is left for the target compiler to refuse.
+- Constant operands of `unsafe_*` calls: old compilers folded them before choosing
+  the width the call wraps at, and modern ones use the declared types and the
+  numbers as written. `VYD027` reports an error when that could change the result,
+  and nothing is written.
 - Dynamic `Bytes[N]` declarations and call arguments initialized from hex byte
   literals: `VY053` rewrites the literal to a byte string form accepted by
   modern Vyper.

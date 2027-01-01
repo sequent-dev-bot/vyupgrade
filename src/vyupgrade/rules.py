@@ -40,7 +40,10 @@ from .rule_groups.numeric_constants import (
 from .rule_groups.numeric_context_casts import RULES as NUMERIC_CONTEXT_CAST_RULES
 from .rule_groups.numeric_operators import RULES as NUMERIC_OPERATOR_RULES
 from .rule_groups.numeric_ranges import RULES as NUMERIC_RANGE_RULES
-from .rule_groups.numeric_signedness import RULES as NUMERIC_SIGNEDNESS_RULES
+from .rule_groups.numeric_signedness import (
+    RULES as NUMERIC_SIGNEDNESS_RULES,
+    UNSAFE_WIDTH_RULES as NUMERIC_UNSAFE_WIDTH_RULES,
+)
 from .rule_registry import (
     Rule,
     RuleRunner,
@@ -129,6 +132,7 @@ RULES = (
     *LEGACY_POST_INTERFACE_RULES,
     *LEGACY_DIAGNOSTIC_RULES,
     *LEGACY_POST_DIAGNOSTIC_RULES,
+    *NUMERIC_UNSAFE_WIDTH_RULES,
     *LEGACY_BUILTIN_RULES,
     *COMPARISON_RULES,
     *LEGACY_POST_COMPARISON_RULES,

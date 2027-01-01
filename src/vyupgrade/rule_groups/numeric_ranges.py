@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import re
 from dataclasses import dataclass
 
@@ -26,6 +27,7 @@ from ..source import (
     split_top_level_args,
     span_is_code,
 )
+from .operand_kinds import ModuleConstants, OperandKind, Scope, folded_steps
 from .numeric_types import (
     is_signed_integer_type as _is_signed_integer_type,
     is_unsigned_integer_type as _is_unsigned_integer_type,
@@ -214,6 +216,9 @@ def _integer_assignment_casts(
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
     mask = rule_context.code_mask
+    constants = ModuleConstants.of(
+        rule_context, integer_constant_values(source, rule_context.compiler_facts.ast)
+    )
     pattern = re.compile(
         r"^(?P<indent>[ \t]*)(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?P<annotation>\s*:\s*[^=\n#]+)?\s*=\s*(?P<value>[^\n#]+)(?P<comment>[ \t]*(?:#.*)?)$",
         re.MULTILINE,
@@ -239,6 +244,12 @@ def _integer_assignment_casts(
             value, vars_for_line
         ):
             continue
+        scope = Scope.at_line(rule_context, line_number(source, match.start()), constants)
+        node = scope.parsed(value)
+        # With no operand that has a type, the source compiler used the expected one throughout.
+        # It also folded `~` to a negative number, which no unsigned type can hold.
+        if node and (scope.kind(node) is OperandKind.UNKNOWN or _inverts_bits(node)):
+            continue
         before = match.group(0)
         annotation = (match.group("annotation") or "").rstrip()
         after = (
@@ -256,6 +267,13 @@ def _integer_assignment_casts(
             )
         )
     return apply_edits(source, edits), fixes, []
+
+
+def _inverts_bits(node: ast.expr) -> bool:
+    return any(
+        isinstance(step, ast.UnaryOp) and isinstance(step.op, ast.Invert)
+        for step in folded_steps(node)
+    )
 
 
 def _unsigned_integer_expression(expr: str, vars_for_line: dict[str, str]) -> bool:

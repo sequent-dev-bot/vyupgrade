@@ -2172,6 +2172,85 @@ def test_closure_output_blocked_when_validation_blocks(
     assert closure_report["output_error"] is None
 
 
+CHANGED_WIDTH = """# @version 0.3.10
+SMALL: constant(uint8) = 100
+
+@external
+def f() -> int256:
+    return convert(unsafe_add(SMALL + 0, 50), int256)
+"""
+
+
+def test_error_diagnostic_blocks_the_write(tmp_path: Path, passing_compiler) -> None:
+    contract = tmp_path / "main.vy"
+    contract.write_text(CHANGED_WIDTH)
+    other = tmp_path / "other.vy"
+    other.write_text("# @version 0.3.10\nx: uint256\n")
+    originals = contract.read_bytes(), other.read_bytes()
+    report = tmp_path / "report.json"
+
+    for _ in range(2):
+        code = main([str(contract), str(other), "--write", "--report-json", str(report)])
+
+        assert code == 5
+        assert (contract.read_bytes(), other.read_bytes()) == originals
+        data = json.loads(report.read_text())
+        assert data["wrote_changes"] is False
+        assert data["validation_decision"] == {
+            "status": "blocked", "write_allowed": False, "blockers": [], "waivers": []
+        }
+        assert "VYD027" in {item["rule"] for item in data["files"][0]["diagnostics"]}
+
+
+def test_error_diagnostic_comes_before_the_changes_that_check_reports(
+    tmp_path: Path, passing_compiler
+) -> None:
+    contract = tmp_path / "main.vy"
+    contract.write_text(CHANGED_WIDTH.replace("SMALL + 0, 50", "SMALL + 0, 20"))
+    assert main([str(contract), "--check"]) == 1
+
+    contract.write_text(CHANGED_WIDTH)
+    assert main([str(contract), "--check"]) == 5
+
+
+def test_failed_validation_comes_before_an_error_diagnostic(
+    tmp_path: Path, failing_target_compiler
+) -> None:
+    contract = tmp_path / "main.vy"
+    contract.write_text(CHANGED_WIDTH)
+    assert main([str(contract), "--check"]) == 2
+
+
+@pytest.mark.parametrize("in_dependency", [False, True])
+def test_error_diagnostic_blocks_the_closure_output(
+    tmp_path: Path, passing_compiler, in_dependency: bool
+) -> None:
+    project, dependency, search_path, _json_dependency = _write_dependency_cli_fixture(tmp_path)
+    project.write_text("# @version 0.3.10\nfrom depkg import mod\n")
+    (dependency if in_dependency else project).write_text(
+        CHANGED_WIDTH.replace("\n", "\nfrom depkg import mod\n" if not in_dependency else "\n", 1)
+    )
+    originals = project.read_bytes(), dependency.read_bytes()
+    output = tmp_path / "output"
+
+    for write in ([], ["--write"]):
+        code = main(
+            [
+                str(project),
+                *write,
+                "--include-dependencies",
+                "--compiler-search-paths",
+                str(search_path),
+                "--closure-output",
+                str(output),
+            ]
+        )
+
+        assert code == 5
+        assert (project.read_bytes(), dependency.read_bytes()) == originals
+        assert not output.exists()
+
+
 @pytest.mark.parametrize(
     ("source", "target_version", "diagnostic"),
     [

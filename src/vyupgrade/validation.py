@@ -33,7 +33,7 @@ def decide_run_validation(
 
     blockers = tuple(issue for decision in decisions for issue in decision.blockers)
     waivers = tuple(issue for decision in decisions for issue in decision.waivers)
-    if blockers:
+    if any(decision.status == "blocked" for decision in decisions):
         return ValidationDecision("blocked", False, blockers, waivers)
     if waivers:
         return ValidationDecision("waived", True, (), waivers)
@@ -88,7 +88,7 @@ def _decide_consumer_root_validation(
     report.storage_layout_diff.clear()
 
     decisions = tuple(consumer.validation_decision for consumer in consumers)
-    if any(decision.status == "blocked" for decision in decisions):
+    if _has_error(report) or any(decision.status == "blocked" for decision in decisions):
         return ValidationDecision("blocked", False)
     if any(decision.status == "waived" for decision in decisions):
         return ValidationDecision("waived", True)
@@ -134,7 +134,7 @@ def decide_file_validation(report: FileReport, config: Config) -> ValidationDeci
     # Interfaces have no deployable source artifacts to compare. Their safety
     # boundary is successful target compilation through an import harness.
     if report.path.suffix == ".vyi":
-        return _decision(blockers, waivers)
+        return _decision(report, blockers, waivers)
 
     source_validated = report.source_compile in {"passed", "degraded"}
     if not source_validated:
@@ -203,12 +203,15 @@ def decide_file_validation(report: FileReport, config: Config) -> ValidationDeci
             waiver="--allow-unvalidated-source",
         )
 
-    return _decision(blockers, waivers)
+    return _decision(report, blockers, waivers)
 
 
 def validation_exit_code(decision: ValidationDecision) -> int | None:
     if decision.status != "blocked":
         return None
+    if not decision.blockers:
+        # An error-severity diagnostic is its own explanation.
+        return 5
     codes = {issue.code for issue in decision.blockers}
     if codes & {"target_compile_failed", "target_artifacts_unavailable"}:
         return 2
@@ -222,10 +225,14 @@ def validation_exit_code(decision: ValidationDecision) -> int | None:
     return 7
 
 
+def _has_error(report: FileReport) -> bool:
+    return any(diagnostic.severity == "error" for diagnostic in report.diagnostics)
+
+
 def _decision(
-    blockers: list[ValidationIssue], waivers: list[ValidationIssue]
+    report: FileReport, blockers: list[ValidationIssue], waivers: list[ValidationIssue]
 ) -> ValidationDecision:
-    if blockers:
+    if blockers or _has_error(report):
         return ValidationDecision("blocked", False, tuple(blockers), tuple(waivers))
     if waivers:
         return ValidationDecision("waived", True, (), tuple(waivers))
