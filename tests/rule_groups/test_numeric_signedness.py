@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from vyupgrade.rules import apply_rules
 
 
@@ -850,7 +852,7 @@ def f(pool: address, amount: uint256, i: uint256) -> uint256:
     ) in result.source
 
 
-def test_signed_cast_removed_from_unsigned_subscript_arithmetic(config) -> None:
+def test_signed_cast_kept_in_signed_index_arithmetic(config) -> None:
     source = """# @version 0.2.16
 MAX_COIN: constant(uint256) = 1
 BASE_N_COINS: constant(uint256) = 2
@@ -863,10 +865,10 @@ def f(i: int128) -> address:
 
     result = apply_rules(source, config())
 
-    assert "base_coins[convert(i, uint256) - MAX_COIN]" in result.source
+    assert "base_coins[i - convert(MAX_COIN, int128)]" in result.source
 
 
-def test_signed_literal_cast_removed_from_unsigned_subscript_arithmetic(config) -> None:
+def test_signed_literal_cast_kept_in_signed_index_arithmetic(config) -> None:
     source = """# @version 0.2.16
 MAX_DISCOUNTS: constant(int8) = 10
 
@@ -883,10 +885,10 @@ def f():
 
     result = apply_rules(source, config())
 
-    assert "self.discounts[convert(i, uint256) - 1]" in result.source
+    assert "self.discounts[i - convert(1, int8)]" in result.source
 
 
-def test_unsigned_expression_cast_removed_from_unsigned_subscript_arithmetic(config) -> None:
+def test_signed_expression_cast_kept_in_signed_index_arithmetic(config) -> None:
     source = """# @version 0.3.10
 META_N_COINS: constant(uint256) = 2
 MAX_COINS: constant(uint256) = 8
@@ -899,7 +901,7 @@ def f(i: int128) -> address:
 
     result = apply_rules(source, config())
 
-    assert "base_coins[convert(i, uint256) - (META_N_COINS - 1)]" in result.source
+    assert "base_coins[i - convert(META_N_COINS - 1, int128)]" in result.source
 
 
 def test_signed_constant_casted_in_unsigned_subscript_arithmetic(config) -> None:
@@ -1145,7 +1147,7 @@ def f(amounts: uint256[N_COINS], deposit: bool):
     assert "for k: uint256 in range(convert(N_COINS, uint256)-1, bound=2):" in result.source
 
 
-def test_unsafe_sub_array_index_operands_cast_to_unsigned_context(config) -> None:
+def test_signed_unsafe_sub_array_index_stays_signed(config) -> None:
     source = """# @version 0.3.10
 MAX_TICKS: constant(int256) = 5
 MAX_TICKS_UINT: constant(uint256) = 5
@@ -1164,7 +1166,7 @@ def f(n_diff: int256) -> uint256:
 
     result = apply_rules(source, config())
 
-    assert "out.ticks_in[unsafe_sub(convert(n_diff, uint256), convert(k, uint256))]" in result.source
+    assert "out.ticks_in[unsafe_sub(n_diff, k)]" in result.source
 
 
 def test_signed_loop_type_is_not_overwritten_by_later_loop_same_name(config) -> None:
@@ -1247,3 +1249,64 @@ def f(x: int256) -> int256:
 
     assert "for i: uint256 in range(1, 50):" in result.source
     assert "term //= (convert(i, int256) + 1)" in result.source
+
+
+@pytest.mark.parametrize(
+    ("index", "expected"),
+    [
+        ("n + N", "n + N"),
+        ("n + Q / W", "n + (-7) // 2"),
+        ("n - Q", "n - (-7)"),
+        ("n + U", "n + 2"),
+        ("u + N", "u + convert(N, uint256)"),
+        ("max(n, W) + N", "max(n, 2) + N"),
+        ("(n + W) if u > N else (n + U)", "(n + 2) if u > convert(N, uint256) else (n + 2)"),
+        ("convert(u + N, int128) + n", "convert(u + convert(N, uint256), int128) + n"),
+        ("i + N", "convert(i, uint256) + convert(N, uint256)"),
+    ],
+)
+def test_array_index_constants_take_the_type_of_the_declared_operand(
+    config, index, expected
+) -> None:
+    source = f"""# @version 0.3.10
+Q: constant(int256) = -7
+W: constant(int256) = 2
+N: constant(int128) = 3
+U: constant(uint256) = 2
+
+@external
+def f(n: int128, u: uint256, xs: uint256[8]) -> uint256:
+    total: uint256 = 0
+    for i in range(N):
+        total += xs[{index}]
+    return total
+"""
+
+    assert f"total += xs[{expected}]" in apply_rules(source, config()).source
+
+
+def test_unsigned_mapping_key_types_its_operands(config) -> None:
+    source = """# @version 0.3.10
+N: constant(int128) = 3
+balances: HashMap[uint256, uint256]
+
+@external
+def f(u: uint256) -> uint256:
+    return self.balances[u + N]
+"""
+
+    result = apply_rules(source, config())
+
+    assert "self.balances[u + convert(N, uint256)]" in result.source
+
+
+def test_signed_conversion_leaves_the_array_index_inside_it_unsigned(config) -> None:
+    source = """# @version 0.3.10
+@external
+def f(u: uint256, xs: int256[8]) -> int128:
+    return convert(xs[u - 1] + 1, int128)
+"""
+
+    result = apply_rules(source, config())
+
+    assert "return convert(xs[u - 1] + 1, int128)" in result.source

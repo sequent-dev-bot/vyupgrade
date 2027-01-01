@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Keep a signed array index signed (`VY052`). Targets from Vyper `0.4.0` accept
+  any integer type there, but each signed operand was cast to `uint256`, so
+  `xs[n + 3]` reverted whenever `n` was negative. Constants of another type now
+  take the type of the variables beside them.
+
 ## 0.11.0 - 2026-11-18
 
 - JSON report schema `7` moves declared sources and resolved packages into

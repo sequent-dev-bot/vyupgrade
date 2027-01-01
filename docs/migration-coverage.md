@@ -231,8 +231,9 @@ modern Python interpreter.
   complex indexed operands once, including in short-circuit expressions.
 - Signed constants in unsigned arithmetic: `VY052` converts known signed global
   constants, such as old `N_COINS: constant(int128)` values, inside `uint256`
-  arithmetic expressions. It also casts signed operands of `unsafe_sub(...)`
-  when the call is used as an unsigned array index.
+  arithmetic expressions. An array index may have any integer type, so there it
+  only gives constants the type of the declared operands beside them, and a
+  signed index stays signed.
 - Dynamic `Bytes[N]` declarations and call arguments initialized from hex byte
   literals: `VY053` rewrites the literal to a byte string form accepted by
   modern Vyper.

@@ -143,6 +143,71 @@ def is_zero(pair: (uint256, int256)) -> bool:
             assert _outcome(deployment, "is_zero((uint256,int256))", 4, member) == expected
 
 
+_SIGNED_INDEXES = (
+    "n",
+    "n + 3",
+    "n + N",
+    "N + n - 1",
+    "N - n",
+    "n * 2 + 6",
+    "n + Q / W + 4",
+    "n + (-7) / 2 + 4",
+    "n + (-7) % 2 + 1",
+    "n - (-7) / 2 - 3",
+    "n + 2 ** 3 - 8",
+    "-(-7) - n",
+    "n + ((-7) + 7) * 200",
+    "max(n, 0) + N",
+    "unsafe_sub(n, N) + 4",
+    "(n + 3) if n < 2 else (n + 4)",
+)
+
+
+@pytest.mark.parametrize("array", ["uint256[8]", "DynArray[uint256, 8]"])
+def test_signed_index_arithmetic_keeps_negative_terms(tmp_path, array):
+    getters = "".join(f"""
+@external
+@view
+def f{number}(n: int128) -> uint256:
+    return self.xs[{index}]
+""" for number, index in enumerate(_SIGNED_INDEXES))
+    original, migrated = _migration_pair(tmp_path, f"""# @version 0.3.10
+Q: constant(int256) = -7
+W: constant(int256) = 2
+N: constant(int128) = 3
+xs: {array}
+
+@external
+def __init__():
+    self.xs = [11, 12, 13, 14, 15, 16, 17, 18]
+{getters}""")
+    for number, index in enumerate(_SIGNED_INDEXES):
+        before, after = (
+            [_outcome(deployment, f"f{number}(int128)", n) for n in range(-5, 10)]
+            for deployment in (original, migrated)
+        )
+        assert "revert" in before and len(set(before)) > 1, index
+        assert after == before, index
+
+
+def test_signed_unsafe_sub_index_keeps_results_for_negative_operands(tmp_path):
+    deployments = _migration_pair(tmp_path, """# @version 0.3.10
+items: uint256[2]
+
+@external
+def __init__():
+    self.items = [11, 22]
+
+@external
+@view
+def get(a: int256, b: int256) -> uint256:
+    return self.items[unsafe_sub(a, b)]
+""")
+    for a, b, expected in [(-1, -2, 22), (1, 1, 11), (-2, -1, "revert"), (0, 2, "revert")]:
+        for deployment in deployments:
+            assert _outcome(deployment, "get(int256,int256)", a, b) == expected
+
+
 @pytest.mark.parametrize("index", ["1", "BOOL_MEMBER"])
 def test_tuple_assignment_preserves_signed_membership(tmp_path, index):
     deployments = _migration_pair(tmp_path, f"""# @version 0.3.10
