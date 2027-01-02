@@ -38,6 +38,12 @@ def ast_offset(text: str, offsets: list[int], row: int, byte_column: int) -> int
     return start + len(line[:byte_column].decode("utf-8"))
 
 
+def source_lines(source: str) -> list[str]:
+    """Split at the same CR, LF and CRLF boundaries as line_offsets, keeping line endings."""
+    with io.StringIO(source, newline="") as stream:
+        return stream.readlines()
+
+
 def lone_cr_as_lf(source: str) -> str:
     """Spell Vyper's CR-only line breaks as LF, which tokenize requires.
 

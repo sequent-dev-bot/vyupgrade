@@ -1,12 +1,26 @@
 from __future__ import annotations
 
+import ast
+import io
 import re
+import tokenize
 from dataclasses import dataclass
 from pathlib import Path
 
 from .models import Fix, GeneratedFile
 from .rule_helpers import insert_import
-from .source import TextEdit, apply_edits, code_mask, find_matching, line_number, span_is_code
+from .source import (
+    TextEdit,
+    apply_edits,
+    code_mask,
+    find_matching,
+    line_number,
+    line_offsets,
+    lone_cr_as_lf,
+    source_lines,
+    span_is_code,
+)
+from .versions import infer_pragma
 
 
 @dataclass(frozen=True)
@@ -31,13 +45,18 @@ def split_interfaces_to_vyi(source: str, path: Path) -> InterfaceSplitResult:
     existing_imports = _existing_imports(source)
 
     for block in blocks:
+        block_source = source[block.start : block.end]
+        if _has_module_pragma(block_source) or infer_pragma(block_source) is not None:
+            continue
         vyi_source = _interface_body_to_vyi(block.body)
+        if not _can_extract(source[block.end :], vyi_source):
+            continue
         vyi_path = path.with_name(f"{block.name}.vyi")
         fix = Fix(
             "VY120",
             line_number(source, block.start),
             f"moved interface {block.name} to {vyi_path.name}",
-            source[block.start : block.end].rstrip("\n"),
+            block_source.rstrip("\n"),
             vyi_source.rstrip("\n"),
         )
         generated.append(GeneratedFile(vyi_path, vyi_source, fix))
@@ -47,11 +66,44 @@ def split_interfaces_to_vyi(source: str, path: Path) -> InterfaceSplitResult:
             import_lines.append(f"import {block.name}\n")
             existing_imports.add(block.name)
 
+    if not edits:
+        return InterfaceSplitResult(original, (), ())
     rewritten = apply_edits(source, edits)
     if import_lines:
         rewritten = _insert_imports(rewritten, import_lines)
     rewritten = _collapse_blank_lines(rewritten)
     return InterfaceSplitResult(bom + rewritten, tuple(generated), tuple(fixes))
+
+
+def _has_module_pragma(source: str) -> bool:
+    try:
+        return any(
+            token.type == tokenize.COMMENT
+            and token.string[1:].strip().startswith(("pragma ", "@version"))
+            for token in tokenize.generate_tokens(io.StringIO(lone_cr_as_lf(source)).readline)
+        )
+    except (IndentationError, tokenize.TokenError):
+        return True
+
+
+def _can_extract(following_source: str, stub: str) -> bool:
+    following = (
+        line for line in source_lines(following_source)
+        if line.strip() and not line.lstrip().startswith("#")
+    )
+    if next(following, "").startswith((" ", "\t")):
+        return False
+    try:
+        methods = ast.parse(stub).body
+    except (SyntaxError, ValueError):
+        return False
+    for method in methods:
+        match method:
+            case ast.FunctionDef(body=[ast.Expr(value=ast.Constant(value=literal))]) if literal is Ellipsis:
+                continue
+            case _:
+                return False
+    return bool(methods)
 
 
 def _collapse_blank_lines(source: str) -> str:
@@ -73,8 +125,8 @@ class _InterfaceBlock:
 
 def _top_level_interface_blocks(source: str) -> list[_InterfaceBlock]:
     mask = code_mask(source)
-    offsets = _line_offsets(source)
-    lines = source.splitlines(keepends=True)
+    offsets = line_offsets(source)
+    lines = source_lines(source)
     blocks: list[_InterfaceBlock] = []
     index = 0
     while index < len(lines):
@@ -106,21 +158,14 @@ def _top_level_interface_blocks(source: str) -> list[_InterfaceBlock]:
     return blocks
 
 
-def _line_offsets(source: str) -> list[int]:
-    offsets = [0]
-    for match in re.finditer("\n", source):
-        offsets.append(match.end())
-    return offsets
-
-
 def _existing_imports(source: str) -> set[str]:
     names: set[str] = set()
     mask = code_mask(source)
     for match in re.finditer(r"^[ \t]*import[ \t]+(.+)$", source, re.MULTILINE):
         if not span_is_code(mask, match.start(), match.start(1)):
             continue
-        for part in match.group(1).split(","):
-            module, _sep, alias = part.split("#", 1)[0].strip().partition(" as ")
+        for part in match.group(1).split("#", 1)[0].split(","):
+            module, _sep, alias = part.strip().partition(" as ")
             bound_name = alias.strip() if alias else module.split(".", 1)[0].strip()
             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", bound_name):
                 names.add(bound_name)
