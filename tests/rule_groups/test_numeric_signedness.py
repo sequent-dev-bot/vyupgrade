@@ -63,6 +63,101 @@ def test_unsafe_width_without_version_line_follows_the_successful_compiler(
     assert apply_rules(source, config(), compiler_facts=facts).unsafe_arithmetic_width is expected
 
 
+@pytest.mark.parametrize(
+    ("pragma", "compiler", "declaration", "expression", "expected"),
+    [
+        (">=0.3.4", "0.4.3", "", "min_value(uint16), 1", True),
+        (">=0.3.8", "0.4.3", "", "min_value(uint16), 1", False),
+        (">=0.3.3", "0.3.10", "", "100, 50", True),
+        (">=0.3.4", "0.3.10", "", "100, 50", False),
+        ("0.3.3", "0.3.3", "A: constant(int8) = 100\n", "A, 50", True),
+        ("0.3.3", "0.3.3", "A: constant(uint256) = 100\n", "A, 50", False),
+    ],
+)
+def test_unsafe_width_evidence_holds_for_every_release_the_version_line_admits(
+    config, pragma: str, compiler: str, declaration: str, expression: str, expected: bool,
+) -> None:
+    source = (
+        f"# @version {pragma}\n{declaration}@external\n@pure\n"
+        f"def f() -> int256:\n    return convert(unsafe_sub({expression}), int256)\n"
+    )
+    facts = CompilerFacts(compiler_version=VyperVersion(compiler))
+
+    assert apply_rules(source, config(), compiler_facts=facts).unsafe_arithmetic_width is expected
+
+
+@pytest.mark.parametrize(
+    ("compiler", "statement", "expected"),
+    [
+        ("0.3.10", "for i in range(1): self.n = convert(unsafe_add(1000 - 900, 50), int256)", True),
+        ("0.3.10", "for i in range(1): self.n = convert(unsafe_add(MAX_INT128, 1 + 1), int256)", True),
+        ("0.3.10", "for i in range(1): self.n = convert(unsafe_add(100, 50), int256)", False),
+        ("0.3.10", "for i in range(1): self.u = unsafe_add(u, U)", False),
+        ("0.3.10", "for i in range(convert(unsafe_mul(1000 - 900, 3), int256), bound=400): pass", True),
+        ("0.3.10", "for i in range(unsafe_add(u, 1), bound=400): pass", False),
+        ("0.3.10", "self.n = convert(unsafe_add(C + U + len(method_id('foo()')), 4), int256)", True),
+        ("0.3.10", "self.n = convert(unsafe_sub(-100, 50), int256)", True),
+        ("0.3.10", "self.u = self.xs[unsafe_add(C, B)]", True),
+        ("0.3.7", "self.u = unsafe_add(u, ~5 % 3)", True),
+        ("0.3.10", "self.u = unsafe_add(u, ~5 % 3)", False),
+        ("0.3.7", "self.u = unsafe_add(~u, 1)", False),
+        ("0.3.10", "self.u = unsafe_add(u, 1 + 1)", False),
+        ("0.3.10", "self.u = unsafe_add(u, self.xs[unsafe_add(0, 1)])", False),
+        ("0.3.10", "self.u = unsafe_add(u, self.xs[unsafe_add(U, 1)])", False),
+        ("0.3.10", "self.u = unsafe_add(u, self.xs[unsafe_add(1000 - 900, 50)])", True),
+    ],
+)
+def test_unsafe_width_is_judged_in_every_place_a_call_can_stand(
+    config, compiler: str, statement: str, expected: bool,
+) -> None:
+    source = f"""# @version {compiler}
+B: constant(int8) = 50
+C: constant(int8) = 120
+U: constant(uint256) = 1
+n: int256
+u: uint256
+xs: uint256[256]
+
+@external
+def f(u: uint256):
+    {statement}
+"""
+    facts = CompilerFacts(compiler_version=VyperVersion(compiler))
+
+    assert apply_rules(source, config(), compiler_facts=facts).unsafe_arithmetic_width is expected
+
+
+@pytest.mark.parametrize("loop", ["for i", "for i: uint256", "for i: uint256 in"])
+def test_unsafe_width_check_skips_an_unfinished_loop(config, loop: str) -> None:
+    source = f"""# @version 0.3.10
+n: int256
+
+@external
+def f():
+    self.n = convert(unsafe_add(1000 - 900, 50), int256)
+    {loop}
+"""
+
+    assert apply_rules(source, config()).unsafe_arithmetic_width
+
+
+def test_unsafe_call_with_a_runtime_operand_keeps_the_cast_of_its_constant(config) -> None:
+    source = """# @version 0.3.7
+Z: constant(uint16) = min_value(uint16)
+
+@external
+@pure
+def f(x: int128) -> int256:
+    return convert(unsafe_sub(x, Z), int256)
+"""
+    facts = CompilerFacts(compiler_version=VyperVersion("0.3.7"))
+
+    result = apply_rules(source, config(), compiler_facts=facts)
+
+    assert "return convert(unsafe_sub(x, convert(Z, int128)), int256)" in result.source
+    assert not result.unsafe_arithmetic_width
+
+
 def test_unsafe_width_checks_number_only_calls_inside_indexes(config) -> None:
     source = """# @version 0.3.10
 O: constant(int128) = 1
@@ -1040,7 +1135,7 @@ def f(pool: address, amount: uint256) -> uint256:
     ) in result.source
 
 
-def test_computed_unsafe_mul_operand_requires_width_review(config) -> None:
+def test_unsafe_mul_literal_casts_to_enclosing_signed_convert(config) -> None:
     source = """# @version 0.3.10
 @external
 def f() -> int256:
@@ -1049,8 +1144,8 @@ def f() -> int256:
 
     result = apply_rules(source, config())
 
+    assert "return unsafe_mul(10**32, convert(3, int256))" in result.source
     assert result.unsafe_arithmetic_width
-    assert "return convert(unsafe_mul(10**32, 3), int256)" in result.source
 
 
 def test_signed_outer_convert_preserves_unsigned_internal_call_arg(config) -> None:

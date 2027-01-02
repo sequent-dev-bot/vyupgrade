@@ -132,3 +132,21 @@ def test_invalid_constants_are_left_to_the_compiler(config, declaration) -> None
     source = f"# @version 0.3.10\n{declaration}\n"
 
     assert declaration in apply_rules(source, config()).source
+
+
+def test_typed_loops_keep_casts_made_before_the_folded_constant_repair(config) -> None:
+    source = """# @version 0.3.10
+Z: constant(uint16) = 5
+N: constant(int128) = -3
+xs: uint256[10]
+
+@external
+def f(a: int128, b: int128) -> uint256:
+    s: int128 = 0
+    for i in range(3): s = s + (Z + N)
+    return self.xs[a - b]
+"""
+
+    assert "    for i: uint256 in range(3): s = s + (Z + convert(N, uint256))\n" in apply_rules(
+        source, config()
+    ).source

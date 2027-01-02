@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import re
-from unicodedata import normalize
 
 from ..analysis import (
     SourceFacts,
@@ -48,7 +47,6 @@ def _mixed_signed_unsigned_arithmetic(
     mask = rule_context.code_mask
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
-    provisional_unsafe_edits: set[TextEdit] = set()
     offset = 0
     for raw_line in source.splitlines(keepends=True):
         if not line_starts_in_code(source, mask, offset):
@@ -350,20 +348,19 @@ def _mixed_signed_unsigned_arithmetic(
             continue
         line_no = line_number(source, match.start())
         vars_for_line = facts.vars_at_line(line_no)
-        if not re.search(r"\bunsafe_(?:add|sub|mul|div)\s*\(", normalize("NFKC", expr)):
-            mixed_edits, mixed_fixes = _signed_convert_mixed_integer_casts(
-                source,
-                expr,
-                match.start(),
-                close + 1,
-                match.end() + expr_start,
-                target_type,
-                line_no,
-                vars_for_line,
-                facts,
-            )
-            edits.extend(mixed_edits)
-            fixes.extend(mixed_fixes)
+        mixed_edits, mixed_fixes = _signed_convert_mixed_integer_casts(
+            source,
+            expr,
+            match.start(),
+            close + 1,
+            match.end() + expr_start,
+            target_type,
+            line_no,
+            vars_for_line,
+            facts,
+        )
+        edits.extend(mixed_edits)
+        fixes.extend(mixed_fixes)
         unsafe_edits, unsafe_fixes = _signed_convert_unsafe_literal_casts(
             source,
             expr,
@@ -377,7 +374,6 @@ def _mixed_signed_unsigned_arithmetic(
         )
         edits.extend(unsafe_edits)
         fixes.extend(unsafe_fixes)
-        provisional_unsafe_edits.update(unsafe_edits)
         if not _has_unsigned_context(expr, vars_for_line):
             continue
         absolute_expr_start = match.end() + expr_start
@@ -421,13 +417,8 @@ def _mixed_signed_unsigned_arithmetic(
     edits.extend(narrow_comparison_edits)
     fixes.extend(narrow_comparison_fixes)
     earlier_edits = set(edits)
-    folded = correct_folded_operands(rule_context, constant_values, edits, fixes)
-    corrected_edits = set(folded.edits) - earlier_edits
-    edits, fixes = [], []
-    for edit, fix in zip(folded.edits, folded.fixes, strict=True):
-        if edit not in provisional_unsafe_edits or edit in folded.confirmed:
-            edits.append(edit)
-            fixes.append(fix)
+    edits, fixes = correct_folded_operands(rule_context, constant_values, edits, fixes)
+    corrected_edits = set(edits) - earlier_edits
     index_edits, index_fixes = _unsigned_subscript_signed_convert_casts(source, facts, mask)
     for bracket in re.finditer(r"\[", source):
         if not span_is_code(mask, bracket.start(), bracket.end()):
@@ -1560,7 +1551,6 @@ def _inside_dict_key(source: str, start: int, end: int) -> bool:
     while j >= 0 and source[j].isspace() and source[j] != "\n":
         j -= 1
     return j >= 0 and source[j] in "{,"
-
 
 
 

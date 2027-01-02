@@ -136,6 +136,8 @@ class Constants:
     # Every constant of the module, of any type.
     names: frozenset[str]
     version: VyperVersion | None
+    # `unsafe_width_diagnostics` judges each unsafe call by itself, also those in an index.
+    for_width_check: bool = False
     values: dict[str, int] = field(default_factory=dict)
     # Those whose declaration the target may compute as another value, or that weren't read.
     changing: set[str] = field(default_factory=set)
@@ -151,13 +153,13 @@ class Constants:
     @classmethod
     def of(
         cls, rule_context: RuleContext, values: dict[str, int], version: VyperVersion | None,
-        *, keep_early_integer_literals: bool = False,
+        *, for_width_check: bool = False,
     ) -> Constants:
         names = frozenset(
             name for name, kind in rule_context.facts.global_vars.items() if "constant" in kind
         )
         declared: dict[str, DeclaredConstant] = {}
-        constants = cls(declared, names, version)
+        constants = cls(declared, names, version, for_width_check)
 
         def keeps(node: ast.expr) -> bool:
             match node:
@@ -177,9 +179,10 @@ class Constants:
                 value = constants.value(node)
             if value is not None and not integer_value_fits_type(value, type_name):
                 value = None
+            # Unsafe calls gave every number 256 bits before 0.3.4, so this type always matches.
             keeps_literal_type = (
-                keep_early_integer_literals
-                and version is not None and version >= VyperVersion("0.3.2")
+                for_width_check
+                and type_name == "uint256"
                 and name in names
                 and isinstance(node, ast.Constant) and type(node.value) is int
             )
@@ -207,10 +210,7 @@ class Constants:
                         value = converted
                 inverts = _inverts(value)
                 node = _WithElements(constants).visit(value)
-                if constants.may_change(node) or (
-                    inverts
-                    and (not constants.limits_keep_type or constants.may_change_as_index(node))
-                ):
+                if constants.may_change(node) or (inverts and constants.may_invert_otherwise(node)):
                     constants.changing.add(name)
                 if type_name is not None:
                     add(name, type_name, node)
@@ -227,6 +227,10 @@ class Constants:
             else isinstance(node, ast.Name) and node.id.partition("[")[0] in self.changing
             for node in ast.walk(expression)
         )
+
+    def may_invert_otherwise(self, node: ast.expr) -> bool:
+        """Return whether the target may give a number made with `~` another value."""
+        return not self.limits_keep_type or self.may_change_as_index(node)
 
     def may_change_as_index(self, node: ast.AST) -> bool:
         """Return whether a folded part has a step that its types or `uint256` can't hold."""
@@ -364,9 +368,18 @@ class _WithElements(ast.NodeTransformer):
 
 
 def unsafe_width_diagnostics(rule_context: RuleContext) -> list[Diagnostic]:
-    lines = _unsafe_width_lines(rule_context, original=False)
+    compiled = rule_context.compiler_facts.compiler_version
+    source_floor = rule_context.migration.source_floor
+    if source_floor is None and compiled is not None and compiled >= VyperVersion("0.4.0"):
+        return []
+    lines, calls = _unsafe_widths(rule_context)
     if (original := rule_context.original_source) is not None and original != rule_context.source:
-        lines.update(_unsafe_width_lines(rule_context.with_source(original), original=True))
+        original_lines, original_calls = _unsafe_widths(rule_context.with_source(original))
+        lines |= original_lines
+        # Such a call gets its width from its text, so a cast in it can change the width.
+        for text, call_lines in original_calls.items():
+            if len(call_lines) > len(calls.get(text, [])):
+                lines.update(call_lines)
     return [
         Diagnostic(
             "VYD027", line,
@@ -377,95 +390,90 @@ def unsafe_width_diagnostics(rule_context: RuleContext) -> list[Diagnostic]:
     ]
 
 
-def _unsafe_width_lines(rule_context: RuleContext, *, original: bool) -> set[int]:
+def _unsafe_widths(rule_context: RuleContext) -> tuple[set[int], dict[str, list[int]]]:
+    """Return the lines of calls whose width may change, and those of each call on numbers alone."""
+    lines: set[int] = set()
+    calls: dict[str, list[int]] = {}
     if "unsafe_" not in normalize("NFKC", rule_context.source):
-        return set()
+        return lines, calls
     compiled = rule_context.compiler_facts.compiler_version
-    source_floor = rule_context.migration.source_floor
-    if source_floor is None and compiled is not None and compiled >= VyperVersion("0.4.0"):
-        return set()
+    # Any release that the version line admits may have compiled the deployed contract.
+    version = min(filter(None, (compiled, rule_context.migration.source_floor)), default=None)
     allow_literal_pair = (
-        compiled is not None and VyperVersion("0.3.4") <= compiled
+        compiled is not None and version >= VyperVersion("0.3.4")
         and rule_context.migration.target_version <= VyperVersion("0.5.0b3")
     )
     constants = Constants.of(
         rule_context, integer_constant_values(rule_context.source, rule_context.compiler_facts.ast),
-        compiled or source_floor,
-        keep_early_integer_literals=True,
+        version, for_width_check=True,
     )
-    lines: set[int] = set()
-    for statement in _statements(rule_context, top_level=False):
-        tree = _WithElements(constants).visit(statement.tree)
-        index_calls = {
-            node for subscript in ast.walk(tree) if isinstance(subscript, ast.Subscript)
-            for node in ast.walk(subscript.slice) if isinstance(node, ast.Call)
-        } if original else set()
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
-                continue
-            if node.func.id not in _UNSAFE_ARITHMETIC or len(node.args) != 2:
-                continue
-            # Index casts can hide a number-only group. Other groups may use the
-            # folded-operand rewrite, but an operand whose value changes is still unsafe.
-            if original and node not in index_calls:
-                if any(map(constants.may_change, node.args)):
-                    lines.add(line_number(statement.source, statement.span(node)[0]))
-                continue
-            if _unstable_operands(node, statement, constants, allow_literal_pair=allow_literal_pair):
-                lines.add(line_number(statement.source, statement.span(node)[0]))
-    return lines
+
+    def may_change(operand: ast.expr) -> bool:
+        return constants.may_change(operand) or any(
+            constants.may_be_folded(part) and _inverts(part) and constants.may_invert_otherwise(part)
+            for part in ast.walk(operand)
+        )
+
+    # A function written on one line is a statement at the top level.
+    for statement in (
+        *_statements(rule_context, top_level=True),
+        *_statements(rule_context, top_level=False, typed_loops=True),
+    ):
+        for node in ast.walk(_WithElements(constants).visit(statement.tree)):
+            match node:
+                case ast.Call(func=ast.Name(id=name), args=[_, _]) if name in _UNSAFE_ARITHMETIC:
+                    line = line_number(statement.source, statement.span(node)[0])
+                case _:
+                    continue
+            settled = True
+            if all(map(constants.may_be_folded, next(_groups(node, constants)).operands)):
+                calls.setdefault(ast.unparse(node), []).append(line)
+                settled = _has_settled_width(
+                    node, statement, constants, allow_literal_pair=allow_literal_pair
+                )
+            if not settled or any(map(may_change, node.args)):
+                lines.add(line)
+    return lines, calls
 
 
-def _unstable_operands(
+def _has_settled_width(
     call: ast.Call, statement: Statement, constants: Constants, *, allow_literal_pair: bool,
 ) -> bool:
-    if any(map(constants.may_change, call.args)):
-        return True
-    group = next(_groups(call, constants))
-    if not all(map(constants.may_be_folded, group.operands)):
-        return False
+    """Return whether both compilers give a call on numbers alone the same width."""
 
     def plain_literal(operand: ast.expr) -> bool:
         return re.fullmatch(r"-?\s*[0-9][0-9_]*", statement.source_of(operand)) is not None
 
     if allow_literal_pair and all(map(plain_literal, call.args)):
-        return False
+        return True
     left, right = call.args
     for typed, other in ((left, right), (right, left)):
         if not (kind := constants.kept_type(typed)):
             continue
         if constants.kept_type(other) == kind:
-            return False
+            return True
         if (
             plain_literal(other)
             and (value := constants.value(other)) is not None
             and integer_value_fits_type(value, kind)
         ):
-            return False
-    return True
-
-
-@dataclass
-class FoldedEdits:
-    edits: list[TextEdit]
-    fixes: list[Fix]
-    confirmed: set[TextEdit]
+            return True
+    return False
 
 
 def correct_folded_operands(
     rule_context: RuleContext, values: dict[str, int], edits: list[TextEdit], fixes: list[Fix]
-) -> FoldedEdits:
+) -> tuple[list[TextEdit], list[Fix]]:
     """Cast the constants in each group of operands as the source compiler typed their number.
 
     It gave the number the type of the variables beside it, so those are never cast.
     """
-    version = rule_context.compiler_facts.compiler_version or rule_context.migration.source_floor
+    version = rule_context.compiler_facts.resolved_compiler_version or rule_context.migration.source_floor
     if version is not None and version >= VyperVersion("0.4.0"):
-        return FoldedEdits(edits, fixes, set())
+        return edits, fixes
     constants = Constants.of(rule_context, values, version)
     proposed = dict(zip(edits, fixes, strict=True))
     kept = dict(proposed)
-    confirmed: set[TextEdit] = set()
     for parsed in _statements(rule_context, top_level=False):
         statement = replace(parsed, tree=_WithElements(constants).visit(parsed.tree))
         types = _Types(constants, statement, rule_context.facts)
@@ -485,8 +493,7 @@ def correct_folded_operands(
                     kept.pop(edit, None)
                 for group_casts in casts:
                     kept.update(group_casts or {})
-                    confirmed.update(group_casts or {})
-    return FoldedEdits(list(kept), list(kept.values()), confirmed.intersection(kept))
+    return list(kept), list(kept.values())
 
 
 @dataclass(frozen=True)
@@ -676,6 +683,8 @@ def _casts(
 def _computes_numbers_alone(node: ast.AST, constants: Constants) -> bool:
     """Return whether the source compiled an operation that has no operand but numbers."""
     match node:
+        case ast.Call() if constants.for_width_check:
+            return False
         case ast.BinOp() | ast.Call(func=ast.Name(id="unsafe_add" | "unsafe_sub" | "unsafe_mul")):
             group = next(_groups(node, constants))
             return group.varies and all(map(constants.may_be_folded, group.operands))
@@ -741,13 +750,16 @@ def _operands_of_one_type(node: ast.expr) -> list[ast.expr]:
     return [operand for operand in operands if not isinstance(operand, ast.Compare)]
 
 
-def _statements(rule_context: RuleContext, *, top_level: bool) -> Iterator[Statement]:
-    """Yield the statements that Python can parse, at the top level or in functions."""
+def _statements(
+    rule_context: RuleContext, *, top_level: bool, typed_loops: bool = False
+) -> Iterator[Statement]:
+    """Yield the statements that Python can parse, at the top level or in functions.
+
+    It can't parse a loop variable's type, which is left out of the text for `typed_loops`.
+    """
     source, offsets = lone_cr_as_lf(rule_context.source), rule_context.line_offsets
     for tokens in logical_statement_tokens(source):
-        first = tokens[0]
-        inline_function = first.string == "def" and tokens[-1].string != ":"
-        if top_level != (first.start[1] == 0 and not inline_function):
+        if top_level != (tokens[0].start[1] == 0):
             continue
         if any(t.type == tokenize.NUMBER and len(t.string) > _MAX_DIGITS for t in tokens):
             continue
@@ -759,6 +771,13 @@ def _statements(rule_context: RuleContext, *, top_level: bool) -> Iterator[State
             if word:
                 position = offsets[token.start[0] - 1] + token.start[1] - start
                 python[position : position + len(word)] = word
+        strings = [token.string for token in tokens]
+        if typed_loops and strings[0] == "for" and strings[2:3] == [":"] and "in" in strings:
+            left, right = (
+                offsets[token.start[0] - 1] + token.start[1] - start
+                for token in (tokens[2], tokens[strings.index("in")])
+            )
+            python[left:right] = " " * (right - left)
         text = "".join(python) + ("\n    pass" if tokens[-1].string == ":" else "")
         try:
             tree = ast.parse(text)

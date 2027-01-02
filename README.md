@@ -71,9 +71,10 @@ write decision is independent of diagnostic selection and rule version gating.
 Standalone `.vyi` inputs are target-compiled through a generated import harness.
 
 When migrating to Vyper 0.4 or newer, `VYD027` blocks writes and closure exports
-if legacy unsafe arithmetic uses operands whose value or inferred width could
-change. This includes some computed constant operands that migrated correctly
-before. Review the operands and specify their types before retrying.
+if legacy unsafe arithmetic has an operand whose value could change, or works on
+numbers alone and could get another width. This includes some calls on numbers
+alone that migrated correctly before. Review the operands and specify their types
+before retrying.
 
 Compiler subprocesses run through the bundled `uv`. Files in a project use the
 nearest declared environment via `uv run --isolated --project`: the project's

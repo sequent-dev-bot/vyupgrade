@@ -78,6 +78,37 @@ def f() -> uint256:
     assert _call(candidate, "f()") == 0
 
 
+@pytest.mark.parametrize(
+    ("pragma", "deployed", "declarations", "body", "old", "new"),
+    [
+        ("0.3.9", "0.3.9", "", "for i in range(1): n = convert(unsafe_add(1000 - 900, 50), int256)", -106, 150),
+        ("0.3.3", "0.3.3", "A: constant(int8) = 100\nB: constant(int8) = 50\n",
+         "n = convert(unsafe_add(A, B), int256)", 150, -106),
+        (">=0.3.4", "0.3.7", "", "n = convert(unsafe_sub(min_value(uint16), 1), int256)", -1, 65535),
+        ("0.3.7", "0.3.7", "", "n = convert(unsafe_add(convert(n, uint256), ~5 % 3), int256)", 0, 1),
+        ("0.3.10", "0.3.10", "C: constant(int8) = 120\nU: constant(uint256) = 0\n",
+         "n = convert(unsafe_add(C + U + len(method_id('foo()')), 4), int256)", -128, 128),
+    ],
+)
+def test_unsafe_call_with_a_changed_result_blocks_migration(
+    tmp_path: Path, pragma: str, deployed: str, declarations: str, body: str, old: int, new: int
+) -> None:
+    source = (
+        f"# @version {pragma}\n{declarations}@external\n@view\ndef f() -> int256:\n"
+        f"    n: int256 = 0\n    {body}\n    return n\n"
+    )
+    path = tmp_path / "entry.vy"
+    path.write_text(source)
+    config = Config(paths=(path,), target_version="0.4.3")
+    batch = engine.prepare_migrations([engine.bounded_migration_request(path, source, config)], config)
+
+    assert engine.validate_migrations(batch, config).status == "blocked"
+    assert batch.reports[0].target_compile == "passed"
+    target = batch.files[0].rewrite.source
+    assert _call(_deploy(path, source, deployed), "f()") == old
+    assert _call(_deploy(path, target, "0.4.3"), "f()") == new
+
+
 def test_unitless_number_preserves_grouping_and_multiline_comments(tmp_path):
     source = """# @version 0.1.0b17
 @public
