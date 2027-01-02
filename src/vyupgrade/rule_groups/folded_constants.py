@@ -23,7 +23,7 @@ from ..source import (
     logical_statement_tokens,
     lone_cr_as_lf,
 )
-from ..versions import VyperVersion
+from ..versions import VyperVersion, known_versions_satisfying
 from .numeric_types import (
     integer_value_fits_type,
     is_signed_integer_type,
@@ -386,9 +386,14 @@ def unsafe_width_diagnostics(rule_context: RuleContext) -> list[Diagnostic]:
         original_lines, original_calls = _unsafe_widths(rule_context.with_source(original))
         lines |= original_lines
         rewritten = Counter(call.text for call in calls)
+        # Vyper 0.4 keeps the types in a computed operand.
+        always_folded = all(
+            version < VyperVersion("0.4.0")
+            for version in known_versions_satisfying(rule_context.migration.source_spec)
+        )
         for call in original_calls:
             # Its text decides its width, so only the numbers it was folded to may replace it.
-            kept = call.text if rewritten[call.text] else call.folded
+            kept = call.text if rewritten[call.text] or not always_folded else call.folded
             if not rewritten[kept] or (kept == call.text and not call.settled):
                 lines.add(call.line)
             rewritten[kept] -= 1
@@ -708,9 +713,23 @@ def _computes_numbers_alone(node: ast.AST, constants: Constants) -> bool:
     match node:
         case ast.Call() if constants.for_width_check:
             return False
+        case ast.BinOp() if constants.for_width_check and _has_only_plain_numbers(node, constants):
+            return False
         case ast.BinOp() | ast.Call(func=ast.Name(id="unsafe_add" | "unsafe_sub" | "unsafe_mul")):
             group = next(_groups(node, constants))
             return group.varies and all(map(constants.may_be_folded, group.operands))
+    return False
+
+
+def _has_only_plain_numbers(node: ast.expr, constants: Constants) -> bool:
+    """Return whether an operation has only unsafe calls and uncomputed numbers as operands."""
+    match node:
+        case ast.Constant() | ast.UnaryOp(op=ast.USub(), operand=ast.Constant()):
+            return True
+        case ast.Call(func=ast.Name(id=name)):
+            return name in _UNSAFE_ARITHMETIC
+        case ast.BinOp(left=left, right=right) if not constants.may_be_folded(node):
+            return _has_only_plain_numbers(left, constants) and _has_only_plain_numbers(right, constants)
     return False
 
 

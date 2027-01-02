@@ -105,6 +105,9 @@ def test_unsafe_width_evidence_holds_for_every_release_the_version_line_admits(
         ("0.3.10", "self.u = unsafe_add(u, self.xs[unsafe_add(0, 1)])", False),
         ("0.3.10", "self.u = unsafe_add(u, self.xs[unsafe_add(U, 1)])", False),
         ("0.3.10", "self.u = unsafe_add(u, self.xs[unsafe_add(1000 - 900, 50)])", True),
+        ("0.3.10", "self.u = unsafe_add(u, self.xs[unsafe_add(0, 1) + 1])", False),
+        ("0.3.10", "self.u = unsafe_add(u, self.xs[(2 - unsafe_add(0, 1)) * 3])", False),
+        ("0.3.10", "self.u = unsafe_add(u, self.xs[unsafe_add(0, 1) + (1 + 1)])", True),
     ],
 )
 def test_unsafe_width_is_judged_in_every_place_a_call_can_stand(
@@ -128,22 +131,25 @@ def f(u: uint256):
 
 
 @pytest.mark.parametrize(
-    ("compiler", "operands", "expected"),
+    ("pragma", "compiler", "operands", "expected"),
     [
-        ("0.3.10", ["K + 0, 50"], False),
-        ("0.3.3", ["K + 0, 50"], True),
-        ("0.3.10", ["100, 50", "K + 0, 50"], False),
+        ("0.3.10", "0.3.10", ["K + 0, 50"], False),
+        ("0.3.3", "0.3.3", ["K + 0, 50"], True),
+        # Vyper 0.4 gives `K + 0` the type of K.
+        (">=0.3.10", "0.3.10", ["K + 0, 50"], True),
+        (">=0.3.10,<0.4.0", "0.3.10", ["K + 0, 50"], False),
+        ("0.3.10", "0.3.10", ["100, 50", "K + 0, 50"], False),
         # The literal pair gets a cast, and the other call becomes that pair.
-        ("0.3.10", ["K - 200, 50"], False),
-        ("0.3.10", ["-100, 50", "K - 200, 50"], True),
-        ("0.3.10", ["K - 200, 50", "-100, 50"], True),
+        ("0.3.10", "0.3.10", ["K - 200, 50"], False),
+        ("0.3.10", "0.3.10", ["-100, 50", "K - 200, 50"], True),
+        ("0.3.10", "0.3.10", ["K - 200, 50", "-100, 50"], True),
     ],
 )
 def test_unsafe_call_rewritten_to_its_folded_numbers_keeps_its_width(
-    config, compiler: str, operands: list[str], expected: bool,
+    config, pragma: str, compiler: str, operands: list[str], expected: bool,
 ) -> None:
     source = (
-        f"# @version {compiler}\nK: constant(uint8) = 100\nn: int256\n\n@external\ndef f():\n"
+        f"# @version {pragma}\nK: constant(uint8) = 100\nn: int256\n\n@external\ndef f():\n"
         + "".join(f"    self.n = convert(unsafe_sub({pair}), int256)\n" for pair in operands)
     )
     facts = CompilerFacts(compiler_version=VyperVersion(compiler))
