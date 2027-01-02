@@ -57,8 +57,12 @@ Rule gating for broad source pragmas uses the oldest satisfying compiler so
 historical migrations still run. Unless `--source-vyper` overrides discovery,
 source-validation authority is the nearest project's declared Vyper resolution
 (including its lock), then an exact pragma, then the newest known compiler that
-satisfies a ranged pragma without exceeding the requested target. Ranged
-selection never inspects source syntax.
+satisfies a ranged pragma without exceeding the requested target, then the oldest.
+Releases before 0.3.10 use npm version ranges, and newer releases use PEP 440.
+If npm cannot read the pragma, PEP 440 also selects candidates for older releases.
+For `^0.2` and `^0.3`, validation tries the newest and oldest releases on the named
+minor line first. In each group it prefers a compile with complete artifacts,
+then one that compiled without storage layout, before going to the next group.
 
 ### How it validates
 

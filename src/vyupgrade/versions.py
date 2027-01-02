@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
+from semantic_version import NpmSpec, Version as SemVer
 
 from .source import code_mask, line_starts_in_code, lone_cr_as_lf
 
@@ -48,11 +49,97 @@ SUPPORTED_RELEASE_VERSIONS = (
 )
 
 
+_PEP440_PRAGMA_START = Version("0.3.10")
+
+
+def _npm_version_text(text: str) -> str:
+    text = re.sub(r"(?<=\d)a(?=\d)", "-alpha.", text)
+    text = re.sub(r"(?<=\d)b(?=\d)", "-beta.", text)
+    return re.sub(r"(?<=\d)rc(?=\d)", "-rc.", text)
+
+
+_NPM_PRAGMA_RELEASES = tuple(
+    (version, SemVer(_npm_version_text(str(version))))
+    for version in KNOWN_VERSIONS
+    if version < _PEP440_PRAGMA_START
+)
+
+
+@dataclass(frozen=True)
+class SourcePragma:
+    spec: str | None
+    versions: tuple[VyperVersion, ...]
+    readable: bool
+    is_exact: bool
+
+    @classmethod
+    def parse(cls, spec: str | None) -> SourcePragma:
+        if not spec:
+            return cls(spec, (), False, False)
+        pep = _specifier_set(spec)
+        clauses = _parse_clauses(spec) if pep is None else []
+        try:
+            npm = NpmSpec(_npm_version_text(spec.strip()))
+        except (ValueError, AttributeError):
+            # NpmSpec raises AttributeError for some invalid hyphen ranges.
+            npm = None
+
+        if pep is None:
+            exact = len(clauses) == 1 and clauses[0][0] == "=="
+        else:
+            exact = len(pep) == 1 and all(
+                part.operator == "==" and not part.version.endswith(".*") for part in pep
+            )
+
+        pep_versions = _pep440_versions(pep) if pep is not None else ()
+        if npm is None:
+            versions = pep_versions if pep is not None else _versions_for_clauses(spec, clauses)
+        else:
+            versions = tuple(
+                version for version, release in _NPM_PRAGMA_RELEASES if npm.match(release)
+            ) + tuple(version for version in pep_versions if version >= _PEP440_PRAGMA_START)
+
+        return cls(spec, versions, pep is not None or npm is not None, exact and len(versions) <= 1)
+
+    @property
+    def floor(self) -> VyperVersion | None:
+        return self.versions[0] if self.versions else parse_version(self.spec)
+
+    @property
+    def compiler_version(self) -> VyperVersion | None:
+        if self.versions and not _has_lower_bound(self.spec or ""):
+            return self.versions[-1]
+        return self.floor
+
+    def compiler_groups(self, target: VyperVersion | None) -> tuple[tuple[str | None, ...], ...]:
+        """Try the newest and oldest compiler in each target-bounded group."""
+        if not self.versions:
+            fallback = parse_version(self.spec)
+            return ((str(fallback) if fallback is not None else None,),)
+
+        candidates = tuple(
+            version for version in self.versions if target is None or version <= target
+        )
+        if not candidates:
+            return ((str(self.versions[-1]),),)
+
+        groups = (candidates,)
+        caret_minor = re.fullmatch(r"\^\s*v?(\d+)\.(\d+)", (self.spec or "").strip())
+        if caret_minor:
+            minor = (int(caret_minor[1]), int(caret_minor[2]))
+            named_line = tuple(version for version in candidates if version.release[:2] == minor)
+            if named_line and named_line[0] < _PEP440_PRAGMA_START:
+                other = tuple(version for version in candidates if version not in named_line)
+                groups = named_line, other
+        return tuple(
+            tuple(dict.fromkeys((str(group[-1]), str(group[0])))) for group in groups if group
+        )
+
+
 @dataclass(frozen=True)
 class MigrationContext:
-    source_spec: str | None
+    source_pragma: SourcePragma
     target_spec: str
-    source_floor: VyperVersion | None
     target_version: VyperVersion
 
     @classmethod
@@ -61,11 +148,18 @@ class MigrationContext:
         if target is None:
             target = Version("0.4.3")
         return cls(
-            source_spec=source_spec,
+            source_pragma=SourcePragma.parse(source_spec),
             target_spec=target_spec,
-            source_floor=minimum_satisfying_version(source_spec),
             target_version=target,
         )
+
+    @property
+    def source_spec(self) -> str | None:
+        return self.source_pragma.spec
+
+    @property
+    def source_floor(self) -> VyperVersion | None:
+        return self.source_pragma.floor
 
     def target_at_least(self, version: str | VyperVersion) -> bool:
         return self.target_version >= ensure_version(version)
@@ -79,7 +173,7 @@ class MigrationContext:
         return self.source_floor < introduced
 
     def source_spec_unsupported(self) -> bool:
-        return self.source_spec is not None and not known_versions_satisfying(self.source_spec)
+        return self.source_spec is not None and not self.source_pragma.versions
 
     def source_newer_than_target(self) -> bool:
         return self.source_floor is not None and self.source_floor > self.target_version
@@ -123,12 +217,7 @@ def ensure_version(raw: str | VyperVersion) -> VyperVersion:
 
 
 def minimum_satisfying_version(spec: str | None) -> VyperVersion | None:
-    if not spec:
-        return None
-    versions = known_versions_satisfying(spec)
-    if versions:
-        return versions[0]
-    return parse_version(spec)
+    return SourcePragma.parse(spec).floor
 
 
 def compiler_version_for_spec(spec: str | None) -> str | None:
@@ -142,21 +231,10 @@ def compiler_version_for_spec(spec: str | None) -> str | None:
 def compiler_versions_for_source_validation(
     spec: str | None, target_spec: str
 ) -> tuple[str | None, ...]:
-    """Order source compilers: the newest target-bounded release, then the floor.
-
-    Broad pragmas usually track newer syntax, so the newest release is tried
-    first. Rules gate on the spec's floor, though, and may repair syntax that a
-    later release of the same range rejects, so the floor is the fallback.
-    """
-    versions = known_versions_satisfying(spec)
-    if not versions:
-        return (compiler_version_for_spec(spec),)
-
     target = parse_version(compiler_version_for_spec(target_spec)) or parse_version(target_spec)
-    candidates = tuple(version for version in versions if target is None or version <= target)
-    if not candidates:
-        return (str(versions[-1]),)
-    return tuple(dict.fromkeys((str(candidates[-1]), str(candidates[0]))))
+    return tuple(
+        compiler for group in SourcePragma.parse(spec).compiler_groups(target) for compiler in group
+    )
 
 
 def default_evm_version_for_spec(spec: str | None) -> str | None:
@@ -186,10 +264,19 @@ def known_versions_satisfying(spec: str | None) -> tuple[VyperVersion, ...]:
         return ()
     specifiers = _specifier_set(spec)
     if specifiers is not None:
-        return tuple(
-            version for version in KNOWN_VERSIONS if specifiers.contains(version, prereleases=True)
-        )
-    clauses = _parse_clauses(spec)
+        return _pep440_versions(specifiers)
+    return _versions_for_clauses(spec, _parse_clauses(spec))
+
+
+def _pep440_versions(specifiers: SpecifierSet) -> tuple[VyperVersion, ...]:
+    return tuple(
+        version for version in KNOWN_VERSIONS if specifiers.contains(version, prereleases=True)
+    )
+
+
+def _versions_for_clauses(
+    spec: str, clauses: list[tuple[str, VyperVersion]]
+) -> tuple[VyperVersion, ...]:
     if not clauses:
         version = parse_version(spec)
         return (version,) if version else ()
