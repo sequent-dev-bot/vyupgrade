@@ -735,6 +735,28 @@ def f():
     assert "@external\n@nonreentrant\ndef f" in result.source
 
 
+def test_empty_named_reentrancy_key_is_not_a_lock(config) -> None:
+    source = MULTI_LOCK_SOURCE.replace("0.3.10", "0.3.9").replace(
+        'nonreentrant("a")', 'nonreentrant("")'
+    )
+    selected = config(select=frozenset({"VYD002", "VY090"}))
+
+    result = apply_rules(source, selected)
+
+    assert [(diag.rule, diag.line) for diag in result.diagnostics] == [("VY090", 7)]
+    assert result.source == source.replace('@nonreentrant("b")', "@nonreentrant")
+
+
+@pytest.mark.parametrize(
+    ("second", "migrated_second"),
+    [
+        ('@nonreentrant ("key")', "@nonreentrant"),
+        ('@nonreentrant("key",)', "@nonreentrant"),
+        ('@(nonreentrant("key"))', "@nonreentrant"),
+        ('@nonreentrant(\n    "key",  # shared guard\n)', "# shared guard\n@nonreentrant"),
+        (r'@nonreentrant("\x6bey")', "@nonreentrant"),
+    ],
+)
 @pytest.mark.parametrize(
     ("pragma", "aggressive", "preserved"),
     [
@@ -746,7 +768,7 @@ def f():
     ],
 )
 def test_shared_named_locks_keep_per_function_guards(
-    config, pragma: str, aggressive: bool, preserved: bool
+    config, pragma: str, aggressive: bool, preserved: bool, second: str, migrated_second: str
 ) -> None:
     source = f'''# @version {pragma}
 @external
@@ -755,15 +777,14 @@ def first():
     pass
 
 @external
-@nonreentrant ("key")
+{second}
 def second():
     pass
 '''
 
-    result = apply_rules(source, config(aggressive=aggressive))
+    selected = config(aggressive=aggressive, select=frozenset({"VY090", "VYD026"}))
+    result = apply_rules(source, selected)
 
-    decorators = [line for line in result.source.splitlines() if line.startswith("@nonreentrant")]
-    assert decorators == (
-        ['@nonreentrant("key")', '@nonreentrant ("key")'] if preserved else ["@nonreentrant"] * 2
-    )
+    migrated = source.replace('@nonreentrant("key")', "@nonreentrant").replace(second, migrated_second)
+    assert result.source == (source if preserved else migrated)
     assert ("VYD026" in {item.rule for item in result.diagnostics}) == (pragma != "0.3.10")
