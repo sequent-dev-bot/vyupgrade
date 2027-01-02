@@ -66,6 +66,8 @@ _FOLDED_BUILTINS = frozenset(
 )
 # Integers that source compilers below 0.4.0 declared themselves.
 _BUILTIN_NUMBERS = frozenset({"MAX_INT128", "MAX_UINT256", "MIN_INT128"})
+# Read from the chain, even if the address is constant.
+_ADDRESS_MEMBERS = frozenset({"balance", "code", "codehash", "codesize", "is_contract"})
 _ARITHMETIC = (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod, ast.Pow)
 # Deeper than source compilers accept, with no risk to Python's recursion limit.
 _MAX_DEPTH = 150
@@ -249,26 +251,6 @@ class Constants:
             return any(map(self._may_have_folded_element, node.elts))
         return self.may_be_folded(node)
 
-    def made_of_numbers(self, node: ast.expr) -> bool:
-        """Return whether no runtime value takes part in it, other than as a condition or index."""
-        base = node
-        while isinstance(base, ast.Subscript):
-            base = base.value
-        match base:
-            case ast.List(elts=parts):
-                pass
-            case ast.IfExp(body=left, orelse=right) | ast.BinOp(left=left, right=right):
-                parts = [left, right]
-            case ast.UnaryOp(operand=operand):
-                parts = [operand]
-            case ast.Call(func=ast.Name(id=name), args=parts) if (
-                name in (_SAME_TYPE_BUILTINS | _FOLDED_BUILTINS) - _TYPE_LIMITS
-            ):
-                pass
-            case _:
-                return self.may_be_folded(node)
-        return all(map(self.made_of_numbers, parts))
-
     def type_of(self, node: ast.AST) -> str | None:
         """Return the type that a constant or type limit has in the target."""
         match node:
@@ -369,6 +351,53 @@ class _WithElements(ast.NodeTransformer):
         return node
 
 
+@dataclass(frozen=True)
+class _OriginalConstants(Constants):
+    """Tell numbers from runtime values in the original source."""
+
+    def may_be_folded(self, node: ast.expr) -> bool:
+        is_runtime = isinstance(node, ast.Attribute) and node.attr in _ADDRESS_MEMBERS
+        return not is_runtime and super().may_be_folded(node)
+
+    def made_of_numbers(self, node: ast.expr) -> bool:
+        """Return whether no runtime value takes part in it, other than as a condition or index."""
+        base, is_picked = node, False
+        while isinstance(base, ast.Subscript):
+            is_picked = self.may_be_folded(base.slice)
+            base = base.value
+        match base:
+            case ast.List(elts=parts):
+                # `_WithPicks` left the fixed indexes that it can't evaluate.
+                if is_picked:
+                    return any(map(self.made_of_numbers, parts))
+            case ast.IfExp(body=left, orelse=right) | ast.BinOp(left=left, right=right):
+                parts = [left, right]
+            case ast.UnaryOp(operand=operand):
+                parts = [operand]
+            case ast.Call(func=ast.Name(id=name), args=parts) if (
+                name in (_SAME_TYPE_BUILTINS | _FOLDED_BUILTINS) - _TYPE_LIMITS
+            ):
+                pass
+            case _:
+                return self.may_be_folded(node)
+        return all(map(self.made_of_numbers, parts))
+
+
+class _WithPicks(_WithElements):
+    """Read a fixed index into a list written out there as the element that it picks, too."""
+
+    def visit_Subscript(self, node: ast.Subscript) -> ast.expr:
+        read = super().visit_Subscript(node)
+        match read:
+            case ast.Subscript(value=ast.List(elts=elements), slice=index) if (
+                not self.constants.may_change_as_index(index)
+            ):
+                position = self.constants.value(index)
+                if position is not None and 0 <= position < len(elements):
+                    return elements[position]
+        return read
+
+
 def unsafe_width_diagnostics(rule_context: RuleContext) -> list[Diagnostic]:
     """Report the unsafe calls that may wrap at another width, or on other numbers, in the target.
 
@@ -379,7 +408,7 @@ def unsafe_width_diagnostics(rule_context: RuleContext) -> list[Diagnostic]:
     if source_floor is None and compiled is not None and compiled >= VyperVersion("0.4.0"):
         return []
     original = rule_context.with_source(rule_context.original_source or rule_context.source)
-    constants = Constants.of(
+    constants = _OriginalConstants.of(
         original,
         integer_constant_values(original.source, original.compiler_facts.ast),
         min(filter(None, (compiled, source_floor)), default=None),
@@ -389,23 +418,32 @@ def unsafe_width_diagnostics(rule_context: RuleContext) -> list[Diagnostic]:
 
     def may_change(operand: ast.expr) -> bool:
         return constants.may_change(operand) or any(
-            isinstance(part, ast.expr) and constants.made_of_numbers(part) and _inverts(part)
+            isinstance(part, ast.UnaryOp)
+            and isinstance(part.op, ast.Invert)
+            and constants.may_be_folded(part.operand)
             for part in ast.walk(operand)
         )
 
     def has_uncertain_width(call: ast.Call) -> bool:
         return all(map(constants.made_of_numbers, call.args)) or any(map(may_change, call.args))
 
-    lines = {
-        line_number(original.source, statement.span(node)[0])
-        for top_level in (True, False)
-        for statement in _statements(original, top_level=top_level)
-        for node in ast.walk(_WithElements(constants).visit(statement.tree))
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id in _UNSAFE_ARITHMETIC
-        and has_uncertain_width(node)
-    }
+    lines: set[int] = set()
+    for top_level in (True, False):
+        for statement in _statements(original, top_level=top_level):
+            calls = [
+                node
+                for node in ast.walk(statement.tree)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in _UNSAFE_ARITHMETIC
+            ]
+            # This changes the operands in place, and drops the elements that aren't picked.
+            _WithPicks(constants).visit(statement.tree)
+            lines.update(
+                line_number(original.source, statement.span(call)[0])
+                for call in calls
+                if has_uncertain_width(call)
+            )
     return [
         Diagnostic(
             "VYD027",

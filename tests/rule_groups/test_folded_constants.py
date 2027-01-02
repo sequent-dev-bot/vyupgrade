@@ -154,6 +154,14 @@ def test_invalid_constants_are_left_to_the_compiler(config, declaration) -> None
         ("self.n = convert(unsafe_add(127, len(S)), int256)", True),
         ("self.n = convert(unsafe_add([1000 - 900, 50][u], 100), int256)", True),
         ("self.u = unsafe_add(1 << 2, 1)", True),
+        ("self.n = convert(unsafe_add([[100, 50], [u, 1]][0][0], 50), int256)", True),
+        ("self.n = convert(unsafe_add([[100, 50], [u, 1]][0][u], 50), int256)", True),
+        ("self.n = convert(unsafe_add([[100, 50], [u, 1]][[1, 0][1]][0], 50), int256)", True),
+        ("self.n = convert(unsafe_add([[100, 50], [u, 1]][len(S) - 4][0], 50), int256)", True),
+        ("self.n = convert(unsafe_add([max(100, 50), max(u, 1)][0], 50), int256)", True),
+        ("self.u = unsafe_add([[u, 1], [2, 3]][1][0] + 1, 1)", True),
+        ("self.u = unsafe_add(u, ~[[5, 6], [u, 1]][0][0] % 3)", True),
+        ("self.u = unsafe_add(u, 1 if ~5 % 3 == 2 else 2)", True),
         ("self.u = unsafe_add(u, self.xs[unsafe_add(0, 1)])", True),
         ("for i in range(1): self.u = unsafe_add(1, 2)", True),
         ("for i in range(unsafe_add(1, 2), bound=10): pass", True),
@@ -170,7 +178,16 @@ def test_invalid_constants_are_left_to_the_compiler(config, declaration) -> None
         ("self.u = unsafe_add(u if u > 1 else 1, 2)", False),
         ("self.u = unsafe_add(len(msg.data), 127)", False),
         ("self.u = unsafe_add([u, 1][0], 1)", False),
-        ("self.u = unsafe_add([[u, 1], [2, 3]][1][0] + 1, 1)", False),
+        ("self.u = unsafe_add([[u, 1], [2, 3]][0][0] + 1, 1)", False),
+        ("self.u = unsafe_add([[u, 1], [2, 3]][self.u][0], 1)", False),
+        ("self.u = unsafe_add([u, 1][[1, 0][1]], 1)", False),
+        ("self.u = unsafe_add(u, self.xs[[u, U][0]])", False),
+        ("self.u = unsafe_add(OWNER.balance, 1)", False),
+        ("self.u = unsafe_add(~OWNER.balance % 3, 1)", False),
+        ("self.u = unsafe_add(u, self.xs[OWNER.balance % U])", False),
+        ("self.u = unsafe_add(u, 1 if ~u == 0 else 2)", False),
+        ("self.u = unsafe_add(u, [1, 2][~u % 2])", False),
+        ("self.u = unsafe_add(u, ~[5, 6][u] % 3)", False),
         ("self.n = convert(unsafe_add(L[u], 100), int256)", False),
         ("self.u = unsafe_add(max_value(uint256) >> u, 1)", False),
         ("self.u = unsafe_add(shift(max_value(uint256), -self.i), 1)", False),
@@ -188,6 +205,7 @@ L: constant(int8[2]) = [100, 50]
 U: constant(uint256) = 1
 W: constant(uint8) = 255
 (S): constant(String[4]) = "abcd"
+OWNER: constant(address) = 0x000000000000000000000000000000000000dEaD
 INVERTED: constant(uint256) = ~5 % 3
 struct O:
     xs: uint256[8]
@@ -204,7 +222,7 @@ def f(u: uint256):
     result = apply_rules(source, config())
 
     assert result.unsafe_arithmetic_width is refused
-    assert [diag.line for diag in result.diagnostics if diag.rule == "VYD027"] == [19] * refused
+    assert [diag.line for diag in result.diagnostics if diag.rule == "VYD027"] == [20] * refused
 
 
 @pytest.mark.parametrize(("compiler", "refused"), [(None, True), ("0.3.10", True), ("0.4.0", False)])
