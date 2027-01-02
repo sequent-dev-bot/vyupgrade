@@ -1219,6 +1219,14 @@ def f(amounts: uint256[N_COINS], deposit: bool):
             "total += xs[i + k] + convert(unsafe_add(1000, 2), int128)",
         ),
         ("assert i == [self.g(), 3][0]", "assert i == [self.g(), 3][0]"),
+        (
+            "total += [self.g(), 3, 4][i + N]",
+            "total += [self.g(), 3, 4][i + convert(N, int128)]",
+        ),
+        (
+            "total += xs[i + k] + convert(unsafe_div(1000, 2), int128)",
+            "total += xs[i + k] + convert(unsafe_div(1000, 2), int128)",
+        ),
         ("assert i == WAD - 1", "assert i == convert(WAD - 1, int128)"),
         ("total += i * (WAD - S)", "total += i * (convert(WAD, int128) - S)"),
         ("assert i == WAD - 2 * WAD + N", "assert i == convert(WAD - 2 * WAD + N, int128)"),
@@ -1328,6 +1336,19 @@ def f():
     result = apply_rules(source, config(target_version="0.5.0b3"), compiler_facts=facts).source
 
     assert result.endswith(f"    {expected}\n")
+
+
+def test_statement_without_a_typed_counter_keeps_its_earlier_casts(config) -> None:
+    source = """# @version 0.3.10
+WIDE: constant(uint256) = 1
+
+@external
+def f(n: uint8):
+    assert 1 <= (n * (WIDE + 1)) and unsafe_add(1 + 1, 2) > 0
+"""
+    result = apply_rules(source, config(target_version="0.5.0b3")).source
+
+    assert "assert 1 <= (convert(n, uint256) * (WIDE + 1)) and unsafe_add(1 + 1, 2) > 0" in result
 
 
 def test_constant_without_a_known_value_is_cast_once(config) -> None:

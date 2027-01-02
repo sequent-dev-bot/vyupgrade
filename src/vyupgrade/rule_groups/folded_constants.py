@@ -87,7 +87,12 @@ _UINT256_CALLS = frozenset({"pow_mod256", "uint256_addmod", "uint256_mulmod"})
 # Those whose result fits the type of their arguments.
 _TYPE_KEEPING_CALLS = frozenset({"abs", "bitwise_and", "bitwise_or", "bitwise_xor", "max", "min"})
 _INTEGER_TYPES = [f"{sign}int{bits}" for sign in ("", "u") for bits in range(8, 257, 8)]
-_UNSAFE_OPERATORS = {"unsafe_add": ast.Add, "unsafe_mul": ast.Mult, "unsafe_sub": ast.Sub}
+_UNSAFE_OPERATORS = {
+    "unsafe_add": ast.Add,
+    "unsafe_div": ast.FloorDiv,
+    "unsafe_mul": ast.Mult,
+    "unsafe_sub": ast.Sub,
+}
 _ARITHMETIC = (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod, ast.Pow)
 # Deeper than source compilers accept, with no risk to Python's recursion limit.
 _MAX_DEPTH = 150
@@ -636,7 +641,12 @@ def _casts(
     if len(group_types) > 1 or untyped:
         return None
     # Writing literals in another way could make the target accept what it refuses.
-    if not group_types and not replaced and not _holds_declared_constant(group, constants):
+    if (
+        types.has_counter
+        and not group_types
+        and not replaced
+        and not _holds_declared_constant(group, constants)
+    ):
         return {}
     target = next(iter(group_types), None)
     # The same goes for an operation on numbers alone inside a narrower one.
@@ -761,9 +771,7 @@ def _folded_type(operand: ast.expr, constants: Constants) -> str | None:
 def _computes_numbers_alone(node: ast.AST, constants: Constants) -> bool:
     """Return whether the source compiled an operation that has no operand but numbers."""
     match node:
-        case ast.Call(func=ast.Name(id=name)) if name not in _UNSAFE_OPERATORS:
-            return False
-        case ast.BinOp() | ast.Call(func=ast.Name()):
+        case ast.BinOp() | ast.Call(func=ast.Name(id="unsafe_add" | "unsafe_sub" | "unsafe_mul")):
             group = next(_groups(node, constants))
             return group.varies and all(map(constants.may_be_folded, group.operands))
     return False
@@ -797,11 +805,11 @@ def _groups(
                 roots.extend(
                     child
                     for name, value in ast.iter_fields(node)
-                    if indexes or not (isinstance(node, ast.Subscript) and name == "slice")
+                    if not isinstance(node, ast.Subscript)
+                    or (indexes if name == "slice" else not shared)
                     for child in (value if isinstance(value, list) else [value])
                     if isinstance(child, ast.expr | ast.keyword)
                     and child not in shared
-                    and not (shared and isinstance(node, ast.Subscript))
                 )
         yield group
 

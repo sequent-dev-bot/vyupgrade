@@ -840,6 +840,17 @@ def negative_start_index() -> int128:
         total = total * 10 + xs[i + 2]
     return total
 
+@internal
+def _first() -> int128:
+    return 5
+
+@external
+def written_out_list() -> int128:
+    total: int128 = 0
+    for i in range(-2, 1):
+        total = total * 10 + [self._first(), 6, 7][i + N]
+    return total
+
 @external
 def narrow_overflow() -> uint8:
     for i in range(3):
@@ -856,6 +867,7 @@ def narrow_overflow() -> uint8:
         ("signed_sum()", 1),
         ("negative_constant()", 2**256 - 1),
         ("negative_start_index()", 56789),
+        ("written_out_list()", 567),
         ("narrow_overflow()", "revert"),
     ]:
         assert [_outcome(d, signature) for d in deployments] == [expected] * 2
