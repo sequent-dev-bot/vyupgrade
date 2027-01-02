@@ -870,7 +870,7 @@ def _without_nested_inline_suite(statement: list[TokenInfo]) -> list[TokenInfo]:
 
 
 def _is_narrow_unsigned_integer_type(type_name: str) -> bool:
-    match = re.fullmatch(r"uint(\d+)", normalize_type(type_name))
+    match = re.fullmatch(r"uint(\d{1,3})", normalize_type(type_name))
     return match is not None and int(match.group(1)) < 256
 
 

@@ -277,7 +277,13 @@ modern Python interpreter.
   constants, such as old `N_COINS: constant(int128)` values, inside `uint256`
   arithmetic expressions. When a signed `unsafe_sub(...)` is a whole unsigned
   array index, it converts the call's result rather than its operands, so a
-  negative operand still selects the element the old index did.
+  negative operand still selects the element the old index did. Outside indexes, a
+  declared constant takes the type of the variable beside it instead of widening the
+  variable.
+  Source compilers below `0.4.0` folded an operand made only of constants, so
+  `VY052` casts it name by name or as a whole, or writes its number, whichever
+  keeps the folded value. Where the operands' width isn't known, the earlier casts
+  stay as they are.
 - Dynamic `Bytes[N]` declarations and call arguments initialized from hex byte
   literals: `VY053` rewrites the literal to a byte string form accepted by
   modern Vyper.
