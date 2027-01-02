@@ -206,7 +206,12 @@ def test_unsafe_call_with_a_changed_result_blocks_migration(
 
 @pytest.mark.parametrize(
     ("pragma", "operand", "status"),
-    [("0.3.10", "OWNER.balance", "passed"), (">=0.3.8", "LIMITS.balance", "blocked")],
+    [
+        ("0.3.10", "OWNER.balance", "passed"),
+        ("0.3.10", "CONFIGS[0].owners[1].balance", "passed"),
+        (">=0.3.8", "LIMITS.balance", "blocked"),
+        (">=0.3.8", "CONFIG.limits.balance", "blocked"),
+    ],
 )
 def test_balance_of_an_address_is_told_from_a_struct_field(
     tmp_path: Path, pragma: str, operand: str, status: str
@@ -215,7 +220,12 @@ def test_balance_of_an_address_is_told_from_a_struct_field(
 (OWNER): constant(address) = 0x000000000000000000000000000000000000dEaD
 struct Limits:
     balance: uint256
+struct Settings:
+    limits: (Limits)
+    owners: address[2]
 LIMITS: constant(Limits) = Limits({{balance: 0}})
+CONFIG: constant(Settings) = Settings({{limits: LIMITS, owners: [OWNER, OWNER]}})
+CONFIGS: constant(Settings[1]) = [CONFIG]
 
 @external
 @view

@@ -240,12 +240,30 @@ def f(u: uint256):
         ("LIMITS.balance", True),
         ("(LIMITS).balance", True),
         ("MORE[0].balance", True),
+        ("CONFIG.limits.balance", True),
+        ("CONFIGS[0].more[1].balance", True),
+        ("[LIMITS, MORE[0]][1].balance", True),
+        ("[LIMITS, MORE[0]][len(S)].balance", True),
+        ("[given, LIMITS][1].balance", True),
+        ("[LIMITS, MORE[0]][n].balance", True),
+        ("(LIMITS if n > 0 else MORE[0]).balance", True),
         ("~LIMITS.balance % 3", True),
         ("OWNER.balance", False),
         ("TREASURY.balance", False),
         ("LIMITS.owner.balance", False),
         ("OWNERS[1].balance", False),
+        ("CONFIG.limits.owner.balance", False),
+        ("CONFIGS[0].owners[1].balance", False),
+        ("CONFIGS[0].more[1].owner.balance", False),
+        ("[OWNER, TREASURY][len(S)].balance", False),
+        ("[OWNERS, [OWNER, TREASURY]][len(S)][1].balance", False),
+        ("(OWNER if n > 0 else TREASURY).balance", False),
+        ("(given if n > 0 else LIMITS).balance", False),
+        ("[given, LIMITS][n].balance", False),
+        ("[given, LIMITS][0].balance", False),
+        ("MORE[n].balance", False),
         ("~OWNER.balance % 3", False),
+        ("~CONFIGS[0].owners[1].balance % 3", False),
     ],
 )
 def test_struct_field_named_like_an_address_member_is_a_number(
@@ -253,21 +271,44 @@ def test_struct_field_named_like_an_address_member_is_a_number(
 ) -> None:
     address = "0x000000000000000000000000000000000000dEaD"
     limits = f"Limits({{balance: 0, owner: {address}}})"
+    settings = (
+        f"Settings({{limits: {limits}, more: [{limits}, {limits}], owners: [{address}, {address}]}})"
+    )
     source = f"""# @version >=0.3.8
 struct Limits:
     balance: uint256
     owner: address
+struct Settings:
+    limits: (Limits)  # parenthesized
+    more: DynArray[(Limits), 2]
+    owners: (address) [2]
+owner: uint256
 (OWNER): constant(address) = {address}
 TREASURY: public(constant(address)) = {address}
 OWNERS: constant(address[2]) = [{address}, {address}]
-LIMITS: constant(Limits) = {limits}
+LIMITS: constant((Limits)) = {limits}
 MORE: constant(Limits[1]) = [{limits}]
+CONFIG: constant(Settings) = {settings}
+CONFIGS: constant(Settings[1]) = [{settings}]
+S: constant(String[1]) = "a"
 
 @external
-def f() -> uint256:
+def f(given: Limits, n: uint256) -> uint256:
     return unsafe_add({operand}, 1)
 """
     assert apply_rules(source, config()).unsafe_arithmetic_width is refused
+
+
+def test_field_of_an_imported_struct_is_a_number(config) -> None:
+    source = """# @version >=0.3.8
+import limits
+LIMITS: constant(limits.Limits) = limits.Limits(balance=0)
+
+@external
+def f() -> uint256:
+    return unsafe_add(LIMITS.balance, 1)
+"""
+    assert apply_rules(source, config()).unsafe_arithmetic_width
 
 
 @pytest.mark.parametrize("declaration", ["A: constant() = 1", "A: public(constant()) = 1"])

@@ -79,7 +79,7 @@ _PYTHON_WORDS = {
     "extcall": "await  ",
     "staticcall": "await     ",
 }
-_PYTHON_BLOCKS = {"elif": "if  ", "else": "if 1"}
+_PYTHON_BLOCKS = {"elif": "if  ", "else": "if 1", "struct": "class "}
 
 
 @dataclass(frozen=True)
@@ -331,12 +331,31 @@ def _constant_declarations(
                     yield name, declaration[1], statement
 
 
-def _constant_type(declaration: Statement) -> str:
-    """Return the type within `constant(...)` and `public(...)`."""
-    annotation = declaration.tree.body[0].annotation
+def _struct_fields(rule_context: RuleContext) -> dict[str, dict[str, str]]:
+    """Return the type of each struct's fields, or of the elements in a list."""
+    structs: dict[str, dict[str, str]] = {}
+    fields: dict[str, str] = {}
+    for statement in _statements(rule_context):
+        match statement.tree.body:
+            case [ast.ClassDef(name=name)]:
+                fields = structs[name] = {}
+            case [ast.AnnAssign(target=ast.Name(id=name), annotation=annotation)]:
+                # Declarations further down don't replace the fields, which come first.
+                fields.setdefault(name, _element_type(annotation))
+    return structs
+
+
+def _element_type(annotation: ast.expr) -> str:
+    """Return the declared type without `constant(...)`, `public(...)` and the lists around it."""
     while True:
         match annotation:
-            case ast.Call(func=ast.Name(id="constant" | "public"), args=[annotation]):
+            case (
+                ast.Call(func=ast.Name(id="constant" | "public"), args=[annotation])
+                | ast.Subscript(
+                    value=ast.Name(id="DynArray"), slice=ast.Tuple(elts=[annotation, _])
+                )
+                | ast.Subscript(value=annotation)
+            ):
                 pass
             case _:
                 return ast.unparse(annotation)
@@ -366,9 +385,9 @@ class _WithElements(ast.NodeTransformer):
 class _OriginalConstants(Constants):
     """Tell numbers from runtime values in the original source."""
 
-    facts: SourceFacts = field(default_factory=SourceFacts)
-    # The declared type of every constant.
+    # The type of every constant and of each struct's fields, or of the elements in a list.
     types: dict[str, str] = field(default_factory=dict)
+    struct_fields: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def may_be_folded(self, node: ast.expr) -> bool:
         if isinstance(node, ast.Subscript):
@@ -380,11 +399,26 @@ class _OriginalConstants(Constants):
 
     def _is_address_member(self, node: ast.expr) -> bool:
         """Return whether it is read from the chain, and isn't a struct field of the same name."""
-        if not isinstance(node, ast.Attribute) or node.attr not in _ADDRESS_MEMBERS:
-            return False
-        structs = {name for name, fields in self.facts.struct_fields.items() if node.attr in fields}
-        receiver = infer_expr_type(ast.unparse(node.value), self.types, self.facts)
-        return not structs if receiver is None else receiver not in structs
+        return (
+            isinstance(node, ast.Attribute)
+            and node.attr in _ADDRESS_MEMBERS
+            and self._element_type_of(node.value) in {None, "address"}
+        )
+
+    def _element_type_of(self, node: ast.expr) -> str | None:
+        """Return the type of a constant, or of the elements in a list, unless it has no struct."""
+        match node:
+            case ast.Name(id=name):
+                return self.types.get(name)
+            case ast.Subscript(value=value) | ast.IfExp(body=value):
+                return self._element_type_of(value)
+            case ast.List(elts=elements):
+                return next(filter(None, map(self._element_type_of, elements)), None)
+            case ast.Attribute(value=value, attr=name) if name != "address":
+                struct = self._element_type_of(value)
+                # The fields of an imported struct aren't known, so they count as structs, too.
+                return struct and self.struct_fields.get(struct, {}).get(name, struct)
+        return None
 
     def made_of_numbers(self, node: ast.expr) -> bool:
         """Return whether no runtime value takes part in it, other than as a condition or index.
@@ -412,6 +446,8 @@ class _OriginalConstants(Constants):
                 yield from self._picks(element)
 
     def _is_made_of_numbers(self, node: ast.expr) -> bool:
+        if isinstance(node, ast.Attribute):
+            return not self._is_address_member(node) and self.made_of_numbers(node.value)
         match _indexed(node):
             case ast.List(elts=parts):
                 pass
@@ -470,13 +506,14 @@ def unsafe_width_diagnostics(rule_context: RuleContext) -> list[Diagnostic]:
         min(filter(None, (compiled, source_floor)), default=None),
     )
     types = {
-        name: _constant_type(statement) for name, _, statement in _constant_declarations(original)
+        name: _element_type(statement.tree.body[0].annotation)
+        for name, _, statement in _constant_declarations(original)
     }
     constants = replace(
         constants,
         names=constants.names | types.keys() | _BUILTIN_NUMBERS,
-        facts=original.facts,
         types=types,
+        struct_fields=_struct_fields(original),
     )
 
     def may_change(operand: ast.expr) -> bool:
@@ -491,22 +528,21 @@ def unsafe_width_diagnostics(rule_context: RuleContext) -> list[Diagnostic]:
         return all(map(constants.made_of_numbers, call.args)) or any(map(may_change, call.args))
 
     lines: set[int] = set()
-    for top_level in (True, False):
-        for statement in _statements(original, top_level=top_level):
-            calls = [
-                node
-                for node in ast.walk(statement.tree)
-                if isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id in _UNSAFE_ARITHMETIC
-            ]
-            # This changes the operands in place, and drops the elements that aren't picked.
-            _WithPicks(constants).visit(statement.tree)
-            lines.update(
-                line_number(original.source, statement.span(call)[0])
-                for call in calls
-                if has_uncertain_width(call)
-            )
+    for statement in _statements(original):
+        calls = [
+            node
+            for node in ast.walk(statement.tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in _UNSAFE_ARITHMETIC
+        ]
+        # This changes the operands in place, and drops the elements that aren't picked.
+        _WithPicks(constants).visit(statement.tree)
+        lines.update(
+            line_number(original.source, statement.span(call)[0])
+            for call in calls
+            if has_uncertain_width(call)
+        )
     return [
         Diagnostic(
             "VYD027",
@@ -805,11 +841,13 @@ def _operands_of_one_type(node: ast.expr) -> list[ast.expr]:
     return [operand for operand in operands if not isinstance(operand, ast.Compare)]
 
 
-def _statements(rule_context: RuleContext, *, top_level: bool) -> Iterator[Statement]:
-    """Yield the statements that Python can parse, at the top level or in functions."""
+def _statements(
+    rule_context: RuleContext, *, top_level: bool | None = None
+) -> Iterator[Statement]:
+    """Yield the statements that Python can parse, at the top level, in blocks, or both."""
     source, offsets = lone_cr_as_lf(rule_context.source), rule_context.line_offsets
     for tokens in logical_statement_tokens(source):
-        if top_level != (tokens[0].start[1] == 0):
+        if top_level not in {None, tokens[0].start[1] == 0}:
             continue
         if any(t.type == tokenize.NUMBER and len(t.string) > _MAX_DIGITS for t in tokens):
             continue
