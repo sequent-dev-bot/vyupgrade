@@ -37,13 +37,13 @@ import Token
 
 
 @pytest.mark.parametrize("bom", ["", "\ufeff"])
-@pytest.mark.parametrize("pragma_position", ["header", "body", "between-methods"])
+@pytest.mark.parametrize("pragma_position", ["header", "body", "between-methods", "tab-version"])
 def test_split_interface_keeps_module_pragma_in_original_block(
     tmp_path: Path, bom: str, pragma_position: str
 ) -> None:
     header = "interface Token:"
     member = "    def balanceOf(owner: address) -> uint256: view"
-    pragma = "#pragma optimize gas"
+    pragma = "#pragma\tversion 0.4.3" if pragma_position == "tab-version" else "#pragma optimize gas"
     if pragma_position == "header":
         member_declaration = f"{header}  {pragma}\n{member}\n"
     elif pragma_position == "body":
@@ -59,22 +59,57 @@ def test_split_interface_keeps_module_pragma_in_original_block(
     assert [file.path.name for file in result.generated] == ["Peer.vyi"]
 
 
-def test_split_interface_moves_between_method_comments_but_keeps_trailing_pragma(tmp_path: Path) -> None:
+@pytest.mark.parametrize("bom", ["", "\ufeff"])
+@pytest.mark.parametrize("trailer", ["#pragma optimize gas", "# A module comment."])
+@pytest.mark.parametrize("two_interfaces", [False, True])
+def test_split_interface_inserts_imports_after_unterminated_comment(
+    tmp_path: Path, bom: str, trailer: str, two_interfaces: bool,
+) -> None:
     source = """interface Token:
     def first() -> uint256: view
 # Both methods are views.
     def second() -> uint256: view
-#pragma optimize gas
 """
+    if two_interfaces:
+        source += "interface Peer:\n    def first() -> uint256: view\n"
+    path = tmp_path / "Main.vy"
 
-    result = split_interfaces_to_vyi(source, tmp_path / "Main.vy")
+    result = split_interfaces_to_vyi(bom + source + trailer, path)
 
-    assert result.source == "#pragma optimize gas\nimport Token\n"
-    (generated,) = result.generated
-    assert generated.source == (
+    imports = "import Token\nimport Peer\n" if two_interfaces else "import Token\n"
+    assert result.source == bom + trailer + "\n" + imports
+    assert result.generated[0].source == (
         "@view\n@external\ndef first() -> uint256: ...\n"
         "# Both methods are views.\n@view\n@external\ndef second() -> uint256: ...\n"
     )
+    assert split_interfaces_to_vyi(result.source, path).source == result.source
+
+
+@pytest.mark.parametrize("bom", ["", "\ufeff"])
+@pytest.mark.parametrize("separator", ["\u2028", "\x0c"], ids=["unicode", "form-feed"])
+def test_split_interface_keeps_comment_separators(tmp_path: Path, bom: str, separator: str) -> None:
+    header = f"# Module header{separator} still a comment.\n"
+    middle = f"# Between methods{separator} still a comment.\n"
+    tail = f"# Before the function{separator} still a comment.\n"
+    function = "@external\ndef f():\n    pass\n"
+    block = (
+        "interface Token:\n"
+        "    def first() -> uint256: view\n"
+        + middle
+        + "    def second() -> uint256: view\n"
+    )
+    path = tmp_path / "Main.vy"
+
+    result = split_interfaces_to_vyi(bom + header + block + tail + function, path)
+
+    assert result.source == bom + header + tail + "import Token\n" + function
+    (generated,) = result.generated
+    assert generated.source == (
+        "@view\n@external\ndef first() -> uint256: ...\n"
+        + middle
+        + "@view\n@external\ndef second() -> uint256: ...\n"
+    )
+    assert split_interfaces_to_vyi(result.source, path).source == result.source
 
 
 def test_split_interface_keeps_blank_lines_inside_strings(tmp_path: Path) -> None:

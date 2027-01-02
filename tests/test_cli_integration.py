@@ -3093,3 +3093,36 @@ def test_real_migration_enables_decimals_for_bom_prefixed_math_import(tmp_path: 
     validation = json.loads(report.read_text())["files"][0]["validation"]
     assert validation["source_compile"] == validation["target_compile"] == "passed"
     assert contract.read_text() == "\ufeffimport math\n" + body.replace("isqrt", "math.isqrt")
+
+
+@pytest.mark.parametrize("bom", ["", "\ufeff"])
+@pytest.mark.parametrize("tail", ["#pragma optimize gas", "# Before\u2028 function\n@external\ndef f():\n    pass\n"])
+def test_real_interface_split_preserves_comment_boundaries(tmp_path: Path, bom: str, tail: str) -> None:
+    entry = tmp_path / "Entry.vy"
+    pragma = bom + "#pragma version 0.4.3\n"
+    entry.write_text(
+        pragma
+        + "interface Token:\n    def first() -> uint256: view\n"
+        + "# Between\x0c methods\n    def second() -> uint256: view\n"
+        + tail
+    )
+    report = tmp_path / "result.json"
+    args = [
+        str(entry), "--write", "--split-interfaces", "--select", "VY120",
+        "--target-version", "0.4.3", "--report-json", str(report),
+    ]
+    if tail.endswith("\n"):
+        comment, _, function = tail.partition("\n")
+        expected = pragma + comment + "\nimport Token\n" + function
+    else:
+        expected = pragma + tail + "\nimport Token\n"
+
+    for _ in range(2):
+        assert main(args) == 0
+        assert entry.read_text() == expected
+        validation = json.loads(report.read_text())["files"][0]["validation"]
+        assert validation["source_compile"] == validation["target_compile"] == "passed"
+    assert (tmp_path / "Token.vyi").read_text() == (
+        "@view\n@external\ndef first() -> uint256: ...\n"
+        "# Between\x0c methods\n@view\n@external\ndef second() -> uint256: ...\n"
+    )

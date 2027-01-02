@@ -8,7 +8,18 @@ from pathlib import Path
 
 from .models import Fix, GeneratedFile
 from .rule_helpers import insert_import
-from .source import TextEdit, apply_edits, code_mask, find_matching, line_number, lone_cr_as_lf, span_is_code
+from .source import (
+    TextEdit,
+    apply_edits,
+    code_mask,
+    find_matching,
+    line_number,
+    line_offsets,
+    lone_cr_as_lf,
+    source_lines,
+    span_is_code,
+)
+from .versions import version_pragmas
 
 
 @dataclass(frozen=True)
@@ -65,7 +76,10 @@ def _has_module_pragma(source: str) -> bool:
     try:
         return any(
             token.type == tokenize.COMMENT
-            and token.string[1:].strip().startswith(("pragma ", "@version"))
+            and (
+                token.string[1:].strip().startswith(("pragma ", "@version"))
+                or next(version_pragmas(token.string), None) is not None
+            )
             for token in tokenize.generate_tokens(io.StringIO(lone_cr_as_lf(source)).readline)
         )
     except (IndentationError, tokenize.TokenError):
@@ -91,16 +105,16 @@ class _InterfaceBlock:
 
 def _top_level_interface_blocks(source: str) -> list[_InterfaceBlock]:
     mask = code_mask(source)
-    offsets = _line_offsets(source)
-    lines = source.splitlines(keepends=True)
+    offsets = line_offsets(source)
+    lines = source_lines(source)
     blocks: list[_InterfaceBlock] = []
     index = 0
     while index < len(lines):
         line = lines[index]
         start = offsets[index]
         match = re.match(
-            r"interface[ \t]+([A-Za-z_][A-Za-z0-9_]*)(?:[ \t]*\([^)]*\))?[ \t]*:[ \t]*(?:#.*)?(?:\n)?$",
-            line,
+            r"interface[ \t]+([A-Za-z_][A-Za-z0-9_]*)(?:[ \t]*\([^)]*\))?[ \t]*:[ \t]*(?:#.*)?$",
+            line.rstrip("\r\n"),
         )
         if match is None or not span_is_code(mask, start, start + match.end(1)):
             index += 1
@@ -133,14 +147,8 @@ def _top_level_interface_blocks(source: str) -> list[_InterfaceBlock]:
     return blocks
 
 
-def _line_offsets(source: str) -> list[int]:
-    offsets = [0]
-    for match in re.finditer("\n", source):
-        offsets.append(match.end())
-    return offsets
-
-
 def _existing_imports(source: str) -> set[str]:
+    source = lone_cr_as_lf(source)
     names: set[str] = set()
     mask = code_mask(source)
     for match in re.finditer(r"^[ \t]*import[ \t]+(.+)$", source, re.MULTILINE):
@@ -161,7 +169,7 @@ def _insert_imports(source: str, imports: list[str]) -> str:
 
 
 def _interface_body_to_vyi(body: str) -> str:
-    lines = _dedent_interface_body(body).splitlines(keepends=True)
+    lines = source_lines(_dedent_interface_body(body))
     output: list[str] = []
     index = 0
     while index < len(lines):
@@ -201,7 +209,7 @@ def _interface_body_to_vyi(body: str) -> str:
 
 
 def _dedent_interface_body(body: str) -> str:
-    lines = body.splitlines(keepends=True)
+    lines = source_lines(body)
     indents = [len(line) - len(line.lstrip(" \t")) for line in lines]
     code_indents = [
         indent for line, indent in zip(lines, indents, strict=True)
@@ -232,9 +240,9 @@ def _interface_def_stub(header: str, mutability: str | None) -> str:
         return re.sub(
             rf":[ \t]*{re.escape(mutability)}([ \t]*(?:#.*)?)$",
             r": ...\1",
-            header.rstrip("\n"),
+            header.rstrip("\r\n"),
         )
-    return re.sub(r":[ \t]*(?:#.*)?$", ": ...", header.rstrip("\n"))
+    return re.sub(r":[ \t]*(?:#.*)?$", ": ...", header.rstrip("\r\n"))
 
 
 def _interface_stub_lines(stub: str, mutability: str | None) -> list[str]:
