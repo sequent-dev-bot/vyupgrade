@@ -3456,3 +3456,55 @@ def test_real_split_interface_keeps_shadowed_interface_inline(tmp_path: Path, sh
     assert main(args) == 0
     assert "interface Token:" in contract.read_text()
     assert not (tmp_path / "Token.vyi").exists()
+
+
+@pytest.mark.parametrize(("pragma", "operand"), [
+    ("0.3.x", "100 + 0"),
+    ("0.3.x", "1000 - 900"),
+    ("0.3.9", "1000 - 900"),
+])
+def test_unsafe_constant_width_blocks_writes_and_exports(
+    tmp_path: Path, pragma: str, operand: str,
+) -> None:
+    contract = tmp_path / "Entry.vy"
+    original = (
+        f"# @version {pragma}\n@external\ndef f() -> int256:\n"
+        f"    return convert(unsafe_add({operand}, 50), int256)\n"
+    )
+    contract.write_text(original)
+    report = tmp_path / "report.json"
+    output = tmp_path / "closure"
+    archive = tmp_path / "closure.zip"
+
+    assert main([
+        str(contract), "--target-version", "0.4.0", "--write",
+        "--include-dependencies", "--closure-output", str(output), "--closure-archive", str(archive),
+        "--report-json", str(report),
+    ]) == 5
+
+    payload = json.loads(report.read_text())
+    root = payload["files"][0]
+    assert root["validation"]["source_compile"] == root["validation"]["target_compile"] == "passed"
+    assert root["validation"]["abi_equal"] is True
+    assert any(diagnostic["rule"] == "VYD027" for diagnostic in root["diagnostics"])
+    assert contract.read_text() == original
+    assert not output.exists()
+    assert not archive.exists()
+
+
+@pytest.mark.parametrize("target", ["0.4.3", "0.5.0b3"])
+def test_real_split_keeps_form_feed_members_inline(tmp_path: Path, target: str) -> None:
+    contract = tmp_path / "Entry.vy"
+    body = (
+        "interface Token:\n"
+        " \f    def first(): view\n"
+        "\f\f    def second(): view\n"
+        "\n@external\n@view\ndef first():\n    pass\n"
+        "\n@external\n@view\ndef second():\n    pass\n"
+        "\nimplements: Token\n"
+    )
+    contract.write_text("# @version 0.2\n" + body)
+
+    assert main([str(contract), "--write", "--split-interfaces", "--target-version", target]) == 0
+    assert contract.read_text() == f"#pragma version {target}\n" + body
+    assert not (tmp_path / "Token.vyi").exists()

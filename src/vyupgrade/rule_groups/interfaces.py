@@ -27,6 +27,7 @@ from ..source import (
     replace_identifier,
     split_top_level_arg_spans,
     span_is_code,
+    source_lines,
 )
 from .external_call_helpers import external_call_matches
 from .legacy_interfaces import IMPORT_RENAMES
@@ -1038,7 +1039,7 @@ def _absolute_relative_imports(
 
 def _implements_tuple(rule_context: RuleContext) -> tuple[str, list[Fix], list[Diagnostic]]:
     source = rule_context.source
-    lines = source.splitlines(keepends=True)
+    lines = source_lines(source)
     offsets = _line_offsets(source)
     mask = rule_context.code_mask
     declarations: list[tuple[int, str, str]] = []
@@ -1098,7 +1099,7 @@ def _interface_default_ellipsis(
     rule_context: RuleContext,
 ) -> tuple[str, list[Fix], list[Diagnostic]]:
     source = rule_context.source
-    lines = source.splitlines(keepends=True)
+    lines = source_lines(source)
     offsets = _line_offsets(source)
     mask = rule_context.code_mask
     interface_indent: int | None = None
@@ -1157,7 +1158,7 @@ def _interface_default_function(
     rule_context: RuleContext,
 ) -> tuple[str, list[Fix], list[Diagnostic]]:
     source = rule_context.source
-    lines = source.splitlines(keepends=True)
+    lines = source_lines(source)
     offsets = _line_offsets(source)
     mask = rule_context.code_mask
     interface_indent: int | None = None

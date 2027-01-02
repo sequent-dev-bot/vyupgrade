@@ -582,3 +582,27 @@ def ping():
     migrated = _deploy(path, result.source, "0.5.0b2")
     assert _call(original, "probe()") == 0
     assert _call(migrated, "probe()") == 0
+
+
+@pytest.mark.parametrize(("pragma", "index"), [("0.2", "a - b"), ("0.3.x", "unsafe_sub(a, b)")])
+def test_legacy_range_signed_array_index_preserves_execution(tmp_path, pragma, index):
+    deployments = _migration_pair(tmp_path, f"""# @version {pragma}
+@external
+@view
+def f(a: int128, b: int128) -> uint256:
+    xs: uint256[2] = [10, 20]
+    return xs[{index}]
+""")
+    for a, b, expected in [(-1, -2, 20), (1, 1, 10), (-2, -1, "revert"), (1, -2, "revert")]:
+        for deployment in deployments:
+            assert _outcome(deployment, "f(int128,int128)", a, b) == expected
+
+
+def test_nonwrapping_unsafe_literal_cast_preserves_execution(tmp_path):
+    deployments = _migration_pair(tmp_path, """# @version 0.3.10
+@external
+def f() -> int256:
+    return convert(unsafe_mul(10**32, 3), int256)
+""")
+    for deployment in deployments:
+        assert _call(deployment, "f()") == 3 * 10**32
