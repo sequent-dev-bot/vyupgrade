@@ -3327,8 +3327,9 @@ def test_split_interface_import_follows_complete_from_import(tmp_path: Path) -> 
     assert (tmp_path / "Stay.vyi").read_bytes() == b"@view\n@external\ndef ping(): ...\n"
 
 
-@pytest.mark.parametrize("mixed_lock", [False, True], ids=["single-version", "mixed-versions"])
-def test_real_modern_project_source_keeps_locked_setuptools(tmp_path: Path, mixed_lock: bool) -> None:
+@pytest.mark.parametrize("project_kind", ["locked", "mixed-lock", "unlocked", "stale-lock", "workspace"])
+def test_real_modern_project_source_keeps_setuptools(tmp_path: Path, project_kind: str) -> None:
+    mixed_lock = project_kind == "mixed-lock"
     dependencies = (
         [
             "vyper==0.2.16; python_version < '3.10'",
@@ -3339,14 +3340,43 @@ def test_real_modern_project_source_keeps_locked_setuptools(tmp_path: Path, mixe
         if mixed_lock else ["vyper==0.4.3", "setuptools==82.0.0"]
     )
     requires_python = ">=3.8,<3.14" if mixed_lock else ">=3.11,<3.14"
-    (tmp_path / "pyproject.toml").write_text(
+    manifest = (
         "[project]\n"
         'name = "contracts"\nversion = "0.1.0"\n'
         f'requires-python = "{requires_python}"\n'
         f"dependencies = {json.dumps(dependencies)}\n"
     )
-    subprocess.run([find_uv_bin(), "lock", "--project", str(tmp_path), "--python", "3.11"], check=True)
-    contract = tmp_path / "Entry.vy"
+    project = tmp_path
+    if project_kind == "workspace":
+        project = tmp_path / "modern"
+        project.mkdir()
+        manifest = manifest.replace('name = "contracts"', 'name = "modern"').replace(
+            'dependencies = ["vyper==0.4.3", "setuptools==82.0.0"]\n',
+            'dependencies = ["setuptools==82.0.0"]\n'
+            '[project.optional-dependencies]\ncompile = ["vyper==0.4.3"]\n',
+        )
+        legacy = tmp_path / "legacy"
+        legacy.mkdir()
+        (legacy / "pyproject.toml").write_text(
+            '[project]\nname = "legacy"\nversion = "0.1.0"\n'
+            f'requires-python = "{requires_python}"\n'
+            '[project.optional-dependencies]\ncompile = ["vyper==0.2.16"]\n'
+        )
+        (tmp_path / "pyproject.toml").write_text(
+            '[tool.uv.workspace]\nmembers = ["modern", "legacy"]\n'
+            '[tool.uv]\nconflicts = [[{ package = "modern", extra = "compile" }, '
+            '{ package = "legacy", extra = "compile" }]]\n'
+        )
+    pyproject = project / "pyproject.toml"
+    pyproject.write_text(
+        manifest.replace("setuptools==82.0.0", "setuptools<82")
+        if project_kind == "stale-lock" else manifest
+    )
+    if project_kind != "unlocked":
+        subprocess.run([find_uv_bin(), "lock", "--project", str(tmp_path), "--python", "3.11"], check=True)
+    if project_kind == "stale-lock":
+        pyproject.write_text(manifest)
+    contract = project / "Entry.vy"
     source = "# @version ^0.2\nvalue: public(uint256)\n"
     contract.write_text(source)
     config = Config(paths=(contract,), source_python="3.11")
@@ -3357,7 +3387,8 @@ def test_real_modern_project_source_keeps_locked_setuptools(tmp_path: Path, mixe
 
     result = migration.source_compile
     assert result.status == "passed", result.stderr
-    assert result.compiler_authority == "project-lock"
+    expected_authority = "project-manifest" if project_kind in {"unlocked", "stale-lock"} else "project-lock"
+    assert result.compiler_authority == expected_authority
     assert result.resolved_compiler == "0.4.3"
     assert result.command is not None and "setuptools<82" not in result.command
     assert result.dependency_context is not None
@@ -3402,4 +3433,26 @@ def test_real_legacy_pragma_cr_source_can_migrate_with_split_interfaces(tmp_path
         "#pragma version 0.4.3\ninterface Token:\n    def token() -> address: view\n\n"
         "@external\ndef inspect_token(token: address) -> address:\n    return staticcall Token(token).token()\n"
     )
+    assert not (tmp_path / "Token.vyi").exists()
+
+
+@pytest.mark.parametrize("shadow", ["self", "sibling", "search-path"])
+def test_real_split_interface_keeps_shadowed_interface_inline(tmp_path: Path, shadow: str) -> None:
+    contract = tmp_path / ("Token.vy" if shadow == "self" else "Main.vy")
+    block = (
+        "interface Token:\n    def token() -> address: view\n\n"
+        "@external\ndef read(token: address) -> address:\n"
+        "    return Token(token).token()\n"
+    )
+    contract.write_text("# @version 0.2\n" + block)
+    args = [str(contract), "--write", "--split-interfaces", "--target-version", "0.4.3"]
+    if shadow != "self":
+        root = tmp_path / "external" if shadow == "search-path" else tmp_path
+        root.mkdir(exist_ok=True)
+        (root / "Token.vy").write_text("#pragma version 0.4.3\n")
+        if shadow == "search-path":
+            args.extend(("--compiler-search-paths", str(root)))
+
+    assert main(args) == 0
+    assert "interface Token:" in contract.read_text()
     assert not (tmp_path / "Token.vyi").exists()

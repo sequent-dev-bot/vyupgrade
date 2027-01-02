@@ -240,7 +240,7 @@ def prepare_migrations(
             ).source_can_migrate_to_target()
             and _rule_enabled("VY120", source_version, config)
         ):
-            split = split_interfaces_to_vyi(rewrite.source, request.path)
+            split = split_interfaces_to_vyi(rewrite.source, request.path, snapshot=snapshot)
             rewrite.source = split.source
             rewrite.fixes.extend(split.fixes)
             rewrite.generated_files.extend(split.generated)

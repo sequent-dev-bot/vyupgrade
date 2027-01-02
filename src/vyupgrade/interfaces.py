@@ -6,6 +6,7 @@ import re
 import tokenize
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .models import Fix, GeneratedFile
 from .rule_helpers import insert_import
@@ -22,6 +23,9 @@ from .source import (
 )
 from .versions import infer_pragma
 
+if TYPE_CHECKING:
+    from .compiler import ImportClosure
+
 
 @dataclass(frozen=True)
 class InterfaceSplitResult:
@@ -30,7 +34,9 @@ class InterfaceSplitResult:
     fixes: tuple[Fix, ...]
 
 
-def split_interfaces_to_vyi(source: str, path: Path) -> InterfaceSplitResult:
+def split_interfaces_to_vyi(
+    source: str, path: Path, *, snapshot: ImportClosure | None = None,
+) -> InterfaceSplitResult:
     original = source
     source = source.removeprefix("\ufeff")
     bom = "\ufeff" if source != original else ""
@@ -44,7 +50,16 @@ def split_interfaces_to_vyi(source: str, path: Path) -> InterfaceSplitResult:
     import_lines: list[str] = []
     existing_imports = _existing_imports(source)
 
+    search_roots = (path.parent,)
+    occupied_modules = {path.name}
+    if snapshot is not None:
+        search_roots += (*snapshot.import_roots, snapshot.common_root)
+        occupied_modules.update(member.name for member in snapshot.layouts.values())
+
     for block in blocks:
+        module = f"{block.name}.vy"
+        if module in occupied_modules or any((root / module).is_file() for root in search_roots):
+            continue
         block_source = source[block.start : block.end]
         if _has_module_pragma(block_source) or infer_pragma(block_source) is not None:
             continue
@@ -91,7 +106,7 @@ def _can_extract(following_source: str, stub: str) -> bool:
         line for line in source_lines(following_source)
         if line.strip() and not line.lstrip().startswith("#")
     )
-    if next(following, "").startswith((" ", "\t")):
+    if next(following, "").startswith((" ", "\t", "\f")):
         return False
     try:
         methods = ast.parse(stub).body

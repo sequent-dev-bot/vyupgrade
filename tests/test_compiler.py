@@ -573,7 +573,7 @@ dev-dependencies = ["vyper==0.4.1"]
         encoding="utf-8",
     )
     monkeypatch.setattr("vyupgrade.compiler._COMPILER_ENVIRONMENT_ROOT", tmp_path / "environments")
-    monkeypatch.setattr("vyupgrade.compiler._PROVISIONED_ENVIRONMENTS", set())
+    monkeypatch.setattr("vyupgrade.compiler._PROVISIONED_ENVIRONMENTS", {})
     monkeypatch.setattr("vyupgrade.compiler._PROVISIONING_LOCKS", {})
     calls: list[list[str]] = []
 
@@ -732,7 +732,7 @@ def _isolated_contract(tmp_path, monkeypatch) -> Path:
     contract.write_text("#pragma version 0.4.1\n", encoding="utf-8")
     monkeypatch.setattr("vyupgrade.compiler._nearest_pyproject", lambda _path: None)
     monkeypatch.setattr("vyupgrade.compiler._COMPILER_ENVIRONMENT_ROOT", tmp_path / "environments")
-    monkeypatch.setattr("vyupgrade.compiler._PROVISIONED_ENVIRONMENTS", set())
+    monkeypatch.setattr("vyupgrade.compiler._PROVISIONED_ENVIRONMENTS", {})
     monkeypatch.setattr("vyupgrade.compiler._PROVISIONING_LOCKS", {})
     return contract
 
