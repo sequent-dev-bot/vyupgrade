@@ -395,15 +395,15 @@ class _OriginalConstants(Constants):
                 is_folded and self.may_be_folded(_indexed(pick))
                 for pick, is_folded in self._picks(node)
             )
-        return not self._is_address_member(node) and super().may_be_folded(node)
+        # No source compiler folded a struct field.
+        return not isinstance(node, ast.Attribute) and super().may_be_folded(node)
 
-    def _is_address_member(self, node: ast.expr) -> bool:
+    def _is_address_member(self, node: ast.Attribute) -> bool:
         """Return whether it is read from the chain, and isn't a struct field of the same name."""
-        return (
-            isinstance(node, ast.Attribute)
-            and node.attr in _ADDRESS_MEMBERS
-            and self._element_type_of(node.value) in {None, "address"}
-        )
+        return node.attr in _ADDRESS_MEMBERS and self._element_type_of(node.value) in {
+            None,
+            "address",
+        }
 
     def _element_type_of(self, node: ast.expr) -> str | None:
         """Return the type of a constant, or of the elements in a list, unless it has no struct."""
@@ -425,11 +425,10 @@ class _OriginalConstants(Constants):
 
         If a fixed index has no known value, one element without a runtime value is enough.
         """
-        return any(self._is_made_of_numbers(pick) for pick, _ in self._picks(node))
+        return any(self._is_made_of_numbers(*pick) for pick in self._picks(node))
 
     def _picks(self, node: ast.expr) -> Iterator[tuple[ast.expr, bool]]:
-        """Yield each element that fixed indexes may pick, and whether none of its indexes is left
-        for when the contract runs."""
+        """Yield each element that fixed indexes may pick, and whether all its indexes are fixed."""
         if not isinstance(node, ast.Subscript):
             yield node, True
             return
@@ -445,10 +444,14 @@ class _OriginalConstants(Constants):
             for element in elements:
                 yield from self._picks(element)
 
-    def _is_made_of_numbers(self, node: ast.expr) -> bool:
-        if isinstance(node, ast.Attribute):
-            return not self._is_address_member(node) and self.made_of_numbers(node.value)
+    def _is_made_of_numbers(self, node: ast.expr, is_fixed: bool) -> bool:
         match _indexed(node):
+            case ast.Attribute(value=value) as member:
+                return (
+                    is_fixed
+                    and not self._is_address_member(member)
+                    and self.made_of_numbers(value)
+                )
             case ast.List(elts=parts):
                 pass
             case ast.IfExp(body=left, orelse=right) | ast.BinOp(left=left, right=right):

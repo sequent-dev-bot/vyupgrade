@@ -299,6 +299,33 @@ def f(given: Limits, n: uint256) -> uint256:
     assert apply_rules(source, config()).unsafe_arithmetic_width is refused
 
 
+@pytest.mark.parametrize(
+    ("call", "refused"),
+    [
+        ("unsafe_add(~CONFIG.size % 3, 1)", True),
+        ("unsafe_add(~CONFIG.size % 3, n)", False),
+        ("unsafe_add(CONFIG.sizes[1], 1)", True),
+        ("unsafe_add(CONFIG.sizes[n], 1)", False),
+        ("unsafe_add([5, 6][CONFIG.size], 1)", True),
+        ("unsafe_add([5, n][CONFIG.size], 1)", False),
+    ],
+)
+def test_field_of_a_constant_struct_is_a_number_that_was_never_folded(
+    config, call: str, refused: bool
+) -> None:
+    source = f"""# @version 0.3.4
+struct Config:
+    size: uint256
+    sizes: uint256[2]
+CONFIG: constant(Config) = Config({{size: 1, sizes: [1, 2]}})
+
+@external
+def f(n: uint256) -> uint256:
+    return {call}
+"""
+    assert apply_rules(source, config()).unsafe_arithmetic_width is refused
+
+
 def test_field_of_an_imported_struct_is_a_number(config) -> None:
     source = """# @version >=0.3.8
 import limits
