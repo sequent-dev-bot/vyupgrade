@@ -30,6 +30,10 @@ from ..source import (
     split_top_level_args,
     span_is_code,
 )
+from ..versions import VyperVersion
+
+
+_PER_FUNCTION_LOCK_VERSIONS = frozenset(map(VyperVersion, ("0.2.15", "0.2.16", "0.3.0")))
 
 
 def _constructor_deploy(rule_context: RuleContext) -> tuple[str, list[Fix], list[Diagnostic]]:
@@ -935,6 +939,23 @@ def _nonreentrant(
         )
     if len(locks) > 1 and not rule_context.config.aggressive:
         return source, fixes, diagnostics
+    if len(locks) == 1 and len(matches) > 1 and (
+        affected_versions := _PER_FUNCTION_LOCK_VERSIONS.intersection(
+            rule_context.migration.source_pragma.versions
+        )
+    ):
+        if rule_context.is_enabled("VYD026"):
+            versions = ", ".join(map(str, sorted(affected_versions)))
+            diagnostics.append(
+                Diagnostic(
+                    "VYD026",
+                    line_number(source, matches[0].start()),
+                    f"Vyper {versions} can use separate guards for the same lock name. "
+                    "Use --aggressive to apply VY090",
+                )
+            )
+        if not rule_context.config.aggressive:
+            return source, fixes, diagnostics
     if not rule_context.is_enabled("VY090"):
         return source, fixes, diagnostics
     diagnostics.extend(
@@ -993,6 +1014,7 @@ POST_NUMERIC_RULES = (
         changes=(
             crossing("VY090", (0, 4, 0)),
             crossing("VYD002", (0, 4, 0)),
+            crossing("VYD026", (0, 4, 0)),
         ),
     ),
 )

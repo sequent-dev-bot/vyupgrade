@@ -733,3 +733,34 @@ def f():
 
     assert "@internal\n@nonreentrant\ndef _reentrant" in result.source
     assert "@external\n@nonreentrant\ndef f" in result.source
+
+
+@pytest.mark.parametrize(
+    ("pragma", "aggressive", "preserved"),
+    [
+        ("0.2", False, True),
+        ("^0.2", False, True),
+        ("0.2.16", False, True),
+        ("0.2", True, False),
+        ("0.3.10", False, False),
+    ],
+)
+def test_shared_named_locks_keep_per_function_guards(
+    config, pragma: str, aggressive: bool, preserved: bool
+) -> None:
+    source = f'''# @version {pragma}
+@external
+@nonreentrant("key")
+def first():
+    pass
+
+@external
+@nonreentrant("key")
+def second():
+    pass
+'''
+
+    result = apply_rules(source, config(aggressive=aggressive))
+
+    assert ('@nonreentrant("key")' in result.source) is preserved
+    assert ("VYD026" in {item.rule for item in result.diagnostics}) == (pragma != "0.3.10")

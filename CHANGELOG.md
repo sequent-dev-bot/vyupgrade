@@ -6,6 +6,9 @@
   Try the named minor line first for `^0.2` and `^0.3`. Use a successful
   compile without storage layout when no compiler in its group passes with
   complete artifacts.
+- Require `--aggressive` to merge repeated named locks when the source
+  directive admits a Vyper release that can allocate per-function guards
+  (`VYD026`).
 
 ## 0.11.0 - 2026-11-18
 

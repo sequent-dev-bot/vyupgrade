@@ -80,7 +80,8 @@ class SourcePragma:
         clauses = _parse_clauses(spec) if pep is None else []
         try:
             npm = NpmSpec(_npm_version_text(spec.strip()))
-        except ValueError:
+        except (ValueError, AttributeError):
+            # NpmSpec raises AttributeError for some invalid hyphen ranges.
             npm = None
 
         if pep is None:
@@ -123,7 +124,7 @@ class SourcePragma:
             return ((str(self.versions[-1]),),)
 
         groups = (candidates,)
-        caret_minor = re.fullmatch(r"\^v?(\d+)\.(\d+)", (self.spec or "").strip())
+        caret_minor = re.fullmatch(r"\^\s*v?(\d+)\.(\d+)", (self.spec or "").strip())
         if caret_minor:
             minor = (int(caret_minor[1]), int(caret_minor[2]))
             named_line = tuple(version for version in candidates if version.release[:2] == minor)

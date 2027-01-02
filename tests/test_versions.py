@@ -107,6 +107,8 @@ def test_source_validation_compiler_uses_newest_target_bounded_version() -> None
         ("~0.2", ("0.2.16", "0.2.1")),
         ("0.2.x", ("0.2.16", "0.2.1")),
         ("^0.3", ("0.3.10", "0.3.0", "0.5.0b2", "0.4.0")),
+        ("^ 0.3", ("0.3.10", "0.3.0", "0.5.0b2", "0.4.0")),
+        ("0.2.1 - 0.2.16", ("0.2.16", "0.2.1")),
         ("0.3", ("0.3.9", "0.3.0")),
         ("^0.4", ("0.5.0b2", "0.4.0")),
         ("0.4", ("0.4.0",)),
@@ -122,6 +124,12 @@ def test_source_validation_uses_each_release_pragma_rules(
     pragma: str, compilers: tuple[str, ...]
 ) -> None:
     assert compiler_versions_for_source_validation(pragma, "0.5.0b2") == compilers
+
+
+def test_malformed_npm_range_uses_source_pragma_fallback() -> None:
+    pragma = SourcePragma.parse("0.2.16 - audited")
+    assert not pragma.readable
+    assert pragma.versions == (VyperVersion("0.2.16"),)
 
 
 def test_legacy_pragmas_resolve_floor_and_exactness() -> None:
