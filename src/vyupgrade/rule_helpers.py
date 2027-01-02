@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import ast
+import io
 import re
+import tokenize
 from pathlib import Path
 
 from .analysis import SourceFacts, indexed_value_type
@@ -136,14 +138,31 @@ def implemented_interface_names(source: str) -> set[str]:
 def insert_import(source: str, line: str) -> str:
     lines = source_lines(source)
     insert_at = _import_prelude_end(source, lines)
-    while insert_at < len(lines) and lines[insert_at].startswith("import "):
-        insert_at += 1
-    while insert_at < len(lines) and lines[insert_at].startswith("from "):
-        insert_at += 1
+    insert_at = _import_statements_end(lines, insert_at)
     if insert_at and not lines[insert_at - 1].endswith(("\n", "\r")):
         lines[insert_at - 1] += "\n"
     lines.insert(insert_at, line)
     return "".join(lines)
+
+
+def _import_statements_end(lines: list[str], start: int) -> int:
+    tokens = tokenize.generate_tokens(io.StringIO("".join(lines[start:]), newline=None).readline)
+    end = start
+    seen_from = False
+    try:
+        for first in tokens:
+            if first.start[0] != end - start + 1 or first.string not in ("import", "from"):
+                break
+            if seen_from and first.string == "import":
+                break
+            seen_from = first.string == "from"
+            for token in tokens:
+                if token.type == tokenize.NEWLINE:
+                    end = start + token.end[0]
+                    break
+    except (IndentationError, tokenize.TokenError):
+        pass
+    return end
 
 
 def _import_prelude_end(source: str, lines: list[str]) -> int:

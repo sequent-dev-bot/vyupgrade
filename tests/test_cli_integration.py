@@ -3126,3 +3126,50 @@ def test_real_interface_split_preserves_comment_boundaries(tmp_path: Path, bom: 
         "@view\n@external\ndef first() -> uint256: ...\n"
         "# Between\x0c methods\n@view\n@external\ndef second() -> uint256: ...\n"
     )
+
+
+@pytest.mark.parametrize("bom", ["", "\ufeff"])
+@pytest.mark.parametrize("ending", ["\n", "\r\n"], ids=["lf", "crlf"])
+@pytest.mark.parametrize(
+    "existing_import",
+    ["from . import (\n    helper,\n)\n", "from . import \\\n    helper\n", "import helper  # Helpers for Pool, Token\n"],
+)
+def test_real_first_interface_preserves_complete_imports(
+    tmp_path: Path, bom: str, ending: str, existing_import: str,
+) -> None:
+    contract = tmp_path / "Main.vy"
+    (tmp_path / "helper.vy").write_text("VALUE: constant(uint256) = 1\n")
+    interface = "interface Token:  # Called from f\n    def token() -> address: view\n"
+    function = "@external\ndef f(token: Token) -> address:\n    return staticcall token.token()\n"
+    contract.write_bytes((bom + interface + existing_import + function).replace("\n", ending).encode())
+
+    assert main([
+        str(contract), "--write", "--split-interfaces", "--select", "VY120",
+        "--source-version", "0.4.3", "--target-version", "0.4.3",
+    ]) == 0
+
+    expected = bom + existing_import.replace("\n", ending) + "import Token\n" + function.replace("\n", ending)
+    assert contract.read_bytes() == expected.encode()
+    assert (tmp_path / "Token.vyi").read_text() == "@view\n@external\ndef token() -> address: ...\n"
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_real_bom_first_interface_with_separate_mutability(tmp_path: Path, ending: str) -> None:
+    contract = tmp_path / "Main.vy"
+    function = "@external\ndef f(token: Token) -> address:\n    return staticcall token.token()\n"
+    contract.write_bytes(
+        ("\ufeffinterface Token:  # Called from f\n"
+         "    def token() -> address:\n        view  # Read-only\n" + function)
+        .replace("\n", ending).encode()
+    )
+    args = [
+        str(contract), "--write", "--split-interfaces", "--select", "VY120",
+        "--source-version", "0.4.3", "--target-version", "0.4.3",
+    ]
+
+    assert main(args) == 0
+    written = contract.read_bytes()
+    assert written.decode().replace("\r\n", "\n") == "\ufeffimport Token\n" + function
+    assert (tmp_path / "Token.vyi").read_text() == "# Read-only\n@view\n@external\ndef token() -> address: ...\n"
+    assert main(args) == 0
+    assert contract.read_bytes() == written

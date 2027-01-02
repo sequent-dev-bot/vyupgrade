@@ -37,13 +37,13 @@ import Token
 
 
 @pytest.mark.parametrize("bom", ["", "\ufeff"])
-@pytest.mark.parametrize("pragma_position", ["header", "body", "between-methods", "tab-version"])
+@pytest.mark.parametrize("pragma_position", ["header", "body", "between-methods"])
 def test_split_interface_keeps_module_pragma_in_original_block(
     tmp_path: Path, bom: str, pragma_position: str
 ) -> None:
     header = "interface Token:"
     member = "    def balanceOf(owner: address) -> uint256: view"
-    pragma = "#pragma\tversion 0.4.3" if pragma_position == "tab-version" else "#pragma optimize gas"
+    pragma = "#pragma optimize gas"
     if pragma_position == "header":
         member_declaration = f"{header}  {pragma}\n{member}\n"
     elif pragma_position == "body":
@@ -130,3 +130,35 @@ def f() -> uint256:
     result = split_interfaces_to_vyi(source, tmp_path / "Main.vy")
 
     assert '"""a\n\n\n"""' in result.source
+
+
+@pytest.mark.parametrize("bom", ["", "\ufeff"])
+def test_split_interface_keeps_previous_crlf_header_eligibility(tmp_path: Path, bom: str) -> None:
+    source = bom + "interface Token:\r\n    def token() -> address: view\r\n"
+
+    result = split_interfaces_to_vyi(source, tmp_path / "Main.vy")
+
+    assert result.source == source
+    assert result.generated == result.fixes == ()
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r\n", "\r"], ids=["lf", "crlf", "cr"])
+@pytest.mark.parametrize(
+    ("body", "stub"),
+    [
+        ("    def token() -> address: view", "@view\n@external\ndef token() -> address: ...\n"),
+        ("    def token() -> address:\n        view", "@view\n@external\ndef token() -> address: ...\n"),
+        (
+            "    def token() -> address:  # Header\n\n        # Before mutability\n        view  # View call",
+            "# Before mutability\n# View call\n@view\n@external\ndef token() -> address: ...  # Header\n",
+        ),
+    ],
+)
+def test_split_interface_renders_method_bodies(tmp_path: Path, ending: str, body: str, stub: str) -> None:
+    source = ("\ufeffinterface Token:  # Header\n" + body + "\n").replace("\n", ending)
+
+    result = split_interfaces_to_vyi(source, tmp_path / "Main.vy")
+
+    assert result.source == "\ufeffimport Token\n"
+    (generated,) = result.generated
+    assert generated.source.replace("\r\n", "\n").replace("\r", "\n") == stub

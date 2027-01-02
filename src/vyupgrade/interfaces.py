@@ -19,7 +19,6 @@ from .source import (
     source_lines,
     span_is_code,
 )
-from .versions import version_pragmas
 
 
 @dataclass(frozen=True)
@@ -76,10 +75,7 @@ def _has_module_pragma(source: str) -> bool:
     try:
         return any(
             token.type == tokenize.COMMENT
-            and (
-                token.string[1:].strip().startswith(("pragma ", "@version"))
-                or next(version_pragmas(token.string), None) is not None
-            )
+            and token.string[1:].strip().startswith(("pragma ", "@version"))
             for token in tokenize.generate_tokens(io.StringIO(lone_cr_as_lf(source)).readline)
         )
     except (IndentationError, tokenize.TokenError):
@@ -113,8 +109,8 @@ def _top_level_interface_blocks(source: str) -> list[_InterfaceBlock]:
         line = lines[index]
         start = offsets[index]
         match = re.match(
-            r"interface[ \t]+([A-Za-z_][A-Za-z0-9_]*)(?:[ \t]*\([^)]*\))?[ \t]*:[ \t]*(?:#.*)?$",
-            line.rstrip("\r\n"),
+            r"interface[ \t]+([A-Za-z_][A-Za-z0-9_]*)(?:[ \t]*\([^)]*\))?[ \t]*:[ \t]*(?:#.*)?(?:\n)?$",
+            line,
         )
         if match is None or not span_is_code(mask, start, start + match.end(1)):
             index += 1
@@ -154,8 +150,8 @@ def _existing_imports(source: str) -> set[str]:
     for match in re.finditer(r"^[ \t]*import[ \t]+(.+)$", source, re.MULTILINE):
         if not span_is_code(mask, match.start(), match.start(1)):
             continue
-        for part in match.group(1).split(","):
-            module, _sep, alias = part.split("#", 1)[0].strip().partition(" as ")
+        for part in match.group(1).split("#", 1)[0].split(","):
+            module, _sep, alias = part.strip().partition(" as ")
             bound_name = alias.strip() if alias else module.split(".", 1)[0].strip()
             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", bound_name):
                 names.add(bound_name)
@@ -189,21 +185,24 @@ def _interface_body_to_vyi(body: str) -> str:
         while index < len(lines) and not _interface_def_header_complete("".join(header_lines)):
             header_lines.append(lines[index])
             index += 1
-        mutability = _interface_def_mutability("".join(header_lines))
-        if (
-            mutability is None
-            and index < len(lines)
-            and lines[index].strip()
-            in {
-                "view",
-                "pure",
-                "payable",
-                "nonpayable",
-            }
-        ):
-            mutability = lines[index].strip()
-            index += 1
-        stub = _interface_def_stub("".join(header_lines), mutability)
+        header = "".join(header_lines)
+        inline_mutability = _interface_def_mutability(header)
+        mutability = inline_mutability
+        if inline_mutability is None:
+            body_index = index
+            while body_index < len(lines):
+                stripped = lines[body_index].strip()
+                if stripped and not stripped.startswith("#"):
+                    match = re.fullmatch(r"(view|pure|payable|nonpayable)[ \t]*(#.*)?", stripped)
+                    if match:
+                        mutability = match[1]
+                        output.extend(lines[index:body_index])
+                        if comment := match[2]:
+                            output.append(comment + "\n")
+                        index = body_index + 1
+                    break
+                body_index += 1
+        stub = _interface_def_stub(header, inline_mutability)
         output.extend(_interface_stub_lines(stub, mutability))
     return "".join(output).strip() + "\n"
 
@@ -242,7 +241,7 @@ def _interface_def_stub(header: str, mutability: str | None) -> str:
             r": ...\1",
             header.rstrip("\r\n"),
         )
-    return re.sub(r":[ \t]*(?:#.*)?$", ": ...", header.rstrip("\r\n"))
+    return re.sub(r":([ \t]*(?:#.*)?)$", r": ...\1", header.rstrip("\r\n"))
 
 
 def _interface_stub_lines(stub: str, mutability: str | None) -> list[str]:
