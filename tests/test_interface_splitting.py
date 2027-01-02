@@ -168,17 +168,20 @@ def test_split_interface_renders_method_bodies(tmp_path: Path, ending: str, body
 
 
 @pytest.mark.parametrize(
-    ("comment", "version"),
+    ("method_body", "version"),
     [
-        ("\n#pragma\tversion 0.4.3", "0.4.3"),
-        ("\n    #pragma\tversion 0.4.3", "0.4.3"),
-        ("  #pragma\tversion 0.4.3", None),
-        ("\n#pragma\tversion ", None),
+        (" view\n#pragma\tversion 0.4.3", "0.4.3"),
+        (" view\n    #pragma\tversion 0.4.3", "0.4.3"),
+        (" view  #pragma\tversion 0.4.3", None),
+        ("\n        view  #pragma\tversion 0.4.3", None),
+        (" view\n#pragma\tversion ", None),
     ],
 )
-def test_split_interface_preserves_version_inference(tmp_path: Path, comment: str, version: str | None) -> None:
+def test_split_interface_preserves_version_inference(
+    tmp_path: Path, method_body: str, version: str | None
+) -> None:
     source = (
-        "interface Token:\n    def first(): view" + comment + "\n    def second(): view\n"
+        f"interface Token:\n    def first():{method_body}\n    def second(): view\n"
     )
 
     result = split_interfaces_to_vyi(source, tmp_path / "Main.vy")
@@ -189,4 +192,5 @@ def test_split_interface_preserves_version_inference(tmp_path: Path, comment: st
         assert result.generated == ()
     else:
         assert result.source == "import Token\n"
-        assert len(result.generated) == 1
+        (generated,) = result.generated
+        assert infer_pragma(generated.source) is None
