@@ -331,6 +331,17 @@ def _constant_declarations(
                     yield name, declaration[1], statement
 
 
+def _constant_type(declaration: Statement) -> str:
+    """Return the type within `constant(...)` and `public(...)`."""
+    annotation = declaration.tree.body[0].annotation
+    while True:
+        match annotation:
+            case ast.Call(func=ast.Name(id="constant" | "public"), args=[annotation]):
+                pass
+            case _:
+                return ast.unparse(annotation)
+
+
 def _inverts(tree: ast.AST) -> bool:
     return any(isinstance(node, ast.Invert) for node in ast.walk(tree))
 
@@ -356,52 +367,52 @@ class _OriginalConstants(Constants):
     """Tell numbers from runtime values in the original source."""
 
     facts: SourceFacts = field(default_factory=SourceFacts)
+    # The declared type of every constant.
+    types: dict[str, str] = field(default_factory=dict)
 
     def may_be_folded(self, node: ast.expr) -> bool:
+        if isinstance(node, ast.Subscript):
+            return any(
+                is_folded and self.may_be_folded(_indexed(pick))
+                for pick, is_folded in self._picks(node)
+            )
         return not self._is_address_member(node) and super().may_be_folded(node)
 
     def _is_address_member(self, node: ast.expr) -> bool:
         """Return whether it is read from the chain, and isn't a struct field of the same name."""
         if not isinstance(node, ast.Attribute) or node.attr not in _ADDRESS_MEMBERS:
             return False
-        return (
-            not any(node.attr in fields for fields in self.facts.struct_fields.values())
-            or infer_expr_type(ast.unparse(node.value), self.facts.global_vars, self.facts)
-            == "address"
-        )
+        structs = {name for name, fields in self.facts.struct_fields.items() if node.attr in fields}
+        receiver = infer_expr_type(ast.unparse(node.value), self.types, self.facts)
+        return not structs if receiver is None else receiver not in structs
 
     def made_of_numbers(self, node: ast.expr) -> bool:
         """Return whether no runtime value takes part in it, other than as a condition or index.
 
         If a fixed index has no known value, one element without a runtime value is enough.
         """
-        return any(map(self._is_made_of_numbers, self._picks(node)))
+        return any(self._is_made_of_numbers(pick) for pick, _ in self._picks(node))
 
-    def _picks(self, node: ast.expr) -> list[ast.expr]:
-        """Return each element that may stand there once the source compiler folded the indexes."""
+    def _picks(self, node: ast.expr) -> Iterator[tuple[ast.expr, bool]]:
+        """Yield each element that fixed indexes may pick, and whether none of its indexes is left
+        for when the contract runs."""
         if not isinstance(node, ast.Subscript):
-            return [node]
-        lists = self._picks(node.value)
-        if not self.may_be_folded(node.slice):
-            return [ast.Subscript(value, node.slice) for value in lists]
-        position = self.value(node.slice)
-        picks: list[ast.expr] = []
-        for value in lists:
-            if not isinstance(value, ast.List):
-                picks.append(ast.Subscript(value, node.slice))
+            yield node, True
+            return
+        is_fixed = self.may_be_folded(node.slice)
+        position = self.value(node.slice) if is_fixed else None
+        for value, is_folded in self._picks(node.value):
+            if not isinstance(value, ast.List) or not is_fixed:
+                yield ast.Subscript(value, node.slice), is_folded and is_fixed
                 continue
             elements = value.elts
             if position is not None and 0 <= position < len(elements):
                 elements = [elements[position]]
             for element in elements:
-                picks.extend(self._picks(element))
-        return picks
+                yield from self._picks(element)
 
     def _is_made_of_numbers(self, node: ast.expr) -> bool:
-        base = node
-        while isinstance(base, ast.Subscript):
-            base = base.value
-        match base:
+        match _indexed(node):
             case ast.List(elts=parts):
                 pass
             case ast.IfExp(body=left, orelse=right) | ast.BinOp(left=left, right=right):
@@ -417,6 +428,13 @@ class _OriginalConstants(Constants):
         return all(map(self.made_of_numbers, parts))
 
 
+def _indexed(node: ast.expr) -> ast.expr:
+    """Return what the indexes at its end apply to."""
+    while isinstance(node, ast.Subscript):
+        node = node.value
+    return node
+
+
 class _WithPicks(_WithElements):
     """Read a fixed index into a list written out there as the element that it picks, too."""
 
@@ -428,6 +446,7 @@ class _WithPicks(_WithElements):
                 if (
                     position is not None
                     and 0 <= position < len(elements)
+                    and not _inverts(index)
                     and not self.constants.may_change(index)
                     and not self.constants.may_change_as_index(index)
                 ):
@@ -450,11 +469,14 @@ def unsafe_width_diagnostics(rule_context: RuleContext) -> list[Diagnostic]:
         integer_constant_values(original.source, original.compiler_facts.ast),
         min(filter(None, (compiled, source_floor)), default=None),
     )
-    declared = {name for name, _type, _statement in _constant_declarations(original)}
+    types = {
+        name: _constant_type(statement) for name, _, statement in _constant_declarations(original)
+    }
     constants = replace(
         constants,
-        names=constants.names | declared | _BUILTIN_NUMBERS,
+        names=constants.names | types.keys() | _BUILTIN_NUMBERS,
         facts=original.facts,
+        types=types,
     )
 
     def may_change(operand: ast.expr) -> bool:

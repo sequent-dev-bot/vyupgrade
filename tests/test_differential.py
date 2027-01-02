@@ -204,6 +204,27 @@ def test_unsafe_call_with_a_changed_result_blocks_migration(
     assert _call(target, "f(uint256)", 2) == new
 
 
+@pytest.mark.parametrize(
+    ("pragma", "operand", "status"),
+    [("0.3.10", "OWNER.balance", "passed"), (">=0.3.8", "LIMITS.balance", "blocked")],
+)
+def test_balance_of_an_address_is_told_from_a_struct_field(
+    tmp_path: Path, pragma: str, operand: str, status: str
+) -> None:
+    deployments = _migration_pair(tmp_path, f"""# @version {pragma}
+(OWNER): constant(address) = 0x000000000000000000000000000000000000dEaD
+struct Limits:
+    balance: uint256
+LIMITS: constant(Limits) = Limits({{balance: 0}})
+
+@external
+@view
+def f() -> uint256:
+    return unsafe_add({operand}, 1)
+""", status=status)
+    assert [_call(deployment, "f()") for deployment in deployments] == [1, 1]
+
+
 def test_unsafe_call_on_a_parameter_named_like_a_later_constant_is_written(tmp_path: Path) -> None:
     deployments = _migration_pair(tmp_path, """# @version 0.3.10
 @external
