@@ -83,6 +83,45 @@ def test_prepare_uses_first_passing_retry_and_its_rule_version(monkeypatch, tmp_
     assert batch.files[0].source_compile.status == "passed"
 
 
+@pytest.mark.parametrize(
+    ("pragma", "expected_calls", "chosen", "status"),
+    [
+        ("^0.2", ["0.2.16", "0.2.1"], "0.2.1", "degraded"),
+        ("^0.2.0", ["0.2.16", "0.2.1"], "0.2.1", "degraded"),
+        (">=0.2.0", ["0.5.0b2", "0.2.1"], "0.2.1", "passed"),
+    ],
+)
+def test_prepare_prefers_full_artifacts_within_a_source_compiler_group(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    pragma: str,
+    expected_calls: list[str],
+    chosen: str,
+    status: str,
+) -> None:
+    path = tmp_path / "Contract.vy"
+    config = _config(tmp_path, target_version="0.5.0b2")
+    request = engine.bounded_migration_request(path, f"# @version {pragma}\nx: uint256\n", config)
+    calls: list[str | None] = []
+
+    def compile_source(_path: Path, _config: Config, source_version: str | None) -> CompileResult:
+        calls.append(source_version)
+        if source_version == "0.2.16":
+            return CompileResult("failed", stderr="compiler error")
+        if source_version == ("0.5.0b2" if pragma.startswith("^") else "0.2.1"):
+            return CompileResult("passed", artifacts=SOURCE_ARTIFACTS)
+        return CompileResult("degraded")
+
+    monkeypatch.setattr(engine, "compile_source_file", compile_source)
+    monkeypatch.setattr(engine, "apply_rules", _unchanged_rewrite)
+
+    batch = engine.prepare_migrations((request,), config)
+
+    assert calls == expected_calls
+    assert batch.files[0].source_compiler == chosen
+    assert batch.files[0].source_compile.status == status
+
+
 def test_prepare_retains_first_failure_when_all_retries_fail(monkeypatch, tmp_path: Path) -> None:
     path = tmp_path / "Contract.vy"
     attempts = tuple(

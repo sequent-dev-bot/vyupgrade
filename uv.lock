@@ -1118,6 +1118,7 @@ source = { editable = "." }
 dependencies = [
     { name = "packaging" },
     { name = "rich" },
+    { name = "semantic-version" },
     { name = "uv" },
 ]
 
@@ -1133,6 +1134,7 @@ dev = [
 requires-dist = [
     { name = "packaging", specifier = ">=24.0" },
     { name = "rich", specifier = ">=13.0.0" },
+    { name = "semantic-version", specifier = ">=2.10,<3" },
     { name = "uv", specifier = ">=0.8.0" },
 ]
 
