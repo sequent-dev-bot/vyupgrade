@@ -381,13 +381,16 @@ def _unsafe_width_lines(rule_context: RuleContext, *, original: bool) -> set[int
     if "unsafe_" not in normalize("NFKC", rule_context.source):
         return set()
     compiled = rule_context.compiler_facts.compiler_version
+    source_floor = rule_context.migration.source_floor
+    if source_floor is None and compiled is not None and compiled >= VyperVersion("0.4.0"):
+        return set()
     allow_literal_pair = (
         compiled is not None and VyperVersion("0.3.4") <= compiled
         and rule_context.migration.target_version <= VyperVersion("0.5.0b3")
     )
     constants = Constants.of(
         rule_context, integer_constant_values(rule_context.source, rule_context.compiler_facts.ast),
-        compiled or rule_context.migration.source_floor,
+        compiled or source_floor,
         keep_early_integer_literals=True,
     )
     lines: set[int] = set()

@@ -53,6 +53,16 @@ def test_unsafe_width_keeps_only_successful_compiler_evidence(
     assert result.unsafe_arithmetic_width is expected
 
 
+@pytest.mark.parametrize(("compiler", "expected"), [(None, True), ("0.3.10", True), ("0.4.0", False)])
+def test_unsafe_width_without_version_line_follows_the_successful_compiler(
+    config, compiler: str | None, expected: bool,
+) -> None:
+    source = "@external\n@pure\ndef f() -> int256:\n    return convert(unsafe_add(1000 - 900, 50), int256)\n"
+    facts = CompilerFacts(compiler_version=VyperVersion(compiler) if compiler else None)
+
+    assert apply_rules(source, config(), compiler_facts=facts).unsafe_arithmetic_width is expected
+
+
 def test_unsafe_width_checks_number_only_calls_inside_indexes(config) -> None:
     source = """# @version 0.3.10
 O: constant(int128) = 1
