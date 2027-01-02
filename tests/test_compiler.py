@@ -39,6 +39,7 @@ from vyupgrade.compiler import (
 )
 from vyupgrade.compiler_runner import _compiler_coherence_error
 from vyupgrade.models import Config, ContentIdentity, DependencyContext, FailureOrigin
+from vyupgrade.rules import apply_rules
 from vyupgrade.versions import KNOWN_VERSIONS, parse_version
 
 
@@ -437,6 +438,53 @@ def test_target_compile_fails_when_compiler_omits_requested_output(monkeypatch) 
     assert (
         result.stderr == "could not parse compiler output: expected 5 compiler outputs, received 2"
     )
+
+
+@pytest.mark.parametrize(
+    ("pin", "installed", "diagnostic"),
+    [
+        ("0.3.10+team.1", "0.3.10+team.1", "VY090"),
+        ("0.2.16+team.1", "0.2.16+team.1", "VYD026"),
+        ("0.3.10+team.1", "0.3.9+team.1", "VYD026"),
+    ],
+)
+def test_named_lock_migration_uses_public_release_of_project_pin(
+    tmp_path: Path, pin: str, installed: str, diagnostic: str,
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "contracts"\nversion = "0.1.0"\n'
+        f'dependencies = ["vyper=={pin}"]\n'
+    )
+    contract = tmp_path / "Locks.vy"
+    source = '''@external
+@nonreentrant("guard")
+def first():
+    pass
+
+@external
+@nonreentrant("guard")
+def second():
+    pass
+'''
+    contract.write_text(source)
+    with _declared_project_environment(
+        ["vyper"], contract, project_compiler=True, marker_environment={}
+    ) as (_, context):
+        compiled = CompileResult(
+            status="passed",
+            resolved_compiler=installed,
+            dependency_context=context,
+            compiler_authority="project-manifest",
+        )
+        result = apply_rules(
+            source,
+            Config(paths=(contract,), select=frozenset({"VY090", "VYD026"})),
+            compiler_facts=compiled.rewrite_facts(),
+        )
+
+    expected = source.replace('@nonreentrant("guard")', "@nonreentrant") if diagnostic == "VY090" else source
+    assert result.source == expected
+    assert {item.rule for item in result.diagnostics} == {diagnostic}
 
 
 def test_declared_project_environment_uses_main_dependencies_and_project_compiler(

@@ -2962,6 +2962,10 @@ class _LockedVyper:
     markers: tuple[Marker, ...]
 
 
+def _public_release(text: str) -> VyperVersion:
+    return Version(Version(text).public)
+
+
 def _locked_vyper_entries(contents: bytes) -> tuple[_LockedVyper, ...]:
     try:
         match tomllib.loads(contents.decode("utf-8")):
@@ -2978,12 +2982,12 @@ def _locked_vyper_entries(contents: bytes) -> tuple[_LockedVyper, ...]:
                     isinstance(marker, str) for marker in markers
                 ):
                     entries.append(
-                        _LockedVyper(Version(Version(version).public), tuple(map(Marker, markers)))
+                        _LockedVyper(_public_release(version), tuple(map(Marker, markers)))
                     )
                 case {"resolution-markers": _}:
                     return ()
                 case {"name": str(), "version": str(version)}:
-                    entries.append(_LockedVyper(Version(Version(version).public), ()))
+                    entries.append(_LockedVyper(_public_release(version), ()))
                 case _:
                     return ()
         return tuple(entries)
@@ -3287,7 +3291,7 @@ def _unconditional_project_vyper_pin(
         if len(specifiers) == 1:
             (specifier,) = specifiers
             if specifier.operator == "==" and not specifier.version.endswith(".*"):
-                return Version(specifier.version)
+                return _public_release(specifier.version)
     return None
 
 

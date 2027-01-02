@@ -956,20 +956,6 @@ def _nonreentrant(
     source = rule_context.source
     diagnostics: list[Diagnostic] = []
     fixes: list[Fix] = []
-    versions = _possible_per_function_lock_versions(rule_context)
-    if versions and (line := _shared_lock_line(rule_context)) is not None:
-        if rule_context.is_enabled("VYD026"):
-            releases = ", ".join(map(str, sorted(versions)))
-            diagnostics.append(
-                Diagnostic(
-                    "VYD026",
-                    line,
-                    f"Vyper {releases}, which can allocate separate guards for the same lock name, "
-                    "may have built this source. Review the guards before using VY090 with --aggressive",
-                )
-            )
-        if not rule_context.config.aggressive:
-            return source, fixes, diagnostics
     pattern = re.compile(r"@nonreentrant\(\s*([\"'])(.+?)\1\s*\)")
     mask = rule_context.code_mask
     matches = [
@@ -978,8 +964,18 @@ def _nonreentrant(
         if span_is_code(mask, match.start(), match.start() + len("@nonreentrant"))
     ]
     locks = {match.group(2) for match in matches}
-    if not locks:
-        return source, fixes, diagnostics
+    versions = _possible_per_function_lock_versions(rule_context)
+    shared_line = _shared_lock_line(rule_context) if versions else None
+    if shared_line is not None and rule_context.is_enabled("VYD026"):
+        releases = ", ".join(map(str, sorted(versions)))
+        diagnostics.append(
+            Diagnostic(
+                "VYD026",
+                shared_line,
+                f"Vyper {releases}, which can allocate separate guards for the same lock name, "
+                "may have built this source. Review the guards before using VY090 with --aggressive",
+            )
+        )
     if len(locks) > 1 and rule_context.is_enabled("VYD002"):
         first = matches[0]
         diagnostics.append(
@@ -990,9 +986,9 @@ def _nonreentrant(
                 "so merging them changes callback behavior. Use --aggressive to apply VY090",
             )
         )
-    if len(locks) > 1 and not rule_context.config.aggressive:
+    if (shared_line is not None or len(locks) > 1) and not rule_context.config.aggressive:
         return source, fixes, diagnostics
-    if not rule_context.is_enabled("VY090"):
+    if not matches or not rule_context.is_enabled("VY090"):
         return source, fixes, diagnostics
     diagnostics.extend(
         Diagnostic(

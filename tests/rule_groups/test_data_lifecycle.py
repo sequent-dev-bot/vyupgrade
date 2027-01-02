@@ -805,6 +805,46 @@ def third():
     assert [(diag.rule, diag.line) for diag in result.diagnostics] == [("VYD026", 3)]
 
 
+@pytest.mark.parametrize(
+    ("version", "select", "aggressive", "diagnostics"),
+    [
+        ("0.2.16", frozenset(), False, {"VYD002", "VYD026"}),
+        ("0.2.16", frozenset({"VYD002"}), False, {"VYD002"}),
+        ("0.2.16", frozenset({"VYD026"}), False, {"VYD026"}),
+        ("0.2.16", frozenset({"VYD002", "VYD026", "VY090"}), True, {"VYD002", "VYD026", "VY090"}),
+        ("0.3.10", frozenset({"VYD002", "VYD026", "VY090"}), False, {"VYD002"}),
+    ],
+)
+def test_repeated_and_distinct_lock_names_warn_independently(
+    config, version: str, select: frozenset[str], aggressive: bool, diagnostics: set[str],
+) -> None:
+    body = '''@external
+@nonreentrant("a")
+def first():
+    pass
+
+@external
+@nonreentrant("a")
+def second():
+    pass
+
+@external
+@nonreentrant("b")
+def third():
+    pass
+'''
+    directive = f"# @version {version}\n"
+    source = directive + body
+
+    result = apply_rules(source, config(select=select, aggressive=aggressive, strip_pragma=True))
+
+    expected = source if select else body
+    if aggressive:
+        expected = expected.replace('@nonreentrant("a")', "@nonreentrant").replace('@nonreentrant("b")', "@nonreentrant")
+    assert result.source == expected
+    assert {diag.rule for diag in result.diagnostics if diag.rule != "VY001"} == diagnostics
+
+
 def test_unaffected_source_only_rewrites_the_original_lock_spelling(config) -> None:
     source = '''# @version 0.3.10
 @external
