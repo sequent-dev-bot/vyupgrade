@@ -19,7 +19,7 @@ class Loop:
     start: int
     body_start: int
     body_end: int
-    # Where the arguments of its `range` stand, if it has one.
+    # Where the positional arguments of its `range` stand, if it has one.
     arguments: tuple[tuple[int, int], ...]
     evidence: LoopType | None
 
@@ -67,7 +67,7 @@ def source_loops(rule_context: RuleContext) -> list[Loop]:
                 tuple(
                     token_span(rule_context, argument[0], argument[-1])
                     for argument in _range_arguments(header)
-                    if argument
+                    if argument and [token.string for token in argument[:2]] != ["bound", "="]
                 ),
                 loop,
             )

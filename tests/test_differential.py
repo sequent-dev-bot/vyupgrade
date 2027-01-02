@@ -729,6 +729,7 @@ def test_folded_range_bounds_take_the_counter_type(tmp_path):
         tmp_path,
         """# @version 0.3.10
 N: constant(uint256) = 2
+K: constant(int128) = 3
 
 @external
 def signed_length() -> int128:
@@ -764,6 +765,13 @@ def negative_step() -> uint256:
     for i in range(N - 5 + 7):
         total += i
     return total
+
+@external
+def keyword_bound() -> uint256:
+    total: uint256 = 0
+    for i in range(K + 1, bound=5):
+        total += i
+    return total
 """,
     )
     for signature in (
@@ -772,6 +780,7 @@ def negative_step() -> uint256:
         "unsigned_abs()",
         "constant_start()",
         "negative_step()",
+        "keyword_bound()",
     ):
         assert [_outcome(d, signature) for d in deployments] == [6] * 2
 

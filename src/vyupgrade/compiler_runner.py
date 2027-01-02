@@ -384,7 +384,10 @@ def _loop_types(compiler_data):
                 "counter": node.target.id,
                 "type": counter_type if re.match(r"^u?int\d+$", counter_type) else None,
                 "bounds": [
-                    argument.value if isinstance(argument, vy_ast.Int) else None
+                    # The target accepts no plain number beside `bound=`.
+                    argument.value
+                    if isinstance(argument, vy_ast.Int) and not node.iter.keywords
+                    else None
                     for argument in (node.iter.args if is_range else ())
                 ],
             }
