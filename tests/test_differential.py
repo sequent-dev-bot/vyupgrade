@@ -754,3 +754,33 @@ def f(data: Bytes[4]) -> int256:
         data = _calldata("f(bytes)", (32, 1)) + "ff" + "00" * 31
         result = vm.call({"from": sender, "to": address, "data": data})
         assert int(result, 16) == 128
+
+
+def test_folded_length_keeps_the_index_operand_type(tmp_path):
+    deployments = _migration_pair(tmp_path, """# @version 0.3.10
+@external
+def f(n: uint8, y: uint256) -> uint256:
+    items: uint256[2] = [10, 20]
+    result: uint256 = y
+    if y <= len(b"ab"): result += items[n % len(b"ab")]
+    return result
+""")
+    for deployment in deployments:
+        assert _call(deployment, "f(uint8,uint256)", 255, 1) == 21
+        assert _call(deployment, "f(uint8,uint256)", 255, 3) == 3
+
+
+def test_unsafe_operand_keeps_a_folded_branch(tmp_path):
+    deployments = _migration_pair(tmp_path, """# @version 0.3.10
+P: constant(uint8) = 1
+B: constant(uint8) = 200
+@internal
+def g(a: uint8) -> uint8:
+    return a
+
+@external
+def f(n: uint8) -> int256:
+    return convert(unsafe_mul(n if (2 + 100) + (B - P) == 500 else self.g(P), 101), int256)
+""")
+    for deployment in deployments:
+        assert _call(deployment, "f(uint8)", 255) == 101

@@ -218,9 +218,7 @@ def prepare_migrations(
         )
         facts = CompilerFacts.from_artifacts(
             source_compile.artifacts if source_compiled else None,
-            resolved_compiler_version=(
-                parse_version(source_compile.resolved_compiler) if source_compiled else None
-            ),
+            resolved_compiler_version=parse_version(source_compile.resolved_compiler),
             compiler_authority=source_compile.compiler_authority if source_compiled else None,
             project_compiler_specs=project_compiler_specs(source_compile) if source_compiled else (),
             locked_compiler_versions=lock_versions,

@@ -374,7 +374,12 @@ def cast_folded_runtime_operands(
         ):
             return
     for number in numbers:
-        if any(constants.type_of(step) not in {None, target} for step in ast.walk(number)):
+        typed = (
+            constants.type_of(step) or infer_expr_type(statement.source_of(step), variables, facts)
+            for step in ast.walk(number)
+            if isinstance(step, ast.Name | ast.Call)
+        )
+        if any(integer_value_fits_type(0, kind) and kind != target for kind in typed if kind):
             yield from constants.casts(statement, number, target)
 
 

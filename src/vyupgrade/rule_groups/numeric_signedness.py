@@ -362,7 +362,7 @@ def _mixed_signed_unsigned_arithmetic(
         vars_for_line = facts.vars_at_line(line_no)
         if any(_unsafe_arithmetic_calls(expr)):
             unsafe_edits, unsafe_fixes, proven = _signed_convert_unsafe_literal_casts(
-                source, expr, match.end() + expr_start, match.start(), close + 1, target_type,
+                source, expr, match.start(), close + 1, target_type,
             )
             edits.extend(unsafe_edits)
             fixes.extend(unsafe_fixes)
@@ -880,10 +880,9 @@ def _nonwrapping_result(operator: str, left: int, right: int) -> int | None:
 
 
 def _signed_convert_unsafe_literal_casts(
-    source: str, expr: str, expr_start: int, convert_start: int, convert_end: int, target_type: str,
+    source: str, expr: str, convert_start: int, convert_end: int, target_type: str,
 ) -> tuple[list[TextEdit], list[Fix], bool]:
     edits: list[TextEdit] = []
-    fixes: list[Fix] = []
     line = line_number(source, convert_start)
     target_type = normalize_type(target_type)
     for operator, start, close, args in _unsafe_arithmetic_calls(expr):
@@ -910,13 +909,15 @@ def _signed_convert_unsafe_literal_casts(
                     "VY052", line, "converted unsafe arithmetic literal to enclosing signed type",
                     source[convert_start:convert_end], replacement,
                 )], True
-            # The fold analysis can instead replace a folded operand so that
-            # it remains an untyped number. Discard this cast unless corrected.
-            edits.append(TextEdit(expr_start + left_offset, expr_start + right_offset, cast))
-            fixes.append(Fix(
-                "VY052", line, "converted unsafe arithmetic literal", literal[2], cast,
-            ))
-    return edits, fixes, False
+            edits.append(TextEdit(left_offset, right_offset, cast))
+    if not edits:
+        return [], [], False
+    # Let the fold analysis see all the operands affected by the cast.
+    # The proposal itself is discarded unless the width was proved above.
+    replacement = apply_edits(expr, edits)
+    return [TextEdit(convert_start, convert_end, replacement)], [Fix(
+        "VY052", line, "converted unsafe arithmetic literal", source[convert_start:convert_end], replacement,
+    )], False
 
 
 def _signed_conversions(statement: Statement) -> Iterator[ast.expr]:
@@ -967,7 +968,8 @@ def _unsafe_arithmetic_width(rule_context: RuleContext) -> tuple[str, list[Fix],
     version = resolved or rule_context.migration.source_floor
     # These compilers choose the same width for two untyped integer literals.
     literals_keep_width = (
-        resolved is not None
+        rule_context.compiler_facts.ast is not None
+        and resolved is not None
         and VyperVersion("0.3.4") <= resolved <= VyperVersion("0.5.0b3")
         and rule_context.migration.target_version <= VyperVersion("0.5.0b3")
     )
