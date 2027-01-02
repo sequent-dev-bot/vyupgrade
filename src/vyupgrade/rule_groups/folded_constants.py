@@ -805,16 +805,27 @@ def _groups(expression: ast.expr, constants: Constants) -> Iterator[OperandGroup
                 group.operands.append(node)
             # Comparisons of constants were folded too, to a bool.
             group.varies |= not folded and not isinstance(node, ast.Compare)
-            if not folded:
-                roots.extend(
-                    child
-                    for name, value in ast.iter_fields(node)
-                    if not isinstance(node, ast.Subscript)
-                    or (constants.beside_counter if name == "slice" else not shared)
-                    for child in (value if isinstance(value, list) else [value])
-                    if isinstance(child, ast.expr | ast.keyword)
-                    and child not in shared
-                )
+            if folded:
+                continue
+            children = [
+                child
+                for child in ast.iter_child_nodes(node)
+                if isinstance(child, ast.expr | ast.keyword)
+            ]
+            if constants.beside_counter and shared:
+                # The elements of a list in this group are in it, so the list has no other.
+                children = [
+                    part
+                    for child in children
+                    for part in (
+                        child.elts
+                        if isinstance(child, ast.List) and child not in shared
+                        else [child]
+                    )
+                ]
+            elif isinstance(node, ast.Subscript) and not constants.beside_counter:
+                children = [] if shared else [node.value]
+            roots.extend(child for child in children if child not in shared)
         yield group
 
 

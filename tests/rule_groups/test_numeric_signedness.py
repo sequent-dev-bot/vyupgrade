@@ -1232,6 +1232,22 @@ def f(amounts: uint256[N_COINS], deposit: bool):
             "total += [self.h(i + convert(Q, int128)), 3][0]",
         ),
         (
+            "assert i in [k, unsafe_add(S, 2)]",
+            "assert i in [k, unsafe_add(S, 2)]",
+        ),
+        (
+            "assert i in [k, unsafe_add(N, S)]",
+            "assert i in [k, unsafe_add(convert(N, int128), S)]",
+        ),
+        (
+            "assert (k > 0) in [i == Q, True]",
+            "assert (k > 0) in [i == convert(Q, int128), True]",
+        ),
+        (
+            "assert [not (k > 0), i == Q][1]",
+            "assert [not (k > 0), i == convert(Q, int128)][1]",
+        ),
+        (
             "total += xs[i + k] + convert(unsafe_div(1000, 2), int128)",
             "total += xs[i + k] + convert(unsafe_div(1000, 2), int128)",
         ),

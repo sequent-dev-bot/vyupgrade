@@ -881,6 +881,25 @@ def narrow_overflow() -> uint8:
         assert [_outcome(d, signature) for d in deployments] == [expected] * 2
 
 
+def test_listed_sum_of_constants_keeps_its_type(tmp_path):
+    deployments = _migration_pair(
+        tmp_path,
+        """# @version 0.3.3
+N: constant(uint256) = 2
+
+@external
+def matches(x: uint256) -> uint256:
+    total: uint256 = 0
+    for i in range(4):
+        if i in [x, unsafe_add(N, 1)]:
+            total = total * 10 + i
+    return total
+""",
+    )
+
+    assert [_outcome(d, "matches(uint256)", 1) for d in deployments] == [13] * 2
+
+
 def test_array_indexes_keep_the_counter_type(tmp_path):
     deployments = _migration_pair(
         tmp_path,
