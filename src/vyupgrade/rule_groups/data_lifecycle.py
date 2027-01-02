@@ -917,7 +917,7 @@ def _possible_per_function_lock_versions(context: RuleContext) -> frozenset[Vype
     facts = context.compiler_facts
     resolved = facts.compiler_version
     observed = frozenset((resolved,)) if resolved is not None else frozenset()
-    if facts.compiler_authority == "explicit-executable" and observed:
+    if (facts.compiler_authority == "explicit-executable" or facts.manifest_pins_compiler) and observed:
         return _PER_FUNCTION_LOCK_VERSIONS.intersection(observed)
     if facts.compiler_authority == "project-lock":
         locked = facts.locked_compiler_versions
@@ -935,7 +935,7 @@ def _possible_per_function_lock_versions(context: RuleContext) -> frozenset[Vype
 
 def _shared_lock_line(context: RuleContext) -> int | None:
     source = context.source
-    named: list[tuple[str, int]] = []
+    first_lines: dict[str, int] = {}
     for tokens in logical_statement_tokens(source):
         decorator = Decorator.from_statement(source, context.line_offsets, tokens)
         if decorator is None:
@@ -944,9 +944,9 @@ def _shared_lock_line(context: RuleContext) -> int | None:
             case ast.Call(
                 func=ast.Name(id="nonreentrant"), args=[ast.Constant(value=str() as key)]
             ) if key:
-                named.append((key, decorator.line))
-    if len(named) > 1 and len({key for key, _ in named}) == 1:
-        return named[0][1]
+                if key in first_lines:
+                    return first_lines[key]
+                first_lines[key] = decorator.line
     return None
 
 
@@ -965,7 +965,7 @@ def _nonreentrant(
                     "VYD026",
                     line,
                     f"Vyper {releases}, which can allocate separate guards for the same lock name, "
-                    "may have built this source. Use --aggressive to apply VY090",
+                    "may have built this source. Review the guards before using VY090 with --aggressive",
                 )
             )
         if not rule_context.config.aggressive:

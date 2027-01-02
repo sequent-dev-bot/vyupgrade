@@ -156,14 +156,19 @@ class CompileResult:
     def rewrite_facts(self) -> CompilerFacts:
         if self.status not in {"passed", "degraded"}:
             return CompilerFacts()
-        locked = (
-            self.dependency_context.locked_compiler_versions if self.dependency_context else frozenset()
-        )
+        context = self.dependency_context
+        resolved = parse_version(self.resolved_compiler)
         return CompilerFacts.from_artifacts(
             self.artifacts,
-            compiler_version=parse_version(self.resolved_compiler),
+            compiler_version=resolved,
             compiler_authority=self.compiler_authority,
-            locked_compiler_versions=locked,
+            locked_compiler_versions=context.locked_compiler_versions if context else frozenset(),
+            manifest_pins_compiler=(
+                self.compiler_authority == "project-manifest"
+                and context is not None
+                and resolved is not None
+                and context.manifest_compiler_pin == resolved
+            ),
         )
 
 
@@ -2895,6 +2900,11 @@ def _declared_project_environment(
             )
         ),
         locked_compiler_versions=frozenset(compiler.version for compiler in locked_compilers),
+        manifest_compiler_pin=(
+            _unconditional_project_vyper_pin(selected_data, root_data)
+            if project_compiler and not locked
+            else None
+        ),
     )
     if locked:
         yield (
@@ -3259,6 +3269,26 @@ def _uv_run_command_index(command: Sequence[str]) -> int:
 
 def _is_uv_run_command(command: Sequence[str]) -> bool:
     return len(command) >= 3 and Path(command[0]).name == "uv" and command[1] == "run"
+
+
+def _unconditional_project_vyper_pin(
+    selected_data: dict[str, object],
+    root_data: dict[str, object],
+) -> VyperVersion | None:
+    for data in (selected_data, root_data):
+        match data:
+            case {"tool": {"uv": {"override-dependencies": list(overrides)}}} if overrides:
+                return None
+    for _selection, dependency in _project_dependency_specs(selected_data, evaluate_markers=False):
+        requirement = Requirement(dependency)
+        if requirement.name.lower() != "vyper" or requirement.marker is not None:
+            continue
+        specifiers = tuple(requirement.specifier)
+        if len(specifiers) == 1:
+            (specifier,) = specifiers
+            if specifier.operator == "==" and not specifier.version.endswith(".*"):
+                return Version(specifier.version)
+    return None
 
 
 def _project_has_vyper_requirement(pyproject: Path) -> bool:

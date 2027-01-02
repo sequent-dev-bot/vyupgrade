@@ -196,10 +196,11 @@ modern Python interpreter.
   constructor visibility decorators and inserts `@deploy`.
 - Named reentrancy locks removed. `VY090` preserves the guard on internal
   and external functions and removes its name. `VYD002` flags multiple distinct
-  lock names. `VYD026` flags one lock name used on multiple functions when the
-  source directive admits Vyper 0.2.15, 0.2.16, or 0.3.0. Those releases can
-  allocate a separate guard for each function. Both cases require
-  `--aggressive` for `VY090` to merge the guards into the global lock.
+  lock names. `VYD026` flags any name shared by multiple functions when the
+  source directive, compiler or project dependencies leave Vyper 0.2.15,
+  0.2.16, or 0.3.0 possible. Those releases can allocate a separate guard for
+  each function. Both cases require `--aggressive` for `VY090` to merge the
+  guards into the global lock.
 - Storage arrays bounded by `max_value(uint256)` or the max-uint256 literal:
   `VYD020` flags the storage addressing and index-bound changes. With
   `--aggressive`, `VY091` converts the declaration to `HashMap[uint256, T]`.

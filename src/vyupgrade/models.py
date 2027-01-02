@@ -212,6 +212,7 @@ class DependencyContext:
     declared_sources: tuple[ContentIdentity, ...] = ()
     resolved_packages: tuple[ResolvedPackage, ...] = ()
     locked_compiler_versions: frozenset[VyperVersion] = field(default=frozenset(), compare=False)
+    manifest_compiler_pin: VyperVersion | None = field(default=None, compare=False)
 
     def to_json_obj(self) -> dict[str, object]:
         return {
@@ -424,6 +425,7 @@ class CompilerFacts:
     compiler_version: VyperVersion | None = None
     compiler_authority: CompilerAuthority | None = None
     locked_compiler_versions: frozenset[VyperVersion] = frozenset()
+    manifest_pins_compiler: bool = False
 
     @classmethod
     def from_artifacts(
@@ -433,6 +435,7 @@ class CompilerFacts:
         compiler_version: VyperVersion | None = None,
         compiler_authority: CompilerAuthority | None = None,
         locked_compiler_versions: frozenset[VyperVersion] = frozenset(),
+        manifest_pins_compiler: bool = False,
     ) -> CompilerFacts:
         def output(name: str) -> dict[str, Any] | None:
             value = artifacts.get(name) if artifacts else None
@@ -440,7 +443,7 @@ class CompilerFacts:
 
         return cls(
             output("ast"), output("annotated_ast"), output("external_calls_v1"),
-            compiler_version, compiler_authority, locked_compiler_versions,
+            compiler_version, compiler_authority, locked_compiler_versions, manifest_pins_compiler,
         )
 
 

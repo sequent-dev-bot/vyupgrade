@@ -3214,6 +3214,32 @@ def test_real_source_without_pragma_preserves_legacy_lock_names(
     assert [diag.rule for diag in migration.rewrite.diagnostics] == ["VYD026"]
 
 
+@pytest.mark.parametrize("requirement", ["vyper==0.3.10", "vyper>=0.3.10,<0.4"])
+def test_real_named_lock_migration_honors_exact_project_pin(tmp_path: Path, requirement: str) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\n"
+        'name = "contracts"\nversion = "0.1.0"\nrequires-python = ">=3.11,<3.12"\n'
+        f'dependencies = ["{requirement}"]\n'
+    )
+    contract = tmp_path / "Locks.vy"
+    contract.write_text(_SHARED_LOCK_SOURCE)
+    config = Config(paths=(contract,), source_python="3.11", select=frozenset({"VY090", "VYD026"}))
+
+    (migration,) = prepare_migrations(
+        (bounded_migration_request(contract, _SHARED_LOCK_SOURCE, config),), config
+    ).files
+
+    assert migration.source_compile.status == "passed", migration.source_compile.stderr
+    assert migration.source_compile.compiler_authority == "project-manifest"
+    assert migration.source_compile.resolved_compiler == "0.3.10"
+    if requirement == "vyper==0.3.10":
+        assert migration.rewrite.source == _SHARED_LOCK_SOURCE.replace('@nonreentrant("guard")', "@nonreentrant")
+        assert [diag.rule for diag in migration.rewrite.diagnostics] == ["VY090", "VY090"]
+    else:
+        assert migration.rewrite.source == _SHARED_LOCK_SOURCE
+        assert [diag.rule for diag in migration.rewrite.diagnostics] == ["VYD026"]
+
+
 @pytest.mark.parametrize("locked", [False, True])
 def test_real_named_lock_migration_considers_marker_environments(tmp_path: Path, locked: bool) -> None:
     (tmp_path / "pyproject.toml").write_text(

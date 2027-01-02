@@ -780,6 +780,31 @@ def second():
     assert [diag.rule for diag in result.diagnostics] == ["VYD026"]
 
 
+def test_repeated_legacy_lock_is_guarded_alongside_another_key(config) -> None:
+    source = '''# @version 0.2.16
+@external
+@nonreentrant("guard")
+def first():
+    pass
+
+@external
+@nonreentrant("guard")
+def second():
+    pass
+
+@external
+@nonreentrant ("other")
+def third():
+    pass
+'''
+    selected = config(select=frozenset({"VY090", "VYD026"}))
+
+    result = apply_rules(source, selected)
+
+    assert result.source == source
+    assert [(diag.rule, diag.line) for diag in result.diagnostics] == [("VYD026", 3)]
+
+
 def test_unaffected_source_only_rewrites_the_original_lock_spelling(config) -> None:
     source = '''# @version 0.3.10
 @external
