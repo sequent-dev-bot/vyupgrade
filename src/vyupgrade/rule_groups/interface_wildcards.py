@@ -447,6 +447,7 @@ def _compiled_before_interfaces(result: CompileResult | None) -> bool:
 
 def _legacy_migration_is_unrelated(
     path: Path, source: str, spec: str | None, result: CompileResult, config: Config,
+    snapshot: ImportClosure,
 ) -> bool:
     if not _compiled_before_interfaces(result):
         return False
@@ -461,7 +462,7 @@ def _legacy_migration_is_unrelated(
     ).source
     context = MigrationContext.from_specs(spec or infer_pragma(source), config.target_version)
     if config.split_interfaces and is_enabled("VY120", config, context, RULE_CHANGES):
-        candidate = split_interfaces_to_vyi(candidate, path).source
+        candidate = split_interfaces_to_vyi(candidate, path, snapshot=snapshot).source
     candidate = lone_cr_as_lf(candidate)
     code = "".join(char if live else " " for char, live in zip(candidate, code_mask(candidate), strict=True))
     remaining = re.sub(r"^[ \t]*from[ \t]+ethereum\.ercs[ \t]+import\b", "", code, flags=re.MULTILINE)
@@ -509,7 +510,7 @@ def plan_interface_wildcards(
     declaration_paths = {path for path, _ in candidates}
     unproven_file = next(
         (path for path in missing if path in declaration_paths or path not in specs
-         or not _legacy_migration_is_unrelated(path, *input_by_path[path], config)),
+         or not _legacy_migration_is_unrelated(path, *input_by_path[path], config, snapshot)),
         None,
     )
     # Each compilation's own blockers reach only the captured files it loaded.

@@ -63,10 +63,11 @@ def f() -> uint256:
         "interface Token:\n    #pragma\tversion 0.4.3\n    def token() -> address: view\n",
         "interface Token:\n    def token() -> address:  #pragma\n        view  # read-only\n",
         "interface Token:\n    def token() -> address: view\n# Methods\n    def supply() -> uint256: view\n",
+        "interface Token:\n    def first(): view\n\f    def second(): view\n",
         "interface Token:  # API\r    def reserves() -> (  # See: #42\r"
         "        uint256, uint256\r    ):\r        view\r    def token() -> address: view\r",
     ],
-    ids=["header-directive", "tab-version", "incomplete-stub", "interrupted-block", "lone-cr"],
+    ids=["header-directive", "tab-version", "incomplete-stub", "interrupted-block", "form-feed", "lone-cr"],
 )
 def test_split_interface_leaves_unsafe_blocks_inline(tmp_path: Path, block: str) -> None:
     ending = "\r" if "\r" in block else "\n"

@@ -22,7 +22,6 @@ from types import MappingProxyType
 from typing import cast
 from uuid import uuid4
 
-from packaging.markers import InvalidMarker, Marker, UndefinedComparison, UndefinedEnvironmentName
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
@@ -93,7 +92,7 @@ _COMPILER_ENVIRONMENTS = tempfile.TemporaryDirectory(
     prefix=f"vyupgrade-compiler-environments-{os.getpid()}-"
 )
 _COMPILER_ENVIRONMENT_ROOT = Path(_COMPILER_ENVIRONMENTS.name)
-_PROVISIONED_ENVIRONMENTS: set[str] = set()
+_PROVISIONED_ENVIRONMENTS: dict[str, bool] = {}
 _PROVISIONING_LOCKS: dict[str, threading.Lock] = {}
 _PROVISIONING_LOCKS_LOCK = threading.Lock()
 
@@ -2196,7 +2195,7 @@ def _run_compiler_process(
             source_spec=source_spec,
         )
         try:
-            adapter_python = _provision_environment(
+            adapter_python, effective_command = _provision_environment(
                 full,
                 context=context,
                 network_timeout=network_timeout,
@@ -2211,15 +2210,15 @@ def _run_compiler_process(
                 compiler_authority=authority,
                 compiler_declarations=declarations,
             )
-        runner_command = _compiler_runner_command(full)
+        runner_command = _compiler_runner_command(effective_command)
         managed_compiler = (
-            _is_uv_run_command(full) and (
+            _is_uv_run_command(effective_command) and (
                 runner_command[:1] == ["vyper"]
                 or runner_command[:2] == ["python", str(Path(__file__).with_name("legacy_vyper.py"))]
             )
         )
         return _run_compiler_adapter(
-            full,
+            effective_command,
             context,
             managed_compiler=managed_compiler,
             source_compiler=project_compiler,
@@ -2239,10 +2238,10 @@ def _provision_environment(
     context: DependencyContext,
     network_timeout: float,
     cwd: Path | None,
-) -> Path | None:
-    """Prepare the environment emitted by the compiler command builders."""
+) -> tuple[Path | None, list[str]]:
+    """Prepare the environment and return the effective compiler command."""
     if not _is_uv_run_command(command):
-        return None
+        return None, command
     key = _compiler_environment_key(command, context)
     environment = _COMPILER_ENVIRONMENT_ROOT / key
     adapter_python = _environment_python(environment)
@@ -2253,42 +2252,76 @@ def _provision_environment(
             f"compiler environment provisioning timed out after {network_timeout:g} seconds"
         )
     try:
-        if key in _PROVISIONED_ENVIRONMENTS:
-            return adapter_python
-        environment.parent.mkdir(parents=True, exist_ok=True)
-        variables = _environment_variables(environment)
-        for provision_command in _environment_provisioning_commands(command, environment):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise ProjectEnvironmentError(
-                    f"compiler environment provisioning timed out after {network_timeout:g} seconds"
-                )
-            try:
-                process = subprocess.run(
-                    provision_command,
-                    cwd=cwd,
-                    capture_output=True,
-                    text=True,
-                    timeout=remaining,
-                    env=variables,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise ProjectEnvironmentError(
-                    f"compiler environment provisioning timed out after {network_timeout:g} seconds"
-                ) from exc
-            except OSError as exc:
-                raise ProjectEnvironmentError(
-                    f"compiler environment provisioning failed to start: {exc}"
-                ) from exc
-            if process.returncode != 0:
-                detail = process.stderr.strip() or process.stdout.strip() or "uv exited unsuccessfully"
-                raise ProjectEnvironmentError(
-                    f"could not provision compiler environment: {detail}"
-                )
-        _PROVISIONED_ENVIRONMENTS.add(key)
-        return adapter_python
+        if key not in _PROVISIONED_ENVIRONMENTS:
+            environment.parent.mkdir(parents=True, exist_ok=True)
+            variables = _environment_variables(environment)
+            setup, overlays = _environment_provisioning_commands(command, environment)
+            for step in setup:
+                _run_provisioning_command(step, cwd, variables, deadline, network_timeout)
+
+            # Only a project-supplied Vyper can supersede the candidate that
+            # requested this compatibility dependency.
+            omitted_setuptools = False
+            if (
+                len(setup) > 1
+                and PKG_RESOURCES_REQUIREMENT in overlays
+                and _command_vyper_version(command) is None
+            ):
+                version = _run_provisioning_command(
+                    [
+                        str(adapter_python), "-I", "-c",
+                        "from importlib.metadata import version; print(version('vyper'))",
+                    ],
+                    cwd, variables, deadline, network_timeout,
+                ).strip()
+                try:
+                    if not _predates_vyper_0_3_1(str(Version(version))):
+                        overlays.remove(PKG_RESOURCES_REQUIREMENT)
+                        omitted_setuptools = True
+                except InvalidVersion as exc:
+                    raise ProjectEnvironmentError(f"invalid installed Vyper version: {version!r}") from exc
+            if overlays:
+                step = [command[0], "pip", "install", "--python", str(adapter_python), *overlays]
+                _run_provisioning_command(step, cwd, variables, deadline, network_timeout)
+            _PROVISIONED_ENVIRONMENTS[key] = omitted_setuptools
+
+        if _PROVISIONED_ENVIRONMENTS[key]:
+            index = _uv_run_command_index(command)
+            options = _project_uv_options(
+                command[2:index], remove_vyper=False, remove_python=False,
+                remove_legacy_setuptools=True,
+            )
+            command = [*command[:2], *options, *command[index:]]
+        return adapter_python, command
     finally:
         lock.release()
+
+
+def _run_provisioning_command(
+    command: list[str],
+    cwd: Path | None,
+    variables: dict[str, str],
+    deadline: float,
+    network_timeout: float,
+) -> str:
+    remaining = deadline - time.monotonic()
+    timeout_error = f"compiler environment provisioning timed out after {network_timeout:g} seconds"
+    if remaining <= 0:
+        raise ProjectEnvironmentError(timeout_error)
+    try:
+        process = subprocess.run(
+            command, cwd=cwd, capture_output=True, text=True, timeout=remaining, env=variables,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ProjectEnvironmentError(timeout_error) from exc
+    except OSError as exc:
+        raise ProjectEnvironmentError(
+            f"compiler environment provisioning failed to start: {exc}"
+        ) from exc
+    if process.returncode != 0:
+        detail = process.stderr.strip() or process.stdout.strip() or "command exited unsuccessfully"
+        raise ProjectEnvironmentError(f"could not provision compiler environment: {detail}")
+    return process.stdout
 
 
 def _compiler_environment_key(command: list[str], context: DependencyContext) -> str:
@@ -2341,7 +2374,7 @@ def _environment_variables(environment: Path) -> dict[str, str]:
 
 def _environment_provisioning_commands(
     command: list[str], environment: Path
-) -> list[list[str]]:
+) -> tuple[list[list[str]], list[str]]:
     command_index = _uv_run_command_index(command)
     options = command[2:command_index]
     project = _uv_option_value(options, "--project")
@@ -2384,18 +2417,7 @@ def _environment_provisioning_commands(
         )
         for requirement in install_arguments
     )
-    if install_arguments:
-        commands.append(
-            [
-                command[0],
-                "pip",
-                "install",
-                "--python",
-                str(_environment_python(environment)),
-                *install_arguments,
-            ]
-        )
-    return commands
+    return commands, install_arguments
 
 
 def _uv_dependency_selection(options: Sequence[str]) -> list[str]:
@@ -2889,7 +2911,6 @@ def _declared_project_environment(
                 frozen=True,
                 marker_environment=marker_environment,
                 python_pin=python_pin,
-                modern_lock=project_compiler and _lock_selects_modern_vyper(context.lockfile, marker_environment),
             ),
             context,
         )
@@ -2929,42 +2950,6 @@ def _lock_matches_manifest(root: Path, *, timeout: float) -> bool:
     return process.returncode == 0
 
 
-def _lock_selects_modern_vyper(
-    lockfile: ContentIdentity | None, marker_environment: Mapping[str, str]
-) -> bool:
-    text = _recorded_text(lockfile)
-    if text is None:
-        return False
-    active: set[VyperVersion] = set()
-    try:
-        match tomllib.loads(text):
-            case {"package": list(packages)}:
-                pass
-            case _:
-                return False
-        for package in packages:
-            match package:
-                case {"name": str(name)} if _normalized_dependency_name(name) != "vyper":
-                    continue
-                case {"name": str(), "version": str(version)}:
-                    pass
-                case _:
-                    return False
-            match package:
-                case {"resolution-markers": list(markers)} if all(isinstance(marker, str) for marker in markers):
-                    if any(re.search(r"\b(?:extra|extras|dependency_groups)\b", marker) for marker in markers):
-                        return False
-                    conditions = tuple(map(Marker, markers))
-                    if conditions and not any(marker.evaluate(marker_environment) for marker in conditions):
-                        continue
-                case {"resolution-markers": _}:
-                    return False
-            active.add(Version(Version(version).public))
-    except (tomllib.TOMLDecodeError, InvalidMarker, InvalidVersion, UndefinedComparison, UndefinedEnvironmentName):
-        return False
-    return len(active) == 1 and min(active) >= Version("0.3.1")
-
-
 def _project_environment_command(
     command: list[str],
     root: Path,
@@ -2974,7 +2959,6 @@ def _project_environment_command(
     frozen: bool,
     marker_environment: Mapping[str, str],
     python_pin: str | None,
-    modern_lock: bool = False,
 ) -> list[str]:
     environment = [
         _uv_bin(),
@@ -2994,7 +2978,6 @@ def _project_environment_command(
         command[2:command_index],
         remove_vyper=project_compiler and project_declares_vyper,
         remove_python=_use_project_interpreter(command, pyproject, python_pin=python_pin),
-        remove_legacy_setuptools=modern_lock,
     )
     return [*environment, *options, *command[command_index:]]
 
@@ -3279,7 +3262,8 @@ def _mirror_project_entries(source: Path, target: Path) -> None:
 
 
 def _project_uv_options(
-    options: Sequence[str], *, remove_vyper: bool, remove_python: bool, remove_legacy_setuptools: bool
+    options: Sequence[str], *, remove_vyper: bool, remove_python: bool,
+    remove_legacy_setuptools: bool = False,
 ) -> list[str]:
     kept: list[str] = []
     index = 0
@@ -3292,11 +3276,10 @@ def _project_uv_options(
             index += 2
             continue
         if (
-            remove_vyper
-            and option == "--with"
+            option == "--with"
             and index + 1 < len(options)
             and (
-                options[index + 1].startswith("vyper==")
+                (remove_vyper and options[index + 1].startswith("vyper=="))
                 or (remove_legacy_setuptools and options[index + 1] == PKG_RESOURCES_REQUIREMENT)
             )
         ):
