@@ -919,8 +919,11 @@ def _nonreentrant(
     source = rule_context.source
     matches: list[Decorator] = []
     locks: set[str] = set()
+    tokens_source = source.removeprefix("\ufeff")
     offsets = rule_context.line_offsets
-    for tokens in logical_statement_tokens(source):
+    if source.startswith("\ufeff"):
+        offsets = [1, *offsets[1:]]
+    for tokens in logical_statement_tokens(tokens_source):
         decorator = Decorator.from_statement(source, offsets, tokens)
         if decorator is None:
             continue

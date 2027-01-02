@@ -788,3 +788,32 @@ def second():
     migrated = source.replace('@nonreentrant("key")', "@nonreentrant").replace(second, migrated_second)
     assert result.source == (source if preserved else migrated)
     assert ("VYD026" in {item.rule for item in result.diagnostics}) == (pragma != "0.3.10")
+
+
+@pytest.mark.parametrize("aggressive", [False, True])
+def test_shared_named_locks_keep_leading_bom(config, aggressive: bool) -> None:
+    source = '''\ufeff@nonreentrant(
+    "key",  # first guard
+)
+@external
+def first():
+    pass
+
+@nonreentrant("key")
+@external
+def second():
+    pass
+'''
+    selected = config(
+        source_version="0.3.0", aggressive=aggressive, select=frozenset({"VY090", "VYD026"})
+    )
+
+    result = apply_rules(source, selected)
+
+    expected = source
+    if aggressive:
+        expected = source.replace(
+            '@nonreentrant(\n    "key",  # first guard\n)', "# first guard\n@nonreentrant"
+        ).replace('@nonreentrant("key")', "@nonreentrant")
+    assert result.source == expected
+    assert "VYD026" in {item.rule for item in result.diagnostics}
