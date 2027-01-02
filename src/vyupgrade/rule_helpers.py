@@ -4,6 +4,9 @@ import ast
 import io
 import re
 import tokenize
+from collections.abc import Iterator
+from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 
 from .analysis import SourceFacts, indexed_value_type
@@ -17,6 +20,7 @@ from .source import (
     line_number,
     line_offsets as line_offsets,
     line_starts_in_code,
+    lone_cr_as_lf,
     source_lines,
     span_is_code,
 )
@@ -194,6 +198,56 @@ def _import_prelude_end(source: str, lines: list[str]) -> int:
                 insert_at += 1
 
     return insert_at
+
+
+@dataclass(frozen=True)
+class Decorator:
+    text: str
+    start: int
+    line: int
+    last_line: int
+    indent: str
+
+    @classmethod
+    def from_statement(
+        cls, source: str, offsets: list[int], tokens: list[tokenize.TokenInfo],
+    ) -> Decorator | None:
+        first = tokens[0]
+        if first.string != "@":
+            return None
+        row, column = first.start
+        end_row, end_column = tokens[-1].end
+        start = offsets[row - 1] + column
+        end = offsets[end_row - 1] + end_column
+        return cls(source[start:end], start, row, end_row, first.line[:column])
+
+    @cached_property
+    def expression(self) -> ast.expr | None:
+        try:
+            statements = ast.parse(f"{self.text}\ndef _(): pass").body
+        except (SyntaxError, ValueError):
+            return None
+        match statements:
+            case [ast.FunctionDef(decorator_list=[expression])]:
+                return expression
+        return None
+
+    @property
+    def name(self) -> str | None:
+        match self.expression:
+            case ast.Name(id=name) | ast.Call(func=ast.Name(id=name)):
+                return f"@{name}"
+        return None
+
+    def comments(self) -> Iterator[str]:
+        if "#" not in self.text:
+            return
+        offsets = line_offsets(self.text)
+        tokens = tokenize.generate_tokens(io.StringIO(lone_cr_as_lf(self.text)).readline)
+        for token in tokens:
+            if token.type == tokenize.COMMENT:
+                row, column = token.start
+                yield self.text[offsets[row - 1] + column:offsets[row]]
 
 
 def remove_constructor_decorators(

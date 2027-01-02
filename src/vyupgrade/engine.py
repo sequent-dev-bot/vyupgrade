@@ -4,6 +4,7 @@ import hashlib
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
+from itertools import groupby
 from pathlib import Path
 
 from .closure import RetainedClosureInputs, stage_retained_closure_inputs
@@ -44,8 +45,9 @@ from .rules import RULE_CHANGES, apply_rules
 from .validation import decide_run_validation
 from .versions import (
     MigrationContext,
-    compiler_versions_for_source_validation,
+    SourcePragma,
     compiler_version_for_spec,
+    default_evm_version,
     default_evm_version_for_spec,
     infer_pragma,
 )
@@ -65,6 +67,7 @@ class SourceCompileAttempt:
     compile_version: str | None
     rule_version: str | None
     compiler_label: str | None = None
+    group: int = 0
 
 
 @dataclass(frozen=True)
@@ -139,10 +142,11 @@ def bounded_migration_request(
         attempts = (SourceCompileAttempt(source_version, source_version),)
     else:
         attempts = tuple(
-            SourceCompileAttempt(compiler, source_version, compiler)
-            for compiler in compiler_versions_for_source_validation(
-                source_version, config.target_version
+            SourceCompileAttempt(compiler, source_version, compiler, group)
+            for group, compilers in enumerate(
+                context.source_pragma.compiler_groups(context.target_version)
             )
+            for compiler in compilers
         )
     return MigrationRequest(
         path,
@@ -516,19 +520,23 @@ def _compile_source(
     if not request.source_attempts:
         return None, CompileResult("skipped")
 
-    first_attempt: SourceCompileAttempt | None = None
-    first_result: CompileResult | None = None
+    first: tuple[SourceCompileAttempt, CompileResult] | None = None
     compile_source = compile_source_ast if request.role == "dependency" else compile_source_file
-    for attempt in request.source_attempts:
-        attempt_config = replace(config, source_version=attempt.rule_version, source_ast=None)
-        result = compile_source(request.path, attempt_config, attempt.compile_version)
-        if first_result is None:
-            first_attempt = attempt
-            first_result = result
-        if result.status == "passed":
-            return attempt, result
-    assert first_attempt is not None and first_result is not None
-    return first_attempt, first_result
+    for _, attempts in groupby(request.source_attempts, key=lambda attempt: attempt.group):
+        degraded: tuple[SourceCompileAttempt, CompileResult] | None = None
+        for attempt in attempts:
+            attempt_config = replace(config, source_version=attempt.rule_version, source_ast=None)
+            result = compile_source(request.path, attempt_config, attempt.compile_version)
+            if first is None:
+                first = attempt, result
+            if result.status == "passed":
+                return attempt, result
+            if result.status == "degraded" and degraded is None:
+                degraded = attempt, result
+        if degraded is not None:
+            return degraded
+    assert first is not None
+    return first
 
 
 def _unchanged_candidate(_path: Path, source: str) -> str:
@@ -753,12 +761,12 @@ def _rule_enabled(rule: str, source_version: str | None, config: Config) -> bool
 
 
 def _evm_default_diagnostic(source_version: str | None, target_version: str) -> Diagnostic | None:
-    source_evm = default_evm_version_for_spec(source_version)
+    source_compiler = SourcePragma.parse(source_version).compiler_version
+    source_evm = default_evm_version(source_compiler)
     target_evm = default_evm_version_for_spec(target_version)
     if source_evm is not None and target_evm is not None:
         if source_evm == target_evm:
             return None
-        source_compiler = compiler_version_for_spec(source_version) or "unknown"
         target_compiler = compiler_version_for_spec(target_version) or target_version
         return Diagnostic(
             "VYD009",

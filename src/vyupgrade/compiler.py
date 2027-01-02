@@ -52,10 +52,10 @@ from .source import code_mask
 from .storage_layout import compare_storage_layouts, parse_storage_layout
 from .versions import (
     MigrationContext,
+    SourcePragma,
     VyperVersion,
     compiler_version_for_spec,
     infer_pragma,
-    known_versions_satisfying,
     legacy_prerelease_version,
     parse_version,
 )
@@ -420,8 +420,8 @@ def compile_source_file(path: Path, config: Config, source_version: str | None) 
     if path.suffix != ".vy":
         return CompileResult("skipped")
     with _source_compile_path(path, config) as (staged, compile_config, paths):
-        command, suppress_warnings = _prepare_command(
-            config.source_vyper, source_version or infer_pragma(staged.read_text()), config.source_python
+        command, suppress_warnings = _prepare_source_command(
+            staged, config, source_version
         )
         result = _run_compile_with_formats(
             command, staged, compile_config, SOURCE_FORMATS, (), suppress_warnings,
@@ -1230,8 +1230,8 @@ def compile_source_ast(path: Path, config: Config, source_version: str | None) -
     if path.suffix != ".vy":
         return CompileResult("skipped")
     with _source_compile_path(path, config) as (staged, compile_config, paths):
-        command, suppress_warnings = _prepare_command(
-            config.source_vyper, source_version or infer_pragma(staged.read_text()), config.source_python
+        command, suppress_warnings = _prepare_source_command(
+            staged, config, source_version
         )
         result: CompileResult | None = None
         formats = ("annotated_ast", "ast")
@@ -1741,6 +1741,16 @@ def _abi_input_types(entry: dict[str, object]) -> str:
     )
 
 
+def _prepare_source_command(
+    path: Path, config: Config, source_version: str | None
+) -> tuple[list[str], bool]:
+    spec = source_version or infer_pragma(path.read_text())
+    selected = SourcePragma.parse(spec).compiler_version
+    return _prepare_command(
+        config.source_vyper, str(selected) if selected is not None else None, config.source_python
+    )
+
+
 def _prepare_command(
     explicit: str | None, version: str | None, python: str | None
 ) -> tuple[list[str], bool]:
@@ -2110,7 +2120,7 @@ def _command_vyper_version(command: list[str]) -> str | None:
 def _compiler_coherence(source_spec: str | None) -> str:
     if source_spec is None:
         return ""
-    versions = [str(version) for version in known_versions_satisfying(source_spec)]
+    versions = [str(version) for version in SourcePragma.parse(source_spec).versions]
     return json.dumps(
         {"declaration": source_spec, "versions": versions},
         sort_keys=True,
@@ -2654,7 +2664,7 @@ def _compiler_authority(
         return "fixed-target"
     if source_spec is None:
         return "default"
-    return "source-exact" if parse_version(source_spec) is not None else "source-range"
+    return "source-exact" if SourcePragma.parse(source_spec).is_exact else "source-range"
 
 
 def _compiler_declarations(
