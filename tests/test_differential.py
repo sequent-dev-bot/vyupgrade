@@ -174,6 +174,8 @@ def f(x: int256) -> int256:
         ("0.3.3", "A: constant(int8) = 75\n", "r = convert(unsafe_add(A, A), int256)", 150, -106),
         ("0.3.7", "", "r = convert(unsafe_sub(min_value(uint16), 1), int256)", -1, 65535),
         ("0.3.7", "", "r = convert(unsafe_add(n, ~5 % 3), int256)", 2, 3),
+        ("0.3.10", '(S): constant(String[4]) = "abcd"\n',
+         "r = convert(unsafe_add(127, len(S)), int256)", -125, 131),
         # Later rules cast the constants in these two.
         ("0.3.10", "W: constant(uint8) = 255\n",
          "for i in range(n if unsafe_add(W, 1) == 0 else 1, bound=10): r += 1", 2, 1),

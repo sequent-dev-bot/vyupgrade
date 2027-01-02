@@ -151,6 +151,9 @@ def test_invalid_constants_are_left_to_the_compiler(config, declaration) -> None
         ("self.u = unsafe_add(MAX_UINT256, 1)", True),
         ("self.n = convert(unsafe_add(MAX_INT128, 1), int256)", True),
         ("self.n = convert(unsafe_sub(MIN_INT128, 1), int256)", True),
+        ("self.n = convert(unsafe_add(127, len(S)), int256)", True),
+        ("self.n = convert(unsafe_add([1000 - 900, 50][u], 100), int256)", True),
+        ("self.u = unsafe_add(1 << 2, 1)", True),
         ("self.u = unsafe_add(u, self.xs[unsafe_add(0, 1)])", True),
         ("for i in range(1): self.u = unsafe_add(1, 2)", True),
         ("for i in range(unsafe_add(1, 2), bound=10): pass", True),
@@ -166,6 +169,11 @@ def test_invalid_constants_are_left_to_the_compiler(config, declaration) -> None
         ("self.u = unsafe_add(~u, 1)", False),
         ("self.u = unsafe_add(u if u > 1 else 1, 2)", False),
         ("self.u = unsafe_add(len(msg.data), 127)", False),
+        ("self.u = unsafe_add([u, 1][0], 1)", False),
+        ("self.u = unsafe_add([[u, 1], [2, 3]][1][0] + 1, 1)", False),
+        ("self.n = convert(unsafe_add(L[u], 100), int256)", False),
+        ("self.u = unsafe_add(max_value(uint256) >> u, 1)", False),
+        ("self.u = unsafe_add(shift(max_value(uint256), -self.i), 1)", False),
         ("self.u = self.xs[unsafe_add(u, 1)]", False),
         ("for i in range(unsafe_add(u, 1), bound=10): pass", False),
     ],
@@ -179,9 +187,11 @@ C: constant(int8) = 120
 L: constant(int8[2]) = [100, 50]
 U: constant(uint256) = 1
 W: constant(uint8) = 255
+(S): constant(String[4]) = "abcd"
 INVERTED: constant(uint256) = ~5 % 3
 struct O:
     xs: uint256[8]
+i: int128
 n: int256
 u: uint256
 xs: uint256[256]
@@ -194,7 +204,7 @@ def f(u: uint256):
     result = apply_rules(source, config())
 
     assert result.unsafe_arithmetic_width is refused
-    assert [diag.line for diag in result.diagnostics if diag.rule == "VYD027"] == [17] * refused
+    assert [diag.line for diag in result.diagnostics if diag.rule == "VYD027"] == [19] * refused
 
 
 @pytest.mark.parametrize(("compiler", "refused"), [(None, True), ("0.3.10", True), ("0.4.0", False)])

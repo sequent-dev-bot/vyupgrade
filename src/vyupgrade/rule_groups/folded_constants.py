@@ -249,6 +249,26 @@ class Constants:
             return any(map(self._may_have_folded_element, node.elts))
         return self.may_be_folded(node)
 
+    def made_of_numbers(self, node: ast.expr) -> bool:
+        """Return whether no runtime value takes part in it, other than as a condition or index."""
+        base = node
+        while isinstance(base, ast.Subscript):
+            base = base.value
+        match base:
+            case ast.List(elts=parts):
+                pass
+            case ast.IfExp(body=left, orelse=right) | ast.BinOp(left=left, right=right):
+                parts = [left, right]
+            case ast.UnaryOp(operand=operand):
+                parts = [operand]
+            case ast.Call(func=ast.Name(id=name), args=parts) if (
+                name in (_SAME_TYPE_BUILTINS | _FOLDED_BUILTINS) - _TYPE_LIMITS
+            ):
+                pass
+            case _:
+                return self.may_be_folded(node)
+        return all(map(self.made_of_numbers, parts))
+
     def type_of(self, node: ast.AST) -> str | None:
         """Return the type that a constant or type limit has in the target."""
         match node:
@@ -364,16 +384,17 @@ def unsafe_width_diagnostics(rule_context: RuleContext) -> list[Diagnostic]:
         integer_constant_values(original.source, original.compiler_facts.ast),
         min(filter(None, (compiled, source_floor)), default=None),
     )
-    constants = replace(constants, names=constants.names | _BUILTIN_NUMBERS)
+    declared = {name for name, _type, _statement in _constant_declarations(original)}
+    constants = replace(constants, names=constants.names | declared | _BUILTIN_NUMBERS)
 
     def may_change(operand: ast.expr) -> bool:
         return constants.may_change(operand) or any(
-            constants.may_be_folded(part) and _inverts(part) for part in ast.walk(operand)
+            isinstance(part, ast.expr) and constants.made_of_numbers(part) and _inverts(part)
+            for part in ast.walk(operand)
         )
 
     def has_uncertain_width(call: ast.Call) -> bool:
-        operands = next(_groups(call, constants)).operands
-        return all(map(constants.may_be_folded, operands)) or any(map(may_change, call.args))
+        return all(map(constants.made_of_numbers, call.args)) or any(map(may_change, call.args))
 
     lines = {
         line_number(original.source, statement.span(node)[0])
