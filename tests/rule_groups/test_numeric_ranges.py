@@ -791,7 +791,16 @@ def f() -> int128:
     assert "if i + 1 == convert(_N, int128):" in result
 
 
-@pytest.mark.parametrize("statement", ["for", "for i:", "def", "for i in range(f +, f + 3)"])
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "for",
+        "for i:",
+        "def",
+        "for i in range(f +, f + 3)",
+        "for i \uff49\uff4e range(4):",
+    ],
+)
 def test_unfinished_source_without_compiler_facts_is_left_alone(config, statement: str) -> None:
     source = f"# @version 0.3.10\n@external\ndef f():\n    {statement}\n"
 

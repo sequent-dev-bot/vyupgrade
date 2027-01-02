@@ -1194,6 +1194,35 @@ def f(amounts: uint256[N_COINS], deposit: bool):
         ),
         ("assert i == floor(2.5)", "assert i == convert(floor(2.5), int128)"),
         (
+            "assert i == uint256_addmod(S, 4, 5)",
+            "assert i == convert(uint256_addmod(convert(S, uint256), 4, 5), int128)",
+        ),
+        (
+            "assert i == max(pow_mod256(uint256_mulmod(S, N, 5), 2), N)",
+            "assert i == convert(max(pow_mod256(uint256_mulmod(convert(S, uint256), N, 5), 2), N), int128)",
+        ),
+        ("assert i == max(floor(2.5), -1)", "assert i == convert(max(floor(2.5), -1), int128)"),
+        (
+            "assert i == len(method_id('f()')) % S",
+            "assert i == convert(len(method_id('f()')) % convert(S, uint256), int128)",
+        ),
+        (
+            "assert i == abs(-floor(2.5))",
+            "assert i == convert(abs(-floor(2.5)), int128)",
+        ),
+        (
+            "assert i == min(len(method_id('f()')), max_value(uint256))",
+            "assert i == convert(min(len(method_id('f()')), max_value(uint256)), int128)",
+        ),
+        (
+            "total += xs[i + k] + convert(unsafe_add(1000, 2), int128)",
+            "total += xs[i + k] + convert(unsafe_add(1000, 2), int128)",
+        ),
+        (
+            "assert i == 0 or unsafe_mul(-3, 2**2) < 0",
+            "assert i == 0 or unsafe_mul(-3, 2**2) < 0",
+        ),
+        (
             "assert i == max(len(method_id('f()')), 3) + 1",
             "assert i == convert(max(len(method_id('f()')), 3) + 1, int128)",
         ),
@@ -1285,6 +1314,19 @@ def f():
     result = apply_rules(source, config(target_version="0.5.0b3"), compiler_facts=facts).source
 
     assert result.endswith(f"    {expected}\n")
+
+
+def test_constant_without_a_known_value_is_cast_once(config) -> None:
+    source = """# @version 0.2.8
+N_COINS: constant(int128) = ___N_COINS___
+
+@internal
+def f(amp: uint256) -> uint256:
+    return amp * N_COINS
+"""
+    result = apply_rules(source, config(target_version="0.5.0b3")).source
+
+    assert "    return amp * convert(N_COINS, uint256)\n" in result
 
 
 def test_unsafe_sub_array_index_operands_cast_to_unsigned_context(config) -> None:

@@ -16,6 +16,7 @@ from ..models import Fix
 from ..rule_registry import RuleContext
 from ..source import (
     TextEdit,
+    apply_edits,
     ast_offset,
     line_number,
     line_offsets,
@@ -81,6 +82,11 @@ _FOLDED_CALL_TYPES = {
     "uint256_addmod": "uint256",
     "uint256_mulmod": "uint256",
 }
+# Those whose arguments the target types as `uint256` too.
+_UINT256_CALLS = frozenset({"pow_mod256", "uint256_addmod", "uint256_mulmod"})
+# Those whose result fits the type of their arguments.
+_TYPE_KEEPING_CALLS = frozenset({"abs", "bitwise_and", "bitwise_or", "bitwise_xor", "max", "min"})
+_INTEGER_TYPES = [f"{sign}int{bits}" for sign in ("", "u") for bits in range(8, 257, 8)]
 _UNSAFE_OPERATORS = {"unsafe_add": ast.Add, "unsafe_mul": ast.Mult, "unsafe_sub": ast.Sub}
 _ARITHMETIC = (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod, ast.Pow)
 # Deeper than source compilers accept, with no risk to Python's recursion limit.
@@ -314,13 +320,18 @@ class Constants:
         return types <= {type_name} and self._is_valid_in(node, type_name)
 
     def is_same_in_any_type(self, node: ast.expr) -> bool:
-        """Return whether an operation on numbers gives one result, whatever type they have."""
+        """Return whether numbers give one result in every type that can hold all of them."""
         steps = [node.left, *node.comparators] if isinstance(node, ast.Compare) else [node]
-        return all(
-            self._is_valid_in(_Checked().visit(deepcopy(step)), type_name)
-            for step in steps
-            for type_name in ("int8", "uint8")
-        )
+        return all(self._is_same_in_types(_Checked().visit(deepcopy(step))) for step in steps)
+
+    def _is_same_in_types(self, node: ast.expr) -> bool:
+        numbers = [self.value(number) for number in _numbers(node)]
+        types = [
+            name
+            for name in _INTEGER_TYPES
+            if all(value is not None and integer_value_fits_type(value, name) for value in numbers)
+        ]
+        return bool(types) and all(self._is_valid_in(node, name) for name in types)
 
     def _is_valid_in(self, node: ast.expr, type_name: str) -> bool:
         """Return whether the target can evaluate every step in one type."""
@@ -374,6 +385,21 @@ def parse_expression(expression: str) -> ast.expr | None:
         return ast.parse(f"({expression}\n)", mode="eval").body
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
+
+
+def _numbers(node: ast.expr) -> Iterator[ast.expr]:
+    """Yield the operands of arithmetic, a negative literal as one number."""
+    match node:
+        case ast.BinOp(left=left, right=right):
+            yield from _numbers(left)
+            yield from _numbers(right)
+        case ast.Call(func=ast.Name(id="max" | "min"), args=arguments):
+            for argument in arguments:
+                yield from _numbers(argument)
+        case ast.UnaryOp(operand=operand) if not isinstance(operand, ast.Constant):
+            yield from _numbers(operand)
+        case _:
+            yield node
 
 
 class _Checked(ast.NodeTransformer):
@@ -609,6 +635,9 @@ def _casts(
     )
     if len(group_types) > 1 or untyped:
         return None
+    # Writing literals in another way could make the target accept what it refuses.
+    if not group_types and not replaced and not _holds_declared_constant(group, constants):
+        return {}
     target = next(iter(group_types), None)
     # The same goes for an operation on numbers alone inside a narrower one.
     if (
@@ -636,14 +665,20 @@ def _casts(
         start, end = statement.span(operand)
         known = types.has_counter or isinstance(operand, ast.Name)
         operand_type = _folded_type(operand, constants) if known else None
+        settled: list[TextEdit] = []
+        if types.has_counter:
+            settled += _settled(operand, operand_type or target, types)
+        elif operand_type in {None, target}:
+            settled += [
+                edit
+                for edit in replaced
+                if start <= edit.start and edit.end <= end and _cast_type(edit) == target
+            ]
         if operand_type not in {None, target}:
-            casts.append(TextEdit(start, end, f"convert({statement.source_of(operand)}, {target})"))
-            continue
-        casts += [
-            edit
-            for edit in replaced
-            if start <= edit.start and edit.end <= end and _cast_type(edit) == target
-        ]
+            source = apply_edits(statement.source, settled)
+            text = source[start : end + len(source) - len(statement.source)]
+            settled = [TextEdit(start, end, f"convert({text}, {target})")]
+        casts += settled
     result = {}
     for edit in casts:
         cast = written.get((edit.start, edit.end), edit)
@@ -657,24 +692,60 @@ def _casts(
     return result
 
 
-def _folded_type(node: ast.expr, constants: Constants) -> str | None:
-    """Return the type of a folded operand in the target, if every step of it stays in that type."""
+def _settled(node: ast.expr, type_name: str, types: _Types) -> Iterator[TextEdit]:
+    """Yield the casts that give a folded operand's parts of known value the type of its calls."""
+    if types.constants.value(node) is not None:
+        yield from types.constants.casts(types.statement, node, type_name)
+        return
+    if isinstance(node, ast.Call) and node.func.id in _UINT256_CALLS:
+        type_name = "uint256"
+    for step in _steps(node):
+        yield from _settled(step, type_name, types)
+
+
+def _steps(node: ast.expr) -> list[ast.expr]:
+    """Return the integer operands of a folded operation."""
+    match node:
+        case ast.BinOp(left=left, op=ast.LShift() | ast.RShift()):
+            return [left]
+        case ast.BinOp(left=left, right=right):
+            return [left, right]
+        case ast.UnaryOp(operand=operand):
+            return [operand]
+        case ast.Subscript(value=ast.List(elts=elements)):
+            return elements
+        case ast.Call(func=ast.Name(id="shift"), args=[value, _]):
+            return [value]
+        case ast.Call(func=ast.Name(id=name), args=arguments) if (
+            name in _TYPE_KEEPING_CALLS | _UINT256_CALLS
+        ):
+            return arguments
+    return []
+
+
+def _folded_type(operand: ast.expr, constants: Constants) -> str | None:
+    """Return the type that the calls in a folded operand have in the target.
+
+    There is none if they differ, or if a difference or a shift could leave that type.
+    """
     types: set[str | None] = set()
-    steps = [node]
+    steps = [operand]
     while steps:
-        match steps.pop():
-            case ast.Constant():
-                pass
-            case ast.Name() as constant:
-                types.add(constants.type_of(constant))
+        node = steps.pop()
+        if constants.value(node) is not None:
+            continue
+        match node:
+            case ast.Name():
+                types.add(constants.type_of(node))
             case ast.Call(func=ast.Name(id=name)) if name in _FOLDED_CALL_TYPES:
                 types.add(_FOLDED_CALL_TYPES[name])
-            case ast.BinOp(left=left, op=ast.Add() | ast.Mult(), right=right):
-                steps += [left, right]
-            case ast.Call(func=ast.Name(id="max" | "min"), args=arguments):
-                steps += arguments
-            case ast.Subscript(value=ast.List(elts=elements)):
-                steps += elements
+            case (
+                ast.BinOp(op=ast.Sub() | ast.LShift() | ast.RShift())
+                | ast.Call(func=ast.Name(id="shift"))
+            ):
+                return None
+            case _ if parts := _steps(node):
+                steps += parts
             case _:
                 return None
     return types.pop() if len(types) == 1 else None

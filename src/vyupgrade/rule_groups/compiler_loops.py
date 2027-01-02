@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import keyword
 import tokenize
 import unicodedata
 from dataclasses import dataclass
@@ -87,13 +88,17 @@ def token_span(
 
 
 def _words(tokens: list[tokenize.TokenInfo]) -> list[str]:
-    # The compiler reports names as Python's parser normalizes them.
-    return [unicodedata.normalize("NFKC", token.string) for token in tokens]
+    # The compiler reports names as Python's parser normalizes them, which keywords aren't.
+    names = [unicodedata.normalize("NFKC", token.string) for token in tokens]
+    return [
+        token.string if keyword.iskeyword(name) else name
+        for token, name in zip(tokens, names, strict=True)
+    ]
 
 
 def _header_length(tokens: list[tokenize.TokenInfo]) -> int:
     # A counter's annotation has a colon of its own, before `in`.
-    words = [token.string for token in tokens]
+    words = _words(tokens)
     depth = 0
     for index in range(words.index("in"), len(words)):
         if words[index] == ":" and not depth:
