@@ -23,7 +23,9 @@ from vyupgrade.compiler import (
     compile_target_source,
     unavailable_validation_artifacts,
 )
+from vyupgrade.engine import bounded_migration_request, prepare_migrations
 from vyupgrade.models import Config, package_set_sha256
+from vyupgrade.rules import apply_rules
 
 
 def _tree_sha256(root: Path) -> str:
@@ -2992,3 +2994,48 @@ def test_real_compiler_zero_bound_dynarray_storage_validates(tmp_path: Path) -> 
     validation = json.loads(report.read_text())["files"][0]["validation"]
     assert validation["storage_layout_equal"] is True
     assert contract.read_text().startswith("#pragma version 0.5.0b2\n")
+
+
+@pytest.mark.parametrize(
+    ("source", "strip_pragma", "expected"),
+    [
+        (
+            "@external\ndef f(x: decimal) -> decimal:\n    return sqrt(x)\n",
+            False,
+            "#pragma version 0.4.3\nimport math\n@external\n"
+            "def f(x: decimal) -> decimal:\n    return math.sqrt(x)\n",
+        ),
+        (
+            "# @version 0.3.10\n@external\ndef f() -> uint256:\n    return 1\n",
+            False,
+            "#pragma version 0.4.3\n@external\ndef f() -> uint256:\n    return 1\n",
+        ),
+        (
+            "# @version 0.3.10\n@external\ndef __init__():\n    pass\n",
+            True,
+            "@deploy\ndef __init__():\n    pass\n",
+        ),
+        (
+            "# @version 0.3.10\nfrom vyper.interfaces import ERC20\n",
+            True,
+            "from ethereum.ercs import IERC20\n",
+        ),
+    ],
+    ids=["insert-import", "replace-pragma", "strip-before-constructor", "strip-before-import"],
+)
+def test_real_migration_keeps_bom_at_start_across_rules(
+    tmp_path: Path, source: str, strip_pragma: bool, expected: str
+) -> None:
+    source = "\ufeff" + source
+    contract = tmp_path / "Bom.vy"
+    contract.write_text(source, encoding="utf-8")
+    config = Config(paths=(contract,), source_version="0.3.10", strip_pragma=strip_pragma)
+    request = bounded_migration_request(contract, source, config)
+
+    (migration,) = prepare_migrations((request,), config).files
+
+    assert migration.source_compile.status == "passed", migration.source_compile.stderr
+    assert migration.rewrite.source == "\ufeff" + expected
+    target = compile_target_source(contract, migration.rewrite.source, config)
+    assert target.status == "passed", target.stderr
+    assert apply_rules(migration.rewrite.source, config).source == migration.rewrite.source

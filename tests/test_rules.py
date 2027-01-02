@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from vyupgrade.rules import apply_rules
 
 
@@ -270,8 +272,9 @@ def __init__():
     assert {fix.rule for fix in result.fixes} >= {"VY002", "VY210"}
 
 
-def test_source_newer_than_target_is_error_diagnostic(config) -> None:
-    source = """# pragma version >=0.5.0a1,<0.6.0
+@pytest.mark.parametrize("bom", ["", "\ufeff"])
+def test_source_newer_than_target_is_error_diagnostic(config, bom: str) -> None:
+    source = bom + """# pragma version >=0.5.0a1,<0.6.0
 
 @external
 def f() -> uint256:
@@ -286,8 +289,9 @@ def f() -> uint256:
     assert "newer than target 0.4.3" in result.diagnostics[0].message
 
 
-def test_unsupported_source_version_is_distinct_error_diagnostic(config) -> None:
-    source = """# pragma version 0.4.4
+@pytest.mark.parametrize("bom", ["", "\ufeff"])
+def test_unsupported_source_version_is_distinct_error_diagnostic(config, bom: str) -> None:
+    source = bom + """# pragma version 0.4.4
 
 @external
 def f() -> uint256:
