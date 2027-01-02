@@ -107,6 +107,7 @@ def _top_level_interface_blocks(source: str) -> list[_InterfaceBlock]:
             continue
         body_start_index = index + 1
         end_index = body_start_index
+        trailing_comment: int | None = None
         while end_index < len(lines):
             candidate = lines[end_index]
             stripped = candidate.strip()
@@ -114,9 +115,17 @@ def _top_level_interface_blocks(source: str) -> list[_InterfaceBlock]:
                 end_index += 1
                 continue
             indent = len(candidate) - len(candidate.lstrip(" \t"))
+            if stripped.startswith("#"):
+                if indent == 0 and trailing_comment is None:
+                    trailing_comment = end_index
+                end_index += 1
+                continue
             if indent == 0:
                 break
+            trailing_comment = None
             end_index += 1
+        if trailing_comment is not None:
+            end_index = trailing_comment
         end = offsets[end_index] if end_index < len(offsets) else len(source)
         body_start = offsets[body_start_index] if body_start_index < len(offsets) else end
         blocks.append(_InterfaceBlock(match.group(1), start, end, source[body_start:end]))
@@ -193,9 +202,13 @@ def _interface_body_to_vyi(body: str) -> str:
 
 def _dedent_interface_body(body: str) -> str:
     lines = body.splitlines(keepends=True)
-    indents = [len(line) - len(line.lstrip(" \t")) for line in lines if line.strip()]
-    width = min(indents) if indents else 0
-    return "".join(line[width:] if len(line) >= width else line for line in lines)
+    indents = [len(line) - len(line.lstrip(" \t")) for line in lines]
+    code_indents = [
+        indent for line, indent in zip(lines, indents, strict=True)
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    width = min(code_indents, default=0)
+    return "".join(line[min(width, indent):] for line, indent in zip(lines, indents, strict=True))
 
 
 def _interface_def_header_complete(header: str) -> bool:
