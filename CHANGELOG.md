@@ -86,6 +86,9 @@
 - Leave an expression for the target compiler to refuse when the width of a folded
   call in it isn't known, as in `n + as_wei_value(7, "wei")` with a `uint8` `n`
   and a constant beside it (`VY052`). The variable was widened before.
+- Read a version pragma with non-breaking or other Unicode spaces around the
+  version or after the `#`, as Vyper does, instead of treating the file as one
+  without a pragma.
 
 ## 0.11.0 - 2026-11-18
 
