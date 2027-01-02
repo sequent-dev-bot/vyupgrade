@@ -36,6 +36,27 @@ import Token
     assert result.generated[0].path == tmp_path / "Token.vyi"
 
 
+@pytest.mark.parametrize("bom", ["", "\ufeff"])
+@pytest.mark.parametrize("pragma_position", ["header", "body"])
+def test_split_interface_keeps_module_pragma_in_original_block(
+    tmp_path: Path, bom: str, pragma_position: str
+) -> None:
+    header = "interface Token:"
+    member = "    def balanceOf(owner: address) -> uint256: view"
+    pragma = "#pragma optimize gas"
+    if pragma_position == "header":
+        member_declaration = f"{header}  {pragma}\n{member}\n"
+    else:
+        member_declaration = f"{header}\n    {pragma}\n{member}\n"
+    source = bom + member_declaration + "\ninterface Peer:\n    def f() -> uint256: view\n"
+
+    result = split_interfaces_to_vyi(source, tmp_path / "Main.vy")
+
+    assert result.source.startswith(bom + "import Peer\n")
+    assert member_declaration in result.source
+    assert [file.path.name for file in result.generated] == ["Peer.vyi"]
+
+
 def test_split_interface_keeps_blank_lines_inside_strings(tmp_path: Path) -> None:
     source = '''#pragma version 0.4.3
 

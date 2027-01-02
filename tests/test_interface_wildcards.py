@@ -368,7 +368,9 @@ def test_wildcard_keeps_evidence_with_repeated_and_builtin_imports(tmp_path: Pat
     assert engine.validate_migrations(batch, config).status == "passed", batch.reports
 
 
-def _prepare_with_unrelated_root(tmp_path: Path, unrelated: str, *extra_roots: tuple[Path, str]):
+def _prepare_with_unrelated_root(
+    tmp_path: Path, unrelated: str, *extra_roots: tuple[Path, str], strip_pragma: bool = False,
+):
     entry, interface, other = tmp_path / "entry.vy", tmp_path / "Narrow.vyi", tmp_path / "other.vy"
     source = IMPLEMENTATION + _read_function("Bytes[1]", "    return staticcall Narrow(other).data(large)")
     roots = ((entry, source), (other, unrelated), *extra_roots)
@@ -376,6 +378,7 @@ def _prepare_with_unrelated_root(tmp_path: Path, unrelated: str, *extra_roots: t
         path.write_text(text)
     config = Config(
         paths=tuple(path for path, _ in roots), target_version="0.5.0b2", include_dependencies=True,
+        strip_pragma=strip_pragma,
     )
     requests = [engine.bounded_migration_request(path, text, config) for path, text in roots]
     requests.append(engine.bounded_migration_request(
@@ -395,14 +398,16 @@ LEGACY_ROOT = "# pragma version 0.3.10\n{imports}\n@external\n@view\ndef answer(
     ("imports", "wildcards"),
     [("", ["Bytes[...]"]), ("from vyper.interfaces import ERC20\n", ["Bytes[...]"]), ("import Helper as Helper\n", [])],
 )
+@pytest.mark.parametrize("bom", ["", "\ufeff"])
 def test_wildcard_ignores_an_unrelated_root_compiled_before_04(
-    tmp_path: Path, imports: str, wildcards: list[str],
+    tmp_path: Path, imports: str, wildcards: list[str], bom: str,
 ) -> None:
     # Once migrated, a module import could bind a captured interface, so only a
     # root importing nothing but Vyper's builtin interfaces stops blocking.
     helper = tmp_path / "Helper.vy"
     batch = _prepare_with_unrelated_root(
-        tmp_path, LEGACY_ROOT.format(imports=imports), (helper, LEGACY_ROOT.format(imports="")),
+        tmp_path, bom + LEGACY_ROOT.format(imports=imports),
+        (helper, LEGACY_ROOT.format(imports="")), strip_pragma=bool(bom),
     )
     for compiled in batch.files[1:3]:
         assert compiled.source_compile.resolved_compiler == "0.3.10"

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import io
 import re
+import tokenize
 from dataclasses import dataclass
 from pathlib import Path
 
 from .models import Fix, GeneratedFile
 from .rule_helpers import insert_import
-from .source import TextEdit, apply_edits, code_mask, find_matching, line_number, span_is_code
+from .source import TextEdit, apply_edits, code_mask, find_matching, line_number, lone_cr_as_lf, span_is_code
 
 
 @dataclass(frozen=True)
@@ -31,13 +33,16 @@ def split_interfaces_to_vyi(source: str, path: Path) -> InterfaceSplitResult:
     existing_imports = _existing_imports(source)
 
     for block in blocks:
+        block_source = source[block.start : block.end]
+        if _has_module_pragma(block_source):
+            continue
         vyi_source = _interface_body_to_vyi(block.body)
         vyi_path = path.with_name(f"{block.name}.vyi")
         fix = Fix(
             "VY120",
             line_number(source, block.start),
             f"moved interface {block.name} to {vyi_path.name}",
-            source[block.start : block.end].rstrip("\n"),
+            block_source.rstrip("\n"),
             vyi_source.rstrip("\n"),
         )
         generated.append(GeneratedFile(vyi_path, vyi_source, fix))
@@ -47,11 +52,24 @@ def split_interfaces_to_vyi(source: str, path: Path) -> InterfaceSplitResult:
             import_lines.append(f"import {block.name}\n")
             existing_imports.add(block.name)
 
+    if not edits:
+        return InterfaceSplitResult(original, (), ())
     rewritten = apply_edits(source, edits)
     if import_lines:
         rewritten = _insert_imports(rewritten, import_lines)
     rewritten = _collapse_blank_lines(rewritten)
     return InterfaceSplitResult(bom + rewritten, tuple(generated), tuple(fixes))
+
+
+def _has_module_pragma(source: str) -> bool:
+    try:
+        return any(
+            token.type == tokenize.COMMENT
+            and token.string[1:].strip().startswith(("pragma ", "@version"))
+            for token in tokenize.generate_tokens(io.StringIO(lone_cr_as_lf(source)).readline)
+        )
+    except (IndentationError, tokenize.TokenError):
+        return True
 
 
 def _collapse_blank_lines(source: str) -> str:

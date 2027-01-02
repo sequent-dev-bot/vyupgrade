@@ -462,7 +462,7 @@ def _legacy_migration_is_unrelated(
     context = MigrationContext.from_specs(spec or infer_pragma(source), config.target_version)
     if config.split_interfaces and is_enabled("VY120", config, context, RULE_CHANGES):
         candidate = split_interfaces_to_vyi(candidate, path).source
-    candidate = lone_cr_as_lf(candidate)
+    candidate = lone_cr_as_lf(candidate.removeprefix("\ufeff"))
     code = "".join(char if live else " " for char, live in zip(candidate, code_mask(candidate), strict=True))
     remaining = re.sub(r"^[ \t]*from[ \t]+ethereum\.ercs[ \t]+import\b", "", code, flags=re.MULTILINE)
     return re.search(r"\bimport\b", remaining) is None
