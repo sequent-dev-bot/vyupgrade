@@ -1224,6 +1224,14 @@ def f(amounts: uint256[N_COINS], deposit: bool):
             "total += [self.g(), 3, 4][i + convert(N, int128)]",
         ),
         (
+            "total += [[self.g(), 3, 4][i + Q], 9][0]",
+            "total += [[self.g(), 3, 4][i + convert(Q, int128)], 9][0]",
+        ),
+        (
+            "total += [self.h(i + Q), 3][0]",
+            "total += [self.h(i + convert(Q, int128)), 3][0]",
+        ),
+        (
             "total += xs[i + k] + convert(unsafe_div(1000, 2), int128)",
             "total += xs[i + k] + convert(unsafe_div(1000, 2), int128)",
         ),
@@ -1262,12 +1270,17 @@ struct P:
     xs: int128[8]
 N: constant(uint256) = 2
 S: constant(int128) = 3
+Q: constant(int256) = 2
 WAD: constant(uint256) = as_wei_value(1, "ether")
 s: int128
 
 @internal
 def g() -> int128:
     return 1
+
+@internal
+def h(n: int128) -> int128:
+    return n
 
 @external
 def f(x: uint256, k: int128) -> int128:

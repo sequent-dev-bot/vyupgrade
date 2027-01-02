@@ -161,6 +161,8 @@ class Constants:
     values: dict[str, int] = field(default_factory=dict)
     # Those whose declaration the target may compute as another value, or that weren't read.
     changing: set[str] = field(default_factory=set)
+    # Whether it reads a statement with a counter that the source compiler typed.
+    beside_counter: bool = False
 
     @property
     def keeps_types(self) -> bool:
@@ -275,7 +277,9 @@ class Constants:
 
     def _may_have_folded_element(self, node: ast.expr) -> bool:
         if isinstance(node, ast.List):
-            return any(map(self._may_have_folded_element, node.elts))
+            # Beside a counter, the parts that run are settled too.
+            quantifier = all if self.beside_counter else any
+            return quantifier(map(self._may_have_folded_element, node.elts))
         return self.may_be_folded(node)
 
     def type_of(self, node: ast.AST) -> str | None:
@@ -455,6 +459,8 @@ def correct_folded_operands(
     ):
         statement = replace(parsed, tree=_WithElements(constants).visit(parsed.tree))
         types = _Types(constants, statement, rule_context.facts, counters)
+        if types.has_counter:
+            types = replace(types, constants=replace(constants, beside_counter=True))
         for expression in _expressions(statement.tree):
             decisions = [
                 (replaced, [_casts(group, types, replaced) for group in groups])
@@ -546,7 +552,7 @@ def _decisions(
         return
     undecided = [
         (group, {edit for edit in near if _concerns(edit, group, types)})
-        for group in _groups(expression, constants, indexes=types.has_counter)
+        for group in _groups(expression, constants)
     ]
     while undecided:
         group, edits = undecided.pop()
@@ -777,9 +783,7 @@ def _computes_numbers_alone(node: ast.AST, constants: Constants) -> bool:
     return False
 
 
-def _groups(
-    expression: ast.expr, constants: Constants, *, indexes: bool = False
-) -> Iterator[OperandGroup]:
+def _groups(expression: ast.expr, constants: Constants) -> Iterator[OperandGroup]:
     """Yield the groups of an expression.
 
     An index has rules of its own, unless the source compiler typed a counter in the statement.
@@ -806,7 +810,7 @@ def _groups(
                     child
                     for name, value in ast.iter_fields(node)
                     if not isinstance(node, ast.Subscript)
-                    or (indexes if name == "slice" else not shared)
+                    or (constants.beside_counter if name == "slice" else not shared)
                     for child in (value if isinstance(value, list) else [value])
                     if isinstance(child, ast.expr | ast.keyword)
                     and child not in shared

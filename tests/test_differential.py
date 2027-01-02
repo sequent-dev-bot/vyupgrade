@@ -852,6 +852,13 @@ def written_out_list() -> int128:
     return total
 
 @external
+def nested_written_out_list() -> int128:
+    total: int128 = 0
+    for i in range(-2, 1):
+        total = total * 10 + [[self._first(), 6, 7][i + N], 9][0]
+    return total
+
+@external
 def narrow_overflow() -> uint8:
     for i in range(3):
         x: uint8 = i
@@ -868,6 +875,7 @@ def narrow_overflow() -> uint8:
         ("negative_constant()", 2**256 - 1),
         ("negative_start_index()", 56789),
         ("written_out_list()", 567),
+        ("nested_written_out_list()", 567),
         ("narrow_overflow()", "revert"),
     ]:
         assert [_outcome(d, signature) for d in deployments] == [expected] * 2
