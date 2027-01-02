@@ -70,6 +70,14 @@ available, and ABI, method identifiers, and storage layout compare equal. This
 write decision is independent of diagnostic selection and rule version gating.
 Standalone `.vyi` inputs are target-compiled through a generated import harness.
 
+When migrating to Vyper 0.4 or newer, `VYD027` blocks writes and closure exports
+if a legacy `unsafe_add`, `unsafe_sub`, `unsafe_mul` or `unsafe_div` call works on
+numbers alone, such as `unsafe_add(100, 50)` or one on two constants. Older
+compilers chose the width of such a call differently, so it can wrap at another
+number. Calls that would have migrated correctly are blocked too. Replace the call
+with its result before retrying. A call with an operand whose value could change,
+such as `~5 % 3`, is blocked for the same reason.
+
 Compiler subprocesses run through the bundled `uv`. Files in a project use the
 nearest declared environment via `uv run --isolated --project`: the project's
 main dependencies plus each extra or dependency group that declares its Vyper

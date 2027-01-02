@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from vyupgrade.compiler import CompileResult
+from vyupgrade.models import RewriteResult
 
 
 def _load_corpus_module():
@@ -1004,7 +1005,7 @@ def test_smoke_uses_manifest_pragma_as_source_version(monkeypatch, tmp_path: Pat
 
     def fake_apply_rules(source, config, path, *, compiler_facts):
         seen["source_version"] = config.source_version
-        return SimpleNamespace(source=source, fixes=[], diagnostics=[])
+        return RewriteResult(source, [], [])
 
     def fake_compile_source_file(path, config, source_version):
         return CompileResult(status="passed", artifacts={}, stderr=None)
@@ -1058,7 +1059,7 @@ def test_smoke_records_artifact_diff_details_for_mismatches(monkeypatch, tmp_pat
     monkeypatch.setattr(
         corpus.engine,
         "apply_rules",
-        lambda source, config, path, *, compiler_facts: SimpleNamespace(source=source, fixes=[], diagnostics=[]),
+        lambda source, config, path, *, compiler_facts: RewriteResult(source, [], []),
     )
     monkeypatch.setattr(
         corpus.engine,
@@ -1100,7 +1101,7 @@ def test_smoke_tries_lowest_broad_pragma_compiler_before_syntax_hint(
 
     def fake_apply_rules(source, config, path, *, compiler_facts):
         seen["rewrite_version"] = config.source_version
-        return SimpleNamespace(source=source, fixes=[], diagnostics=[])
+        return RewriteResult(source, [], [])
 
     def fake_compile_source_file(path, config, source_version):
         seen["compile_versions"].append(source_version)
@@ -1184,7 +1185,7 @@ def multiplyHoldings() -> bool:
 
     def fake_apply_rules(source, config, path, *, compiler_facts):
         seen["rewrite_version"] = config.source_version
-        return SimpleNamespace(source=source, fixes=[], diagnostics=[])
+        return RewriteResult(source, [], [])
 
     monkeypatch.setattr(corpus.engine, "compile_source_file", fake_compile_source_file)
     monkeypatch.setattr(corpus.engine, "apply_rules", fake_apply_rules)
@@ -1230,7 +1231,7 @@ def test_smoke_reports_winning_source_compiler_instead_of_manifest_hint(
 
     def fake_apply_rules(source, config, path, *, compiler_facts):
         seen["rewrite_version"] = config.source_version
-        return SimpleNamespace(source=source, fixes=[], diagnostics=[])
+        return RewriteResult(source, [], [])
 
     monkeypatch.setattr(corpus.engine, "compile_source_file", fake_compile_source_file)
     monkeypatch.setattr(corpus.engine, "apply_rules", fake_apply_rules)
@@ -1276,7 +1277,7 @@ def test_smoke_preserves_source_provenance_when_target_validation_raises(
     monkeypatch.setattr(
         corpus.engine,
         "apply_rules",
-        lambda source, config, path, *, compiler_facts: SimpleNamespace(source=source, fixes=[], diagnostics=[]),
+        lambda source, config, path, *, compiler_facts: RewriteResult(source, [], []),
     )
 
     def fail_target_validation(batch, config):
@@ -1323,7 +1324,7 @@ def test_smoke_uses_valid_manifest_compiler_when_pragma_is_unusable(
     monkeypatch.setattr(
         corpus.engine,
         "apply_rules",
-        lambda source, config, path, *, compiler_facts: SimpleNamespace(source=source, fixes=[], diagnostics=[]),
+        lambda source, config, path, *, compiler_facts: RewriteResult(source, [], []),
     )
     monkeypatch.setattr(
         corpus.engine,
@@ -1366,7 +1367,7 @@ def test_smoke_fails_closed_without_usable_source_version(
     monkeypatch.setattr(
         corpus.engine,
         "apply_rules",
-        lambda source, config, path, *, compiler_facts: SimpleNamespace(source=source, fixes=[], diagnostics=[]),
+        lambda source, config, path, *, compiler_facts: RewriteResult(source, [], []),
     )
     monkeypatch.setattr(
         corpus.engine,
@@ -1406,7 +1407,7 @@ def test_smoke_retries_broad_pragma_with_newer_source_compiler(monkeypatch, tmp_
 
     def fake_apply_rules(source, config, path, *, compiler_facts):
         seen["rewrite_version"] = config.source_version
-        return SimpleNamespace(source=source, fixes=[], diagnostics=[])
+        return RewriteResult(source, [], [])
 
     monkeypatch.setattr(corpus.engine, "compile_source_file", fake_compile_source_file)
     monkeypatch.setattr(corpus.engine, "apply_rules", fake_apply_rules)
@@ -1442,7 +1443,7 @@ def test_smoke_uses_standard_json_compiler_version_for_source(monkeypatch, tmp_p
 
     def fake_apply_rules(source, config, path, *, compiler_facts):
         seen["rewrite_version"] = config.source_version
-        return SimpleNamespace(source=source, fixes=[], diagnostics=[])
+        return RewriteResult(source, [], [])
 
     def fake_compile_source_file(path, config, source_version):
         seen["compile_version"] = source_version
@@ -1495,7 +1496,7 @@ def test_smoke_uses_standard_json_search_paths(monkeypatch, tmp_path: Path) -> N
 
     def fake_apply_rules(source, config, path, *, compiler_facts):
         seen["rewrite_paths"] = config.compiler_search_paths
-        return SimpleNamespace(source=source, fixes=[], diagnostics=[])
+        return RewriteResult(source, [], [])
 
     def fake_compile_source_file(path, config, source_version):
         seen["source_paths"] = config.compiler_search_paths

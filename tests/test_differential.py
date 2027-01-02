@@ -31,13 +31,15 @@ def _deploy(path: Path, source: str, version: str) -> tuple[EthereumTester, str,
     return vm, sender, receipt["contract_address"]
 
 
-def _migration_pair(tmp_path: Path, source: str):
+def _migration_pair(
+    tmp_path: Path, source: str, *, status: str = "passed", select: frozenset[str] = frozenset()
+):
     path = tmp_path / "entry.vy"
     path.write_text(source, encoding="utf-8")
-    config = Config(paths=(path,), target_version="0.4.3")
+    config = Config(paths=(path,), target_version="0.4.3", select=select)
     batch = engine.prepare_migrations([engine.bounded_migration_request(path, source, config)], config)
     decision = engine.validate_migrations(batch, config)
-    assert decision.status == "passed", batch.reports
+    assert decision.status == status, batch.reports
     target = batch.files[0].rewrite.source
     return _deploy(path, source, batch.files[0].source_compiler), _deploy(path, target, "0.4.3")
 
@@ -140,10 +142,6 @@ def narrow_product_of_unknown(n: uint8) -> bool:
 @external
 def condition(x: int256, n: uint8) -> int256:
     return convert((B + 0 if x > 0 and n == B else 3) + 100, int256)
-
-@external
-def wrapped_if_positive(x: int256) -> int256:
-    return convert(unsafe_add(B + 0, 50), int256) + x
 """)
     for signature, arguments, expected in [
         ("below_zero(uint256)", (5,), 30),
@@ -154,9 +152,57 @@ def wrapped_if_positive(x: int256) -> int256:
         ("narrow_product_of_unknown(uint8)", (37,), "revert"),
         ("condition(int256,uint8)", (1, 7), 103),
         ("condition(int256,uint8)", (1, 100), "revert"),
-        ("wrapped_if_positive(int256)", (6,), 2**256 - 100),
     ]:
         assert [_outcome(d, signature, *arguments) for d in deployments] == [expected] * 2
+
+
+def test_folded_operand_of_an_unsafe_call_keeps_its_result_but_blocks_migration(tmp_path):
+    deployments = _migration_pair(tmp_path, """# @version 0.3.10
+B: constant(uint8) = 100
+
+@external
+def f(x: int256) -> int256:
+    return convert(unsafe_add(B + 0, 50), int256) + x
+""", status="blocked")
+    assert [_call(deployment, "f(int256)", 6) for deployment in deployments] == [-100, -100]
+
+
+@pytest.mark.parametrize(
+    ("pragma", "declarations", "body", "old", "new"),
+    [
+        ("0.3.9", "", "r = convert(unsafe_add(1000 - 900, 50), int256)", -106, 150),
+        ("0.3.3", "A: constant(int8) = 75\n", "r = convert(unsafe_add(A, A), int256)", 150, -106),
+        ("0.3.7", "", "r = convert(unsafe_sub(min_value(uint16), 1), int256)", -1, 65535),
+        ("0.3.7", "", "r = convert(unsafe_add(n, ~5 % 3), int256)", 2, 3),
+        # Later rules cast the constants in these two.
+        ("0.3.10", "W: constant(uint8) = 255\n",
+         "for i in range(n if unsafe_add(W, 1) == 0 else 1, bound=10): r += 1", 2, 1),
+        ("0.3.10", "struct O:\n    xs: uint256[8]\n",
+         "o: O = O({xs: [10, 11, 12, 13, 14, 15, 16, 17]})\n"
+         "    r = convert(o.xs[unsafe_sub(0, max_value(int256)) % 5 + 2], int256)", 10, 16),
+    ],
+)
+def test_unsafe_call_with_a_changed_result_blocks_migration(
+    tmp_path: Path, pragma: str, declarations: str, body: str, old: int, new: int
+) -> None:
+    source, target = _migration_pair(
+        tmp_path,
+        f"# @version {pragma}\n{declarations}@external\n@view\ndef f(n: uint256) -> int256:\n"
+        f"    r: int256 = 0\n    {body}\n    return r\n",
+        status="blocked",
+    )
+    assert _call(source, "f(uint256)", 2) == old
+    assert _call(target, "f(uint256)", 2) == new
+
+
+def test_unsafe_call_on_a_parameter_named_like_a_later_constant_is_written(tmp_path: Path) -> None:
+    deployments = _migration_pair(tmp_path, """# @version 0.3.10
+@external
+@pure
+def f(MAX_INT256: int256) -> int256:
+    return unsafe_add(MAX_INT256, 127)
+""", select=frozenset({"VY001"}))
+    assert [_call(deployment, "f(int256)", 3) for deployment in deployments] == [130, 130]
 
 
 def test_constant_operands_follow_the_compiler_that_a_range_resolves_to(tmp_path):
@@ -167,7 +213,7 @@ LOWEST: constant(uint16) = min_value(uint16)
 @external
 def f(x: int256) -> int256:
     return convert((unsafe_add(LOWEST, 100) if x > 0 else 0) + 100, int256)
-""")
+""", status="blocked")
     assert [_call(deployment, "f(int256)", 1) for deployment in deployments] == [200, 200]
 
 

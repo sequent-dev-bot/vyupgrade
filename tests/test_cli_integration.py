@@ -43,6 +43,67 @@ def _tree_sha256(root: Path) -> str:
     return digest.hexdigest()
 
 
+@pytest.mark.parametrize(
+    ("flags", "closure_flag"),
+    (
+        (("--ignore", "VYD027", "--write"), None),
+        (("--select", "VY001"), "--closure-output"),
+        (("--select", "VY001"), "--closure-archive"),
+    ),
+)
+def test_unsafe_width_blocks_output_even_when_diagnostic_is_hidden(
+    tmp_path: Path, flags: tuple[str, ...], closure_flag: str | None,
+) -> None:
+    contract = tmp_path / "Math.vy"
+    source = (
+        "# @version 0.3.9\n@external\n@pure\n"
+        "def f() -> int256: return convert(unsafe_add(127, len(method_id(\"foo()\"))), int256)\n"
+    )
+    contract.write_text(source)
+    report = tmp_path / "report.json"
+    output = tmp_path / ("out.vyz" if closure_flag == "--closure-archive" else "out")
+    arguments = [str(contract), "--report-json", str(report), *flags]
+    if closure_flag:
+        arguments.extend(("--include-dependencies", closure_flag, str(output)))
+
+    assert main(arguments) == 5
+
+    data = json.loads(report.read_text())
+    assert data["validation_decision"]["status"] == "blocked"
+    assert all(diagnostic["rule"] != "VYD027" for diagnostic in data["files"][0]["diagnostics"])
+    assert contract.read_text() == source
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ("pragma", "written"),
+    (
+        ("", True),
+        ("# @version >=0.4.0\n", True),
+        ("# @version 0.4.3\n", True),
+        ("# @version 0.3.9\n", False),
+        ("# @version ^0.3.0\n", False),
+        ("# @version ^0.3\n", False),
+        ("# @version >=0.3.4\n", False),
+        ("# @version >=0.3.4,<0.5.0\n", False),
+    ),
+)
+def test_unsafe_width_blocks_every_version_line_that_admits_a_legacy_compiler(
+    tmp_path: Path, pragma: str, written: bool,
+) -> None:
+    contract = tmp_path / "Math.vy"
+    source = (
+        f"{pragma}@external\n@pure\ndef f() -> int256:\n"
+        "    return convert(unsafe_add(1000 - 900, 50), int256)\n"
+    )
+    contract.write_text(source)
+
+    exit_code = main([str(contract), "--target-version", "0.5.0b3", "--write"])
+
+    assert exit_code == (0 if written else 5)
+    assert (contract.read_text() != source) is written
+
+
 def test_real_legacy_source_error_uses_original_project_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

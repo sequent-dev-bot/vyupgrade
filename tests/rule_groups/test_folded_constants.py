@@ -1,6 +1,8 @@
 import pytest
 
+from vyupgrade.models import CompilerFacts
 from vyupgrade.rules import apply_rules
+from vyupgrade.versions import VyperVersion
 
 CONSTANTS = """
 SMALL: constant(uint8) = 100
@@ -132,3 +134,76 @@ def test_invalid_constants_are_left_to_the_compiler(config, declaration) -> None
     source = f"# @version 0.3.10\n{declaration}\n"
 
     assert declaration in apply_rules(source, config()).source
+
+
+@pytest.mark.parametrize(
+    ("statement", "refused"),
+    [
+        ("self.n = convert(unsafe_add(100, 50), int256)", True),
+        ("self.n = convert(unsafe_add(1000 - 900, 50), int256)", True),
+        ("self.n = convert(unsafe_sub(-100, 50), int256)", True),
+        ("self.n = convert(unsafe_div(0 if u > 1 else -128, -1), int256)", True),
+        ("self.n = convert(unsafe_add(127, len(method_id('foo()'))), int256)", True),
+        ("self.n = convert(unsafe_add(B, C), int256)", True),
+        ("self.n = convert(unsafe_add(B + 0, 50), int256)", True),
+        ("self.n = convert(unsafe_add(L[0], L[1]), int256)", True),
+        ("self.n = convert(unsafe_sub(min_value(uint16), 1), int256)", True),
+        ("self.u = unsafe_add(MAX_UINT256, 1)", True),
+        ("self.n = convert(unsafe_add(MAX_INT128, 1), int256)", True),
+        ("self.n = convert(unsafe_sub(MIN_INT128, 1), int256)", True),
+        ("self.u = unsafe_add(u, self.xs[unsafe_add(0, 1)])", True),
+        ("for i in range(1): self.u = unsafe_add(1, 2)", True),
+        ("for i in range(unsafe_add(1, 2), bound=10): pass", True),
+        # Later rules cast the constants in these two.
+        ("for i in range(u if unsafe_add(W, 1) == 0 else 1, bound=10): pass", True),
+        ("self.u = self.o.xs[unsafe_sub(0, max_value(int256)) % 5 + 2]", True),
+        # These operands may have another value in the target.
+        ("self.u = unsafe_add(u, ~5 % 3)", True),
+        ("self.u = unsafe_add(u, INVERTED)", True),
+        ("self.u = unsafe_add(u, 1)", False),
+        ("self.u = unsafe_add(u, 1 + 1)", False),
+        ("self.u = unsafe_add(u, U)", False),
+        ("self.u = unsafe_add(~u, 1)", False),
+        ("self.u = unsafe_add(u if u > 1 else 1, 2)", False),
+        ("self.u = unsafe_add(len(msg.data), 127)", False),
+        ("self.u = self.xs[unsafe_add(u, 1)]", False),
+        ("for i in range(unsafe_add(u, 1), bound=10): pass", False),
+    ],
+)
+def test_unsafe_call_is_refused_when_it_works_on_numbers_alone(
+    config, statement: str, refused: bool
+) -> None:
+    source = f"""# @version 0.3.7
+B: constant(int8) = 50
+C: constant(int8) = 120
+L: constant(int8[2]) = [100, 50]
+U: constant(uint256) = 1
+W: constant(uint8) = 255
+INVERTED: constant(uint256) = ~5 % 3
+struct O:
+    xs: uint256[8]
+n: int256
+u: uint256
+xs: uint256[256]
+o: O
+
+@external
+def f(u: uint256):
+    {statement}
+"""
+    result = apply_rules(source, config())
+
+    assert result.unsafe_arithmetic_width is refused
+    assert [diag.line for diag in result.diagnostics if diag.rule == "VYD027"] == [17] * refused
+
+
+@pytest.mark.parametrize(("compiler", "refused"), [(None, True), ("0.3.10", True), ("0.4.0", False)])
+def test_unsafe_call_without_a_version_line_follows_the_compiler_that_succeeded(
+    config, compiler: str | None, refused: bool
+) -> None:
+    source = "@external\n@pure\ndef f() -> int256:\n    return convert(unsafe_add(100, 50), int256)\n"
+    facts = CompilerFacts(compiler_version=VyperVersion(compiler) if compiler else None)
+
+    result = apply_rules(source, config(), compiler_facts=facts)
+
+    assert result.unsafe_arithmetic_width is refused

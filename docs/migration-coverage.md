@@ -671,3 +671,9 @@ modern Python interpreter.
   target.
 - `VYD018`: source version matches no compiler supported by this `vyupgrade`
   release.
+- `VYD027`: a legacy `unsafe_add`, `unsafe_sub`, `unsafe_mul`, or `unsafe_div`
+  works on numbers alone, or has an operand whose value could change, so it may
+  return another number after migration. Calls that would migrate correctly are
+  refused too. It doesn't cover a cast that `VY052` adds to a runtime operand, a
+  file without a version line that Vyper 0.4 or newer also compiles, or a version
+  line in a trailing comment. Replace the call with its result before migrating.

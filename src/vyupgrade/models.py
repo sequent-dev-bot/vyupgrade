@@ -93,6 +93,7 @@ class RewriteResult:
     fixes: list[Fix]
     diagnostics: list[Diagnostic]
     generated_files: list[GeneratedFile] = field(default_factory=list)
+    unsafe_arithmetic_width: bool = False
 
 
 @dataclass(frozen=True)
@@ -352,6 +353,7 @@ class FileReport:
     candidate_sha256: str | None = None
     final_sha256: str | None = None
     final_matches_candidate: bool | None = None
+    unsafe_arithmetic_width: bool = False
 
 
 @dataclass
@@ -424,6 +426,7 @@ class CompilerFacts:
     compiler_authority: CompilerAuthority | None = None
     project_compiler_specs: tuple[str, ...] = ()
     locked_compiler_versions: frozenset[VyperVersion] = frozenset()
+    compiler_version: VyperVersion | None = None
 
     @classmethod
     def from_artifacts(
@@ -434,6 +437,7 @@ class CompilerFacts:
         compiler_authority: CompilerAuthority | None = None,
         project_compiler_specs: tuple[str, ...] = (),
         locked_compiler_versions: frozenset[VyperVersion] = frozenset(),
+        compiler_version: VyperVersion | None = None,
     ) -> CompilerFacts:
         def output(name: str) -> dict[str, Any] | None:
             value = artifacts.get(name) if artifacts else None
@@ -447,6 +451,7 @@ class CompilerFacts:
             compiler_authority=compiler_authority,
             project_compiler_specs=project_compiler_specs,
             locked_compiler_versions=locked_compiler_versions,
+            compiler_version=compiler_version,
         )
 
 

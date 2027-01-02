@@ -29,7 +29,7 @@ from ..source import (
     split_top_level_args,
     span_is_code,
 )
-from .folded_constants import correct_folded_operands
+from .folded_constants import correct_folded_operands, unsafe_width_diagnostics
 from .numeric_casts import inside_convert_call
 from .numeric_types import (
     integer_value_fits_type,
@@ -1555,10 +1555,20 @@ def _inside_dict_key(source: str, start: int, end: int) -> bool:
 
 
 
+def _unsafe_arithmetic_width(rule_context: RuleContext) -> tuple[str, list[Fix], list[Diagnostic]]:
+    return rule_context.source, [], unsafe_width_diagnostics(rule_context)
+
+
 RULES = (
     Rule(
         "mixed_signed_unsigned_arithmetic",
         runner=_mixed_signed_unsigned_arithmetic,
         changes=(crossing("VY052", (0, 4, 0)),),
+    ),
+    Rule(
+        "unsafe_arithmetic_width",
+        runner=_unsafe_arithmetic_width,
+        changes=(crossing("VYD027", (0, 4, 0)),),
+        validates_writes=True,
     ),
 )

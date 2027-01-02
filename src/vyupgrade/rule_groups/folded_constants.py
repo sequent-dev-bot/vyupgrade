@@ -10,8 +10,8 @@ from dataclasses import dataclass, field, replace
 from functools import cached_property
 
 from ..analysis import SourceFacts, infer_expr_type, normalize_type
-from ..constant_evaluation import folded_value
-from ..models import Fix
+from ..constant_evaluation import folded_value, integer_constant_values
+from ..models import Diagnostic, Fix
 from ..rule_registry import RuleContext
 from ..source import (
     TextEdit,
@@ -28,21 +28,16 @@ from .numeric_types import (
 )
 
 _TYPE_LIMITS = frozenset({"max_value", "min_value"})
+_UNSAFE_ARITHMETIC = frozenset({"unsafe_add", "unsafe_div", "unsafe_mul", "unsafe_sub"})
 # Their arguments and result have one type.
-_SAME_TYPE_BUILTINS = frozenset(
-    {
-        "bitwise_and",
-        "bitwise_not",
-        "bitwise_or",
-        "bitwise_xor",
-        "max",
-        "min",
-        "unsafe_add",
-        "unsafe_div",
-        "unsafe_mul",
-        "unsafe_sub",
-    }
-)
+_SAME_TYPE_BUILTINS = _UNSAFE_ARITHMETIC | {
+    "bitwise_and",
+    "bitwise_not",
+    "bitwise_or",
+    "bitwise_xor",
+    "max",
+    "min",
+}
 # Calls that source compilers replaced with their result if the arguments were constant.
 _FOLDED_BUILTINS = frozenset(
     {
@@ -69,6 +64,8 @@ _FOLDED_BUILTINS = frozenset(
         "uint2str",
     }
 )
+# Integers that source compilers below 0.4.0 declared themselves.
+_BUILTIN_NUMBERS = frozenset({"MAX_INT128", "MAX_UINT256", "MIN_INT128"})
 _ARITHMETIC = (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod, ast.Pow)
 # Deeper than source compilers accept, with no risk to Python's recursion limit.
 _MAX_DEPTH = 150
@@ -350,6 +347,53 @@ class _WithElements(ast.NodeTransformer):
             if name in values or any(key.startswith(name + "[") for key in values):
                 return ast.copy_location(ast.Name(name), node)
         return node
+
+
+def unsafe_width_diagnostics(rule_context: RuleContext) -> list[Diagnostic]:
+    """Report the unsafe calls that may wrap at another width, or on other numbers, in the target.
+
+    Compilers below 0.4.0 chose the width of a call on numbers alone after folding them.
+    """
+    compiled = rule_context.compiler_facts.compiler_version
+    source_floor = rule_context.migration.source_floor
+    if source_floor is None and compiled is not None and compiled >= VyperVersion("0.4.0"):
+        return []
+    original = rule_context.with_source(rule_context.original_source or rule_context.source)
+    constants = Constants.of(
+        original,
+        integer_constant_values(original.source, original.compiler_facts.ast),
+        min(filter(None, (compiled, source_floor)), default=None),
+    )
+    constants = replace(constants, names=constants.names | _BUILTIN_NUMBERS)
+
+    def may_change(operand: ast.expr) -> bool:
+        return constants.may_change(operand) or any(
+            constants.may_be_folded(part) and _inverts(part) for part in ast.walk(operand)
+        )
+
+    def has_uncertain_width(call: ast.Call) -> bool:
+        operands = next(_groups(call, constants)).operands
+        return all(map(constants.may_be_folded, operands)) or any(map(may_change, call.args))
+
+    lines = {
+        line_number(original.source, statement.span(node)[0])
+        for top_level in (True, False)
+        for statement in _statements(original, top_level=top_level)
+        for node in ast.walk(_WithElements(constants).visit(statement.tree))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in _UNSAFE_ARITHMETIC
+        and has_uncertain_width(node)
+    }
+    return [
+        Diagnostic(
+            "VYD027",
+            line,
+            "unsafe arithmetic can wrap at a different width in the target compiler",
+            "error",
+        )
+        for line in sorted(lines)
+    ]
 
 
 def correct_folded_operands(
