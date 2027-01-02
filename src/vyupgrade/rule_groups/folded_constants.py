@@ -148,6 +148,8 @@ class OperandGroup:
     operands: list[ast.expr] = field(default_factory=list)
     # Whether part of it is decided when the contract runs, so its type can matter.
     varies: bool = False
+    # Whether an operation in it runs, whose result can depend on the type.
+    computes: bool = False
 
 
 @dataclass(frozen=True)
@@ -171,6 +173,11 @@ class Constants:
     @property
     def limits_keep_type(self) -> bool:
         return self.version is not None and self.version >= VyperVersion("0.3.8")
+
+    @property
+    def rounds_to_int256(self) -> bool:
+        """Return whether `ceil` and `floor` had the type that they have in the target."""
+        return self.version is not None and self.version >= VyperVersion("0.3.2")
 
     @classmethod
     def of(cls, rule_context: RuleContext, values: dict[str, int]) -> Constants:
@@ -509,7 +516,31 @@ class _Types:
         is_element = isinstance(node, ast.Subscript) and self.constants.keeps_types
         if "constant" in self.facts.global_vars.get(name, "") and not is_element:
             return None
-        return self._infer(node)
+        known = self._infer(node)
+        return self._of_operands(node) if known is None and self.has_counter else known
+
+    def _of_operands(self, node: ast.expr) -> str | None:
+        """Return the type that a built-in or an operator gives its result."""
+        match node:
+            case ast.Attribute(value=ast.Name(id=name), attr=attribute) if (name, attribute) in {
+                ("block", "gaslimit"),
+                ("msg", "gas"),
+            }:
+                return "uint256"
+            case ast.Call(func=ast.Name(id="ceil" | "floor")) if not self.constants.rounds_to_int256:
+                return None
+            case ast.Call(func=ast.Name(id=name)) if name in _FOLDED_CALL_TYPES:
+                return _FOLDED_CALL_TYPES[name]
+            case ast.Call(func=ast.Name(id="abs"), args=[value]):
+                operands = [value]
+            case _:
+                operands = _operands_of_one_type(node)
+        types = {
+            self.of_variable(operand)
+            for operand in operands
+            if not self.constants.may_be_folded(operand)
+        } - {None}
+        return types.pop() if len(types) == 1 else None
 
     def of_target(self, value: ast.expr) -> str | None:
         """Return the type of what a whole value is assigned to, if it is an integer."""
@@ -611,6 +642,16 @@ def _casts(
     if not group.varies and not replaced:
         # Its one result is the same at any width, unless `~` is in it.
         return None if _inverts(group.root) else {}
+    # Beside a counter, operands without a known type stay as written if nothing computes with
+    # them: the target refuses them, or reads the same values.
+    unsettled = (
+        {}
+        if types.has_counter
+        and not replaced
+        and not group.computes
+        and not _inverts(group.root)
+        else None
+    )
     numbers, unknown = [], []
     target_type = types.of_target(group.root)
     variable_types: set[str | None] = set()
@@ -632,7 +673,7 @@ def _casts(
     # The target types a folded call by itself, so only a variable tells what type it had.
     # It may also give `~` another value.
     if unknown and (not variable_types - {None} or any(map(_inverts, unknown))):
-        return None
+        return unsettled
     if not group_types and not group.varies:
         # Nothing but the edits tells the type of an argument or a returned value.
         cast_types = {_cast_type(edit) for edit in replaced} - {None}
@@ -644,8 +685,10 @@ def _casts(
         and not constants.keeps_types
         and not (types.has_counter and constants.is_same_in_any_type(group.root))
     )
-    if len(group_types) > 1 or untyped:
+    if untyped:
         return None
+    if len(group_types) > 1:
+        return unsettled
     # Writing literals in another way could make the target accept what it refuses.
     if (
         types.has_counter
@@ -674,7 +717,7 @@ def _casts(
             for value in [0, *map(constants.value, numbers)]
         )
     ):
-        return None
+        return unsettled
     written = {(edit.start, edit.end): edit for edit in replaced if edit.replacement.isdecimal()}
     casts = [edit for operand in numbers for edit in constants.casts(statement, operand, target)]
     for operand in unknown:
@@ -805,6 +848,7 @@ def _groups(expression: ast.expr, constants: Constants) -> Iterator[OperandGroup
                 group.operands.append(node)
             # Comparisons of constants were folded too, to a bool.
             group.varies |= not folded and not isinstance(node, ast.Compare)
+            group.computes |= not folded and _computes(node)
             if folded:
                 continue
             children = [
@@ -827,6 +871,15 @@ def _groups(expression: ast.expr, constants: Constants) -> Iterator[OperandGroup
                 children = [] if shared else [node.value]
             roots.extend(child for child in children if child not in shared)
         yield group
+
+
+def _computes(node: ast.expr) -> bool:
+    match node:
+        case ast.BinOp() | ast.UnaryOp(op=ast.USub() | ast.Invert()):
+            return True
+        case ast.Call(func=ast.Name(id=name)):
+            return name in _UNSAFE_OPERATORS or name in {"bitwise_not", "shift"}
+    return False
 
 
 def _operands_of_one_type(node: ast.expr) -> list[ast.expr]:

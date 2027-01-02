@@ -1248,6 +1248,27 @@ def f(amounts: uint256[N_COINS], deposit: bool):
             "assert [not (k > 0), i == convert(Q, int128)][1]",
         ),
         (
+            "assert [not (k > 0), True][0] and i == Q",
+            "assert [not (k > 0), True][0] and i == convert(Q, int128)",
+        ),
+        (
+            "assert [abs(k), 3][0] > 0 and i == Q",
+            "assert [abs(k), 3][0] > 0 and i == convert(Q, int128)",
+        ),
+        (
+            "assert self.owner == 0x000000000000000000000000000000000000dEaD or i == Q",
+            "assert self.owner == 0x000000000000000000000000000000000000dEaD"
+            " or i == convert(Q, int128)",
+        ),
+        (
+            "assert [abs(k) + 1, 3][0] > 0 and i == Q",
+            "assert [abs(k) + 1, 3][0] > 0 and i == convert(Q, int128)",
+        ),
+        (
+            "assert abs(k) > unsafe_sub(1, 2) or i == Q",
+            "assert abs(k) > unsafe_sub(1, 2) or i == Q",
+        ),
+        (
             "total += xs[i + k] + convert(unsafe_div(1000, 2), int128)",
             "total += xs[i + k] + convert(unsafe_div(1000, 2), int128)",
         ),
@@ -1289,6 +1310,7 @@ S: constant(int128) = 3
 Q: constant(int256) = 2
 WAD: constant(uint256) = as_wei_value(1, "ether")
 s: int128
+owner: address
 
 @internal
 def g() -> int128:
@@ -1314,6 +1336,37 @@ def f(x: uint256, k: int128) -> int128:
     result = apply_rules(source, config(target_version="0.5.0b3"), compiler_facts=facts).source
 
     assert f"    for i: int128 in range(4):\n        {expected}\n" in result
+
+
+@pytest.mark.parametrize(
+    ("version", "condition", "is_settled"),
+    [
+        ("0.3.7", "floor(d) + 1 > 0", True),
+        ("0.3.7", "[floor(d) + 1, 3][0] > 0", True),
+        ("0.3.7", "unsafe_div(floor(-128.0), -1) < 0", False),
+        ("0.3.7", "[unsafe_div(floor(-128.0), -1), 3][0] < 0", False),
+        ("0.3.1", "floor(d) > 0", True),
+        ("0.3.1", "floor(d) + 170141183460469231731687303715884105727 > 0", False),
+        ("0.3.1", "ceil(d) + 170141183460469231731687303715884105727 > 0", False),
+    ],
+)
+def test_arithmetic_beside_a_typed_counter_needs_a_known_type(
+    config, version: str, condition: str, is_settled: bool
+) -> None:
+    source = f"""# @version {version}
+@external
+def f(d: decimal):
+    for i in range(4):
+        assert {condition} or i == len("ab")
+"""
+    facts = CompilerFacts(
+        loop_types=(LoopType("f", "i", "int128", (4,)),),
+    )
+
+    result = apply_rules(source, config(target_version="0.5.0b3"), compiler_facts=facts).source
+
+    operand = "2" if is_settled else 'len("ab")'
+    assert f"        assert {condition} or i == {operand}\n" in result
 
 
 @pytest.mark.parametrize(

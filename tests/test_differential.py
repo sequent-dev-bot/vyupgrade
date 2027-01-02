@@ -792,6 +792,7 @@ def test_loop_operands_keep_the_counter_type(tmp_path):
 N: constant(uint256) = 2
 M: constant(uint256) = 4
 K: constant(int128) = 7
+W: constant(int256) = 2
 
 @external
 def M() -> uint256:
@@ -859,6 +860,13 @@ def nested_written_out_list() -> int128:
     return total
 
 @external
+def beside_other_types() -> int128:
+    for i in range(4):
+        if [not (i > 5), True][0] and msg.sender != ZERO_ADDRESS and i == W:
+            return i
+    return 9
+
+@external
 def narrow_overflow() -> uint8:
     for i in range(3):
         x: uint8 = i
@@ -876,6 +884,7 @@ def narrow_overflow() -> uint8:
         ("negative_start_index()", 56789),
         ("written_out_list()", 567),
         ("nested_written_out_list()", 567),
+        ("beside_other_types()", 2),
         ("narrow_overflow()", "revert"),
     ]:
         assert [_outcome(d, signature) for d in deployments] == [expected] * 2
