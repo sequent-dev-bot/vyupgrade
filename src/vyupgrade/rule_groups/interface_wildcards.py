@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from ..ast_facts import CompilerSource, SourceSpan, iter_nodes
 from ..constant_evaluation import eval_integer_constant_expr, integer_constant_values
 from ..interfaces import split_interfaces_to_vyi
-from ..models import CompilerFacts, Config, Diagnostic, Fix, RewriteResult
+from ..models import Config, Diagnostic, Fix, RewriteResult
 from ..rule_registry import Rule, crossing, is_enabled, rule_changes
 from ..source import TextEdit, apply_edits, code_mask, line_number, lone_cr_as_lf
 from ..versions import MigrationContext, infer_pragma, parse_version
@@ -457,7 +457,7 @@ def _legacy_migration_is_unrelated(
 
     file_config = replace(config, source_version=spec, source_ast=None)
     candidate = apply_rules(
-        source, file_config, path, compiler_facts=CompilerFacts.from_artifacts(result.artifacts),
+        source, file_config, path, compiler_facts=result.rewrite_facts(),
     ).source
     context = MigrationContext.from_specs(spec or infer_pragma(source), config.target_version)
     if config.split_interfaces and is_enabled("VY120", config, context, RULE_CHANGES):

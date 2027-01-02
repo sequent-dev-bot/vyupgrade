@@ -748,27 +748,18 @@ def test_empty_named_reentrancy_key_is_not_a_lock(config) -> None:
 
 
 @pytest.mark.parametrize(
-    ("second", "migrated_second"),
+    "second",
     [
-        ('@nonreentrant ("key")', "@nonreentrant"),
-        ('@nonreentrant("key",)', "@nonreentrant"),
-        ('@(nonreentrant("key"))', "@nonreentrant"),
-        ('@nonreentrant(\n    "key",  # shared guard\n)', "# shared guard\n@nonreentrant"),
-        (r'@nonreentrant("\x6bey")', "@nonreentrant"),
+        '@nonreentrant ("key")',
+        '@nonreentrant("key",)',
+        '@(nonreentrant("key"))',
+        '@nonreentrant(\n    "key",  # shared guard\n)',
+        r'@nonreentrant("\x6bey")',
     ],
 )
-@pytest.mark.parametrize(
-    ("pragma", "aggressive", "preserved"),
-    [
-        ("0.2", False, True),
-        ("^0.2", False, True),
-        ("0.2.16", False, True),
-        ("0.2", True, False),
-        ("0.3.10", False, False),
-    ],
-)
+@pytest.mark.parametrize("pragma", ["0.2", "^0.2", "0.2.16"])
 def test_shared_named_locks_keep_per_function_guards(
-    config, pragma: str, aggressive: bool, preserved: bool, second: str, migrated_second: str
+    config, pragma: str, second: str
 ) -> None:
     source = f'''# @version {pragma}
 @external
@@ -782,12 +773,31 @@ def second():
     pass
 '''
 
-    selected = config(aggressive=aggressive, select=frozenset({"VY090", "VYD026"}))
+    selected = config(select=frozenset({"VY090", "VYD026"}))
     result = apply_rules(source, selected)
 
-    migrated = source.replace('@nonreentrant("key")', "@nonreentrant").replace(second, migrated_second)
-    assert result.source == (source if preserved else migrated)
-    assert ("VYD026" in {item.rule for item in result.diagnostics}) == (pragma != "0.3.10")
+    assert result.source == source
+    assert [diag.rule for diag in result.diagnostics] == ["VYD026"]
+
+
+def test_unaffected_source_only_rewrites_the_original_lock_spelling(config) -> None:
+    source = '''# @version 0.3.10
+@external
+@nonreentrant("key")
+def first():
+    pass
+
+@external
+@nonreentrant ("key")
+def second():
+    pass
+'''
+    selected = config(select=frozenset({"VY090", "VYD026"}))
+
+    result = apply_rules(source, selected)
+
+    assert result.source == source.replace('@nonreentrant("key")', "@nonreentrant")
+    assert [diag.rule for diag in result.diagnostics] == ["VY090"]
 
 
 @pytest.mark.parametrize("aggressive", [False, True])
@@ -824,9 +834,31 @@ def second():
 
     expected = body
     if aggressive:
-        expected = body.replace(
-            '@nonreentrant(\n    "key",  # first guard\n)', "# first guard\n@nonreentrant"
-        ).replace('@nonreentrant("key")', "@nonreentrant")
+        expected = body.replace('@nonreentrant("key")', "@nonreentrant")
     target_directive = "" if select else "#pragma version 0.4.3\n"
     assert result.source == "\ufeff" + target_directive + expected
     assert "VYD026" in {item.rule for item in result.diagnostics}
+
+
+def test_stripped_pragma_keeps_shared_named_locks_on_rerun(config) -> None:
+    source = '''# @version 0.2.16
+@external
+@nonreentrant("guard")
+def first():
+    pass
+
+@external
+@nonreentrant("guard")
+def second():
+    pass
+'''
+    selected = config(strip_pragma=True)
+
+    first = apply_rules(source, selected)
+    second = apply_rules(first.source, selected)
+    aggressive = apply_rules(second.source, config(strip_pragma=True, aggressive=True))
+
+    assert first.source == source.split("\n", 1)[1]
+    assert second.source == first.source
+    assert [diag.rule for diag in second.diagnostics if diag.rule == "VYD026"] == ["VYD026"]
+    assert aggressive.source == first.source.replace('@nonreentrant("guard")', "@nonreentrant")

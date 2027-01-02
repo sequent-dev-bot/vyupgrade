@@ -32,7 +32,7 @@ from ..source import (
     split_top_level_args,
     span_is_code,
 )
-from ..versions import VyperVersion
+from ..versions import KNOWN_VERSIONS, VyperVersion
 
 
 _PER_FUNCTION_LOCK_VERSIONS = frozenset(map(VyperVersion, ("0.2.15", "0.2.16", "0.3.0")))
@@ -913,82 +913,108 @@ def _create_from_blueprint(rule_context: RuleContext) -> tuple[str, list[Fix], l
     return apply_edits(source, edits), fixes, diagnostics
 
 
-def _nonreentrant(
-    rule_context: RuleContext,
-) -> tuple[str, list[Fix], list[Diagnostic]]:
-    source = rule_context.source
-    matches: list[Decorator] = []
-    locks: set[str] = set()
-    offsets = rule_context.line_offsets
+def _possible_per_function_lock_versions(context: RuleContext) -> frozenset[VyperVersion]:
+    facts = context.compiler_facts
+    resolved = facts.compiler_version
+    observed = frozenset((resolved,)) if resolved is not None else frozenset()
+    if facts.compiler_authority == "explicit-executable" and observed:
+        return _PER_FUNCTION_LOCK_VERSIONS.intersection(observed)
+    if facts.compiler_authority == "project-lock":
+        locked = facts.locked_compiler_versions
+        if resolved not in locked or not locked.issubset(KNOWN_VERSIONS):
+            return _PER_FUNCTION_LOCK_VERSIONS
+        return _PER_FUNCTION_LOCK_VERSIONS.intersection(locked)
+    if context.migration.source_spec is None and (
+        not observed or facts.compiler_authority == "project-manifest"
+    ):
+        return _PER_FUNCTION_LOCK_VERSIONS
+    return _PER_FUNCTION_LOCK_VERSIONS.intersection(
+        observed.union(context.migration.source_pragma.versions)
+    )
+
+
+def _shared_lock_line(context: RuleContext) -> int | None:
+    source = context.source
+    named: list[tuple[str, int]] = []
     for tokens in logical_statement_tokens(source):
-        decorator = Decorator.from_statement(source, offsets, tokens)
+        decorator = Decorator.from_statement(source, context.line_offsets, tokens)
         if decorator is None:
             continue
         match decorator.expression:
             case ast.Call(
-                func=ast.Name(id="nonreentrant"),
-                args=[ast.Constant(value=str() as key)],
+                func=ast.Name(id="nonreentrant"), args=[ast.Constant(value=str() as key)]
             ) if key:
-                # Legacy compilers that accept an empty key emit no lock for it.
-                locks.add(key)
-                matches.append(decorator)
+                named.append((key, decorator.line))
+    if len(named) > 1 and len({key for key, _ in named}) == 1:
+        return named[0][1]
+    return None
 
+
+def _nonreentrant(
+    rule_context: RuleContext,
+) -> tuple[str, list[Fix], list[Diagnostic]]:
+    source = rule_context.source
     diagnostics: list[Diagnostic] = []
     fixes: list[Fix] = []
+    versions = _possible_per_function_lock_versions(rule_context)
+    if versions and (line := _shared_lock_line(rule_context)) is not None:
+        if rule_context.is_enabled("VYD026"):
+            releases = ", ".join(map(str, sorted(versions)))
+            diagnostics.append(
+                Diagnostic(
+                    "VYD026",
+                    line,
+                    f"Vyper {releases}, which can allocate separate guards for the same lock name, "
+                    "may have built this source. Use --aggressive to apply VY090",
+                )
+            )
+        if not rule_context.config.aggressive:
+            return source, fixes, diagnostics
+    pattern = re.compile(r"@nonreentrant\(\s*([\"'])(.+?)\1\s*\)")
+    mask = rule_context.code_mask
+    matches = [
+        match
+        for match in pattern.finditer(source)
+        if span_is_code(mask, match.start(), match.start() + len("@nonreentrant"))
+    ]
+    locks = {match.group(2) for match in matches}
     if not locks:
         return source, fixes, diagnostics
     if len(locks) > 1 and rule_context.is_enabled("VYD002"):
+        first = matches[0]
         diagnostics.append(
             Diagnostic(
                 "VYD002",
-                matches[0].line,
+                line_number(source, first.start()),
                 "multiple named reentrancy locks found; 0.4.x uses a global lock, "
                 "so merging them changes callback behavior. Use --aggressive to apply VY090",
             )
         )
     if len(locks) > 1 and not rule_context.config.aggressive:
         return source, fixes, diagnostics
-    if len(locks) == 1 and len(matches) > 1 and (
-        affected_versions := _PER_FUNCTION_LOCK_VERSIONS.intersection(
-            rule_context.migration.source_pragma.versions
-        )
-    ):
-        if rule_context.is_enabled("VYD026"):
-            versions = ", ".join(map(str, sorted(affected_versions)))
-            diagnostics.append(
-                Diagnostic(
-                    "VYD026",
-                    matches[0].line,
-                    f"Vyper {versions} can use separate guards for the same lock name. "
-                    "Use --aggressive to apply VY090",
-                )
-            )
-        if not rule_context.config.aggressive:
-            return source, fixes, diagnostics
     if not rule_context.is_enabled("VY090"):
         return source, fixes, diagnostics
-
-    edits: list[TextEdit] = []
-    for decorator in matches:
-        comments = "".join(comment + decorator.indent for comment in decorator.comments())
-        replacement = comments + "@nonreentrant"
-        edits.append(TextEdit(
-            decorator.start,
-            decorator.start + len(decorator.text),
-            replacement,
-        ))
-        diagnostics.append(Diagnostic(
+    diagnostics.extend(
+        Diagnostic(
             "VY090",
-            decorator.line,
+            line_number(source, match.start()),
             "named nonreentrant lock rewritten. Review callback assumptions",
-        ))
-        fixes.append(Fix(
-            "VY090",
-            decorator.line,
-            "removed named nonreentrant lock",
-            decorator.text,
-            replacement,
-        ))
+        )
+        for match in matches
+    )
+    edits: list[TextEdit] = []
+    for match in matches:
+        fixes.append(
+            Fix(
+                "VY090",
+                line_number(source, match.start()),
+                "removed named nonreentrant lock",
+                match.group(0),
+                "@nonreentrant",
+            )
+        )
+        edits.append(TextEdit(match.start(), match.end(), "@nonreentrant"))
+
     return apply_edits(source, edits), fixes, diagnostics
 
 

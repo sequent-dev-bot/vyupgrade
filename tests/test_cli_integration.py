@@ -3176,3 +3176,125 @@ def test_real_bom_first_interface_with_separate_mutability(tmp_path: Path, endin
     assert main(args) == 0
     assert contract.read_bytes() == written
     assert stub.read_text() == expected_stub
+
+
+_SHARED_LOCK_SOURCE = """@external
+@nonreentrant("guard")
+def first():
+    pass
+
+@external
+@nonreentrant("guard")
+def second():
+    pass
+"""
+
+
+@pytest.mark.parametrize("spacing", ["", " "], ids=["ordinary", "space"])
+def test_real_source_without_pragma_preserves_legacy_lock_names(
+    tmp_path: Path, spacing: str
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\n"
+        'name = "contracts"\nversion = "0.1.0"\nrequires-python = ">=3.8,<3.9"\n'
+        'dependencies = ["vyper==0.2.16", "setuptools<82"]\n'
+    )
+    source = _SHARED_LOCK_SOURCE.replace("@nonreentrant(", f"@nonreentrant{spacing}(")
+    contract = tmp_path / "Locks.vy"
+    contract.write_text(source)
+    config = Config(paths=(contract,), select=frozenset({"VY090", "VYD026"}))
+
+    (migration,) = prepare_migrations(
+        (bounded_migration_request(contract, source, config),), config
+    ).files
+
+    assert migration.source_compile.status == "passed", migration.source_compile.stderr
+    assert migration.source_compile.resolved_compiler == "0.2.16"
+    assert migration.rewrite.source == source
+    assert [diag.rule for diag in migration.rewrite.diagnostics] == ["VYD026"]
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_real_named_lock_migration_considers_marker_environments(tmp_path: Path, locked: bool) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\n"
+        'name = "contracts"\nversion = "0.1.0"\nrequires-python = ">=3.8,<3.14"\n'
+        'dependencies = ["vyper==0.2.16; python_version < \'3.10\'", '
+        '"vyper==0.3.10; python_version >= \'3.10\'", "setuptools<82"]\n'
+    )
+    if locked:
+        subprocess.run(
+            [find_uv_bin(), "lock", "--project", str(tmp_path), "--python", "3.11"], check=True
+        )
+    contract = tmp_path / "Locks.vy"
+    contract.write_text(_SHARED_LOCK_SOURCE)
+    config = Config(paths=(contract,), source_python="3.11", select=frozenset({"VY090", "VYD026"}))
+    request = bounded_migration_request(contract, _SHARED_LOCK_SOURCE, config)
+
+    (migration,) = prepare_migrations((request,), config).files
+
+    assert migration.source_compile.status == "passed", migration.source_compile.stderr
+    assert migration.source_compile.resolved_compiler == "0.3.10"
+    assert migration.source_compile.compiler_authority == ("project-lock" if locked else "project-manifest")
+    (warning,) = migration.rewrite.diagnostics
+    assert warning.rule == "VYD026"
+    affected = "0.2.16" if locked else "0.2.15, 0.2.16, 0.3.0"
+    assert f"Vyper {affected}, which" in warning.message
+    assert migration.rewrite.source == _SHARED_LOCK_SOURCE
+
+
+@pytest.mark.parametrize("mixed_lock", [False, True], ids=["single-version", "mixed-versions"])
+def test_real_modern_project_source_keeps_locked_setuptools(tmp_path: Path, mixed_lock: bool) -> None:
+    dependencies = (
+        [
+            "vyper==0.2.16; python_version < '3.10'",
+            "vyper==0.4.3; python_version >= '3.10'",
+            "setuptools<82; python_version < '3.10'",
+            "setuptools==82.0.0; python_version >= '3.10'",
+        ]
+        if mixed_lock else ["vyper==0.4.3", "setuptools==82.0.0"]
+    )
+    requires_python = ">=3.8,<3.14" if mixed_lock else ">=3.11,<3.14"
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\n"
+        'name = "contracts"\nversion = "0.1.0"\n'
+        f'requires-python = "{requires_python}"\n'
+        f"dependencies = {json.dumps(dependencies)}\n"
+    )
+    subprocess.run([find_uv_bin(), "lock", "--project", str(tmp_path), "--python", "3.11"], check=True)
+    contract = tmp_path / "Entry.vy"
+    source = "# @version ^0.2\nvalue: public(uint256)\n"
+    contract.write_text(source)
+    config = Config(paths=(contract,), source_python="3.11")
+
+    (migration,) = prepare_migrations(
+        (bounded_migration_request(contract, source, config),), config
+    ).files
+
+    result = migration.source_compile
+    assert result.status == "passed", result.stderr
+    assert result.compiler_authority == "project-lock"
+    assert result.resolved_compiler == "0.4.3"
+    assert result.command is not None and "setuptools<82" not in result.command
+    assert result.dependency_context is not None
+    packages = {package.name: package.version for package in result.dependency_context.resolved_packages}
+    assert packages["setuptools"] == "82.0.0"
+
+
+def test_real_legacy_project_source_keeps_setuptools_compatibility(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\n"
+        'name = "contracts"\nversion = "0.1.0"\nrequires-python = ">=3.8,<3.9"\n'
+        'dependencies = ["vyper==0.2.16"]\n'
+    )
+    subprocess.run([find_uv_bin(), "lock", "--project", str(tmp_path), "--python", "3.8"], check=True)
+    contract = tmp_path / "Entry.vy"
+    source = "# @version ^0.2\nvalue: public(uint256)\n"
+    contract.write_text(source)
+
+    result = compile_source_file(contract, Config(paths=(contract,), source_python="3.8"), "0.2.16")
+
+    assert result.status == "passed", result.stderr
+    assert result.compiler_authority == "project-lock"
+    assert result.resolved_compiler == "0.2.16"
+    assert result.command is not None and "setuptools<82" in result.command

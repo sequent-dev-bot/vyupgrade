@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from .versions import VyperVersion
+
 if TYPE_CHECKING:
     from .compiler import ImportClosure
 
@@ -209,6 +211,7 @@ class DependencyContext:
     python_constraint: str | None = None
     declared_sources: tuple[ContentIdentity, ...] = ()
     resolved_packages: tuple[ResolvedPackage, ...] = ()
+    locked_compiler_versions: frozenset[VyperVersion] = field(default=frozenset(), compare=False)
 
     def to_json_obj(self) -> dict[str, object]:
         return {
@@ -418,14 +421,27 @@ class CompilerFacts:
     ast: dict[str, Any] | None = None
     annotated_ast: dict[str, Any] | None = None
     external_calls: dict[str, Any] | None = None
+    compiler_version: VyperVersion | None = None
+    compiler_authority: CompilerAuthority | None = None
+    locked_compiler_versions: frozenset[VyperVersion] = frozenset()
 
     @classmethod
-    def from_artifacts(cls, artifacts: dict[str, object] | None) -> CompilerFacts:
+    def from_artifacts(
+        cls,
+        artifacts: dict[str, object] | None,
+        *,
+        compiler_version: VyperVersion | None = None,
+        compiler_authority: CompilerAuthority | None = None,
+        locked_compiler_versions: frozenset[VyperVersion] = frozenset(),
+    ) -> CompilerFacts:
         def output(name: str) -> dict[str, Any] | None:
             value = artifacts.get(name) if artifacts else None
             return value if isinstance(value, dict) else None
 
-        return cls(output("ast"), output("annotated_ast"), output("external_calls_v1"))
+        return cls(
+            output("ast"), output("annotated_ast"), output("external_calls_v1"),
+            compiler_version, compiler_authority, locked_compiler_versions,
+        )
 
 
 @dataclass

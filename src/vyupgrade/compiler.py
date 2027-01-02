@@ -22,6 +22,7 @@ from types import MappingProxyType
 from typing import cast
 from uuid import uuid4
 
+from packaging.markers import InvalidMarker, Marker, UndefinedComparison, UndefinedEnvironmentName
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
@@ -38,6 +39,7 @@ from .models import (
     DEFAULT_NETWORK_TIMEOUT_SECONDS,
     CompilerAuthority,
     CompilerDeclaration,
+    CompilerFacts,
     CompilerOutput,
     CompletionStatus,
     Config,
@@ -150,6 +152,19 @@ class CompileResult:
     completion_status: CompletionStatus = "not-started"
     exit_status: ExitStatus = dataclass_field(default_factory=lambda: ExitStatus(None))
     validated_sources: tuple[ContentIdentity, ...] = ()
+
+    def rewrite_facts(self) -> CompilerFacts:
+        if self.status not in {"passed", "degraded"}:
+            return CompilerFacts()
+        locked = (
+            self.dependency_context.locked_compiler_versions if self.dependency_context else frozenset()
+        )
+        return CompilerFacts.from_artifacts(
+            self.artifacts,
+            compiler_version=parse_version(self.resolved_compiler),
+            compiler_authority=self.compiler_authority,
+            locked_compiler_versions=locked,
+        )
 
 
 @dataclass(frozen=True)
@@ -2851,6 +2866,8 @@ def _declared_project_environment(
     # A lock that no longer matches its manifest cannot provision what the manifest declares, so
     # it is resolved like an unlocked project: from the manifest, in a mirror without the lock.
     locked = lockfile.is_file() and _lock_matches_manifest(root, timeout=network_timeout)
+    lock_contents = lockfile.read_bytes() if locked else None
+    locked_compilers = _locked_vyper_entries(lock_contents) if lock_contents is not None else ()
     selected_data = _project_data(pyproject)
     root_data = _project_data(workspace_manifest)
     project = selected_data.get("project")
@@ -2866,7 +2883,10 @@ def _declared_project_environment(
         mode="project",
         project_root=str(root),
         manifest=_content_identity(workspace_manifest),
-        lockfile=_content_identity(lockfile) if locked else None,
+        lockfile=(
+            ContentIdentity(str(lockfile.resolve()), hashlib.sha256(lock_contents).hexdigest())
+            if lock_contents is not None else None
+        ),
         python_constraint=python_constraint if isinstance(python_constraint, str) else None,
         declared_sources=tuple(
             sorted(
@@ -2874,6 +2894,7 @@ def _declared_project_environment(
                 key=lambda identity: identity.path,
             )
         ),
+        locked_compiler_versions=frozenset(compiler.version for compiler in locked_compilers),
     )
     if locked:
         yield (
@@ -2885,6 +2906,7 @@ def _declared_project_environment(
                 frozen=True,
                 marker_environment=marker_environment,
                 python_pin=python_pin,
+                modern_lock=_lock_selects_modern_vyper(locked_compilers, marker_environment),
             ),
             context,
         )
@@ -2924,6 +2946,59 @@ def _lock_matches_manifest(root: Path, *, timeout: float) -> bool:
     return process.returncode == 0
 
 
+@dataclass(frozen=True)
+class _LockedVyper:
+    version: VyperVersion
+    markers: tuple[Marker, ...]
+
+
+def _locked_vyper_entries(contents: bytes) -> tuple[_LockedVyper, ...]:
+    try:
+        match tomllib.loads(contents.decode("utf-8")):
+            case {"package": list(packages)}:
+                pass
+            case _:
+                return ()
+        entries: list[_LockedVyper] = []
+        for package in packages:
+            match package:
+                case {"name": str(name)} if _normalized_dependency_name(name) != "vyper":
+                    continue
+                case {"name": str(), "version": str(version), "resolution-markers": list(markers)} if all(
+                    isinstance(marker, str) for marker in markers
+                ):
+                    entries.append(
+                        _LockedVyper(Version(Version(version).public), tuple(map(Marker, markers)))
+                    )
+                case {"resolution-markers": _}:
+                    return ()
+                case {"name": str(), "version": str(version)}:
+                    entries.append(_LockedVyper(Version(Version(version).public), ()))
+                case _:
+                    return ()
+        return tuple(entries)
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError, InvalidMarker, InvalidVersion):
+        return ()
+
+
+def _lock_selects_modern_vyper(
+    locked: tuple[_LockedVyper, ...], marker_environment: Mapping[str, str]
+) -> bool:
+    if any(
+        re.search(r"\b(?:extra|extras|dependency_groups)\b", str(marker))
+        for entry in locked for marker in entry.markers
+    ):
+        return False
+    try:
+        active = {
+            entry.version for entry in locked
+            if not entry.markers or any(marker.evaluate(marker_environment) for marker in entry.markers)
+        }
+    except (UndefinedComparison, UndefinedEnvironmentName):
+        return False
+    return len(active) == 1 and all(version >= Version("0.3.1") for version in active)
+
+
 def _project_environment_command(
     command: list[str],
     root: Path,
@@ -2933,6 +3008,7 @@ def _project_environment_command(
     frozen: bool,
     marker_environment: Mapping[str, str],
     python_pin: str | None,
+    modern_lock: bool = False,
 ) -> list[str]:
     environment = [
         _uv_bin(),
@@ -2952,6 +3028,7 @@ def _project_environment_command(
         command[2:command_index],
         remove_vyper=project_compiler and project_declares_vyper,
         remove_python=_use_project_interpreter(command, pyproject, python_pin=python_pin),
+        remove_legacy_setuptools=modern_lock,
     )
     return [*environment, *options, *command[command_index:]]
 
@@ -3125,7 +3202,7 @@ def _mirror_project_entries(source: Path, target: Path) -> None:
 
 
 def _project_uv_options(
-    options: Sequence[str], *, remove_vyper: bool, remove_python: bool
+    options: Sequence[str], *, remove_vyper: bool, remove_python: bool, remove_legacy_setuptools: bool
 ) -> list[str]:
     kept: list[str] = []
     index = 0
@@ -3141,7 +3218,10 @@ def _project_uv_options(
             remove_vyper
             and option == "--with"
             and index + 1 < len(options)
-            and options[index + 1].startswith("vyper==")
+            and (
+                options[index + 1].startswith("vyper==")
+                or (remove_legacy_setuptools and options[index + 1] == PKG_RESOURCES_REQUIREMENT)
+            )
         ):
             index += 2
             continue

@@ -26,7 +26,6 @@ from .interfaces import split_interfaces_to_vyi
 from .models import (
     CompileAttempt,
     CompilerDeclaration,
-    CompilerFacts,
     ContentIdentity,
     DeclaredSpec,
     DependencyContext,
@@ -204,9 +203,7 @@ def prepare_migrations(
             attempt.compiler_label if attempt is not None else None
         )
         file_config = replace(config, source_version=source_version, source_ast=None)
-        facts = CompilerFacts.from_artifacts(
-            source_compile.artifacts if source_compile.status in {"passed", "degraded"} else None
-        )
+        facts = source_compile.rewrite_facts()
         interface_wildcards = wildcard_plans.get(request.path.resolve())
         if interface_wildcards is None:
             rewrite = apply_rules(request.original, file_config, request.path, compiler_facts=facts)
