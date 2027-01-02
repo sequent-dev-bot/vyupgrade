@@ -724,8 +724,10 @@ def _computes_numbers_alone(node: ast.AST, constants: Constants) -> bool:
 def _has_only_plain_numbers(node: ast.expr, constants: Constants) -> bool:
     """Return whether an operation has only unsafe calls and uncomputed numbers as operands."""
     match node:
-        case ast.Constant() | ast.UnaryOp(op=ast.USub(), operand=ast.Constant()):
+        case ast.Constant():
             return True
+        case ast.UnaryOp(op=ast.USub(), operand=operand):
+            return _has_only_plain_numbers(operand, constants)
         case ast.Call(func=ast.Name(id=name)):
             return name in _UNSAFE_ARITHMETIC
         case ast.BinOp(left=left, right=right) if not constants.may_be_folded(node):

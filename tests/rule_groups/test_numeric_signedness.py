@@ -107,6 +107,8 @@ def test_unsafe_width_evidence_holds_for_every_release_the_version_line_admits(
         ("0.3.10", "self.u = unsafe_add(u, self.xs[unsafe_add(1000 - 900, 50)])", True),
         ("0.3.10", "self.u = unsafe_add(u, self.xs[unsafe_add(0, 1) + 1])", False),
         ("0.3.10", "self.u = unsafe_add(u, self.xs[(2 - unsafe_add(0, 1)) * 3])", False),
+        ("0.3.10", "self.u = unsafe_add(u, self.xs[-unsafe_sub(0, 1) + 1])", False),
+        ("0.3.10", "self.u = unsafe_add(u, self.xs[-unsafe_sub(0, 1) + (1 + 1)])", True),
         ("0.3.10", "self.u = unsafe_add(u, self.xs[unsafe_add(0, 1) + (1 + 1)])", True),
     ],
 )
