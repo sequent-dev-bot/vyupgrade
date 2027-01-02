@@ -639,3 +639,118 @@ def ping():
     migrated = _deploy(path, result.source, "0.5.0b2")
     assert _call(original, "probe()") == 0
     assert _call(migrated, "probe()") == 0
+
+
+@pytest.mark.parametrize(("pragma", "index"), [("0.2", "a - b"), ("0.3.x", "unsafe_sub(a, b)")])
+def test_legacy_range_signed_array_index_preserves_execution(tmp_path, pragma, index):
+    deployments = _migration_pair(tmp_path, f"""# @version {pragma}
+@external
+@view
+def f(a: int128, b: int128) -> uint256:
+    xs: uint256[2] = [10, 20]
+    return xs[{index}]
+""")
+    for a, b, expected in [(-1, -2, 20), (1, 1, 10), (-2, -1, "revert"), (1, -2, "revert")]:
+        for deployment in deployments:
+            assert _outcome(deployment, "f(int128,int128)", a, b) == expected
+
+
+def test_nonwrapping_unsafe_literal_cast_preserves_execution(tmp_path):
+    deployments = _migration_pair(tmp_path, """# @version 0.3.10
+@external
+def f() -> int256:
+    return convert(unsafe_mul(10**32, 3), int256)
+""")
+    for deployment in deployments:
+        assert _call(deployment, "f()") == 3 * 10**32
+
+
+
+@pytest.mark.parametrize(("index", "valid", "invalid", "expected"), [
+    ("convert(i, uint256) + C", 0, (-1, 3), 20),
+    ("convert(i, uint256) + (C + 0)", 0, (-1, 3), 20),
+    ("i - OFFSET", 1, (0, 5), 10),
+    ("i - (OFFSET + 0)", 1, (0, 5), 10),
+])
+def test_array_index_uses_the_type_of_its_runtime_operand(tmp_path, index, valid, invalid, expected):
+    deployments = _migration_pair(tmp_path, f"""# @version 0.2.16
+C: constant(int128) = 1
+OFFSET: constant(uint256) = 1
+@external
+@view
+def f(i: int128) -> uint256:
+    xs: uint256[4] = [10, 20, 30, 40]
+    return xs[{index}]
+""")
+    for deployment in deployments:
+        assert _outcome(deployment, "f(int128)", valid) == expected
+        assert all(_outcome(deployment, "f(int128)", value) == "revert" for value in invalid)
+
+
+@pytest.mark.parametrize(("operator", "cases"), [
+    ("unsafe_add", [(0, 3), (2**255 - 3, "revert"), (2**256 - 1, 2)]),
+    ("unsafe_sub", [(2, "revert"), (3, 0), (2**255 + 2, 2**255 - 1), (2**255 + 3, "revert")]),
+    ("unsafe_mul", [(0, 0), (2**254, "revert"), (2**255, "revert"), (2**255 + 1, "revert")]),
+])
+def test_unsafe_arithmetic_keeps_the_runtime_width_and_checked_cast(tmp_path, operator, cases):
+    deployments = _migration_pair(tmp_path, f"""# @version 0.3.10
+SC: constant(int128) = 2
+@external
+@pure
+def f(u: uint256) -> int256:
+    y: int256 = convert({operator}(u, SC + 1), int256)
+    return y
+""")
+    for deployment in deployments:
+        for value, expected in cases:
+            assert _outcome(deployment, "f(uint256)", value) == expected
+
+
+@pytest.mark.parametrize("version", ["0.3.2", "0.3.3", "0.3.4", "0.3.10"])
+def test_unsafe_arithmetic_keeps_a_retained_constant_width(tmp_path, version):
+    deployments = _migration_pair(tmp_path, f"""# @version {version}
+N: constant(uint256) = 50
+@external
+def f() -> int256:
+    return convert(unsafe_mul(N, 100), int256)
+""")
+    for deployment in deployments:
+        assert _call(deployment, "f()") == 5000
+
+
+@pytest.mark.parametrize(("kind", "value", "operand", "expected"), [
+    ("uint8", 100, 50, 150),
+    ("int128", -100, -50, -150),
+])
+def test_unsafe_arithmetic_keeps_a_retained_width(tmp_path, kind, value, operand, expected):
+    deployments = _migration_pair(tmp_path, f"""# @version 0.3.10
+B: constant({kind}) = {value}
+@external
+def f() -> int256:
+    return convert(unsafe_add(B, {operand}), int256)
+""")
+    for deployment in deployments:
+        assert _call(deployment, "f()") == expected
+
+
+def test_unsafe_arithmetic_literal_width_matches_since_0_3_4(tmp_path):
+    deployments = _migration_pair(tmp_path, """# @version 0.3.4
+@external
+def f() -> int256:
+    return convert(unsafe_add(100, 50), int256)
+""")
+    for deployment in deployments:
+        assert _call(deployment, "f()") == -106
+
+
+def test_runtime_builtin_is_not_a_folded_unsafe_operand(tmp_path):
+    deployments = _migration_pair(tmp_path, """# @version 0.3.9
+@external
+def f(data: Bytes[4]) -> int256:
+    return convert(unsafe_add(len(data), 127), int256)
+""")
+    for vm, sender, address in deployments:
+        # ABI offset, byte length and one padded byte.
+        data = _calldata("f(bytes)", (32, 1)) + "ff" + "00" * 31
+        result = vm.call({"from": sender, "to": address, "data": data})
+        assert int(result, 16) == 128

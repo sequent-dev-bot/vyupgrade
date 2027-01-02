@@ -6,7 +6,6 @@ from ..analysis import (
     SourceFacts,
     infer_expr_type,
     indexed_key_type,
-    indexed_value_type,
     is_integer_type,
     iterable_element_type,
     normalize_type,
@@ -367,7 +366,7 @@ def _unsafe_subscript_index_arguments(
                 Fix(
                     "VY052",
                     line_no,
-                    "converted unsafe_sub array index operand to unsigned type",
+                    "converted unsafe_sub mapping key operand to unsigned type",
                     arg,
                     replacement,
                 )
@@ -397,8 +396,6 @@ def _unsigned_subscript_index_type(
     key_type = indexed_key_type(root_type)
     if _is_unsigned_integer_type(key_type):
         return normalize_type(key_type)
-    if indexed_value_type(root_type) is not None:
-        return "uint256"
     return None
 
 

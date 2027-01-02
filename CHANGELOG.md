@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Preserve signed arithmetic and checked conversions in array indexes when
+  casting folded operands (`VY052`).
+- Block writes and closure exports when an unsafe constant operation inside
+  a signed conversion could wrap differently in the target compiler (`VYD027`).
 - Cast a constant to the type of the variable beside it, never the variable
   (`VY052`). `1 <= (n * WIDE)` with a `uint8` `n` became
   `1 <= (convert(n, uint256) * WIDE)`, which dropped an overflow revert. It is now

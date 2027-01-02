@@ -133,7 +133,7 @@ def f(flag: int128, end: uint256) -> bool:
     assert "convert(PROXY_SLASH, uint256)" not in result.source
 
 
-def test_signed_loop_index_converted_in_uint_index_arithmetic(config) -> None:
+def test_signed_loop_keeps_compound_index_arithmetic(config) -> None:
     source = """# @version 0.2.8
 MAX_COIN: constant(int128) = 1
 BASE_N_COINS: constant(int128) = 3
@@ -150,7 +150,7 @@ def f(amounts: uint256[4]) -> uint256[3]:
 
     assert (
         "base_amounts[convert(i, uint256)] = "
-        "amounts[convert(i, uint256) + convert(MAX_COIN, uint256)]"
+        "amounts[i + MAX_COIN]"
     ) in result.source
 
 
@@ -850,8 +850,8 @@ def f(pool: address, amount: uint256, i: uint256) -> uint256:
     ) in result.source
 
 
-def test_signed_cast_removed_from_unsigned_subscript_arithmetic(config) -> None:
-    source = """# @version 0.2.16
+def test_signed_cast_kept_in_subscript_arithmetic(config) -> None:
+    source = """# @version 0.3.10
 MAX_COIN: constant(uint256) = 1
 BASE_N_COINS: constant(uint256) = 2
 
@@ -863,11 +863,11 @@ def f(i: int128) -> address:
 
     result = apply_rules(source, config())
 
-    assert "base_coins[convert(i, uint256) - MAX_COIN]" in result.source
+    assert "base_coins[i - convert(MAX_COIN, int128)]" in result.source
 
 
-def test_signed_literal_cast_removed_from_unsigned_subscript_arithmetic(config) -> None:
-    source = """# @version 0.2.16
+def test_signed_literal_cast_kept_in_subscript_arithmetic(config) -> None:
+    source = """# @version 0.3.10
 MAX_DISCOUNTS: constant(int8) = 10
 
 struct Discount:
@@ -883,10 +883,10 @@ def f():
 
     result = apply_rules(source, config())
 
-    assert "self.discounts[convert(i, uint256) - 1]" in result.source
+    assert "self.discounts[i - convert(1, int8)]" in result.source
 
 
-def test_unsigned_expression_cast_removed_from_unsigned_subscript_arithmetic(config) -> None:
+def test_unsigned_expression_cast_kept_in_signed_subscript_arithmetic(config) -> None:
     source = """# @version 0.3.10
 META_N_COINS: constant(uint256) = 2
 MAX_COINS: constant(uint256) = 8
@@ -899,7 +899,7 @@ def f(i: int128) -> address:
 
     result = apply_rules(source, config())
 
-    assert "base_coins[convert(i, uint256) - (META_N_COINS - 1)]" in result.source
+    assert "base_coins[i - convert(META_N_COINS - 1, int128)]" in result.source
 
 
 def test_signed_constant_casted_in_unsigned_subscript_arithmetic(config) -> None:
@@ -1039,7 +1039,7 @@ def wad_exp(r: int256, k: int256) -> int256:
     ) in result.source
 
 
-def test_signed_loop_index_casted_in_unsigned_subscript_arithmetic(config) -> None:
+def test_signed_loop_index_keeps_arithmetic_in_subscript(config) -> None:
     source = """# @version 0.2.16
 N_COINS: constant(int128) = 2
 
@@ -1053,7 +1053,7 @@ def f(dx: uint256) -> uint256[N_COINS]:
 
     result = apply_rules(source, config())
 
-    assert "amounts[convert(i, uint256) - (convert(N_COINS, uint256) - 1)] = dx" in result.source
+    assert "amounts[i - (N_COINS - 1)] = dx" in result.source
 
 
 def test_signed_assignment_after_subscript_is_not_treated_as_index_context(config) -> None:
@@ -1145,7 +1145,7 @@ def f(amounts: uint256[N_COINS], deposit: bool):
     assert "for k: uint256 in range(convert(N_COINS, uint256)-1, bound=2):" in result.source
 
 
-def test_unsafe_sub_array_index_operands_cast_to_unsigned_context(config) -> None:
+def test_unsafe_sub_array_index_operands_stay_signed(config) -> None:
     source = """# @version 0.3.10
 MAX_TICKS: constant(int256) = 5
 MAX_TICKS_UINT: constant(uint256) = 5
@@ -1164,7 +1164,7 @@ def f(n_diff: int256) -> uint256:
 
     result = apply_rules(source, config())
 
-    assert "out.ticks_in[unsafe_sub(convert(n_diff, uint256), convert(k, uint256))]" in result.source
+    assert "out.ticks_in[unsafe_sub(n_diff, k)]" in result.source
 
 
 def test_signed_loop_type_is_not_overwritten_by_later_loop_same_name(config) -> None:

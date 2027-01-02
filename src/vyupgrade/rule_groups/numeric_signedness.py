@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ast
 import re
+from collections.abc import Iterator
 
 from ..analysis import (
     SourceFacts,
@@ -10,7 +12,7 @@ from ..analysis import (
     normalize_type,
     parse_source_facts,
 )
-from ..constant_evaluation import integer_constant_values
+from ..constant_evaluation import eval_integer_binary, eval_integer_constant_expr, integer_constant_values
 from ..models import Diagnostic, Fix
 from ..rule_helpers import (
     innermost_non_overlapping as _innermost_non_overlapping,
@@ -29,13 +31,25 @@ from ..source import (
     split_top_level_args,
     span_is_code,
 )
-from .folded_constants import correct_folded_operands
+from ..versions import VyperVersion
+from .folded_constants import (
+    Constants,
+    Statement,
+    cast_folded_runtime_operands,
+    correct_folded_operands,
+    parsed_statements,
+)
+from .legacy_call_helpers import iter_calls
 from .numeric_casts import inside_convert_call
 from .numeric_types import (
     integer_value_fits_type,
     is_signed_integer_type as _is_signed_integer_type,
     is_unsigned_integer_type as _is_unsigned_integer_type,
 )
+
+
+_UNSAFE_ARITHMETIC = {"unsafe_add": "Add", "unsafe_mul": "Mult", "unsafe_sub": "Sub"}
+_UNSAFE_NAMES = frozenset(_UNSAFE_ARITHMETIC)
 
 
 def _mixed_signed_unsigned_arithmetic(
@@ -335,11 +349,9 @@ def _mixed_signed_unsigned_arithmetic(
                     )
                 )
         offset += len(raw_line)
-    for match in re.finditer(r"\bconvert\s*\(", source):
-        close = find_matching(source, match.end() - 1)
-        if close is None:
-            continue
-        arg_spans = split_top_level_arg_spans(source[match.end() : close])
+    unsafe_conversions: list[tuple[int, int]] = []
+    for match, _open, close, args in iter_calls(source, "convert", mask):
+        arg_spans = split_top_level_arg_spans(args)
         if arg_spans is None or len(arg_spans) != 2:
             continue
         expr_start, _expr_end, expr = arg_spans[0]
@@ -348,6 +360,15 @@ def _mixed_signed_unsigned_arithmetic(
             continue
         line_no = line_number(source, match.start())
         vars_for_line = facts.vars_at_line(line_no)
+        if any(_unsafe_arithmetic_calls(expr)):
+            unsafe_edits, unsafe_fixes, proven = _signed_convert_unsafe_literal_casts(
+                source, expr, match.end() + expr_start, match.start(), close + 1, target_type,
+            )
+            edits.extend(unsafe_edits)
+            fixes.extend(unsafe_fixes)
+            if proven:
+                continue
+            unsafe_conversions.append((match.start(), close + 1))
         mixed_edits, mixed_fixes = _signed_convert_mixed_integer_casts(
             source,
             expr,
@@ -361,19 +382,6 @@ def _mixed_signed_unsigned_arithmetic(
         )
         edits.extend(mixed_edits)
         fixes.extend(mixed_fixes)
-        unsafe_edits, unsafe_fixes = _signed_convert_unsafe_literal_casts(
-            source,
-            expr,
-            match.start(),
-            close + 1,
-            match.end() + expr_start,
-            target_type,
-            line_no,
-            vars_for_line,
-            facts,
-        )
-        edits.extend(unsafe_edits)
-        fixes.extend(unsafe_fixes)
         if not _has_unsigned_context(expr, vars_for_line):
             continue
         absolute_expr_start = match.end() + expr_start
@@ -419,6 +427,17 @@ def _mixed_signed_unsigned_arithmetic(
     earlier_edits = set(edits)
     edits, fixes = correct_folded_operands(rule_context, constant_values, edits, fixes)
     corrected_edits = set(edits) - earlier_edits
+    # Let the folded-operand analysis replace proposals inside an unsafe call.
+    # Untouched proposals can change the width of a runtime operand or erase
+    # the checked conversion around the result.
+    candidates = [
+        (edit, fix) for edit, fix in zip(edits, fixes, strict=True)
+        if edit in corrected_edits or not any(
+            start <= edit.start and edit.end <= end for start, end in unsafe_conversions
+        )
+    ]
+    edits = [edit for edit, _ in candidates]
+    fixes = [fix for _, fix in candidates]
     index_edits, index_fixes = _unsigned_subscript_signed_convert_casts(source, facts, mask)
     for bracket in re.finditer(r"\[", source):
         if not span_is_code(mask, bracket.start(), bracket.end()):
@@ -468,7 +487,25 @@ def _mixed_signed_unsigned_arithmetic(
         ):
             edits.append(edit)
             fixes.append(fix)
-    selected_edits, selected_fixes = _innermost_non_overlapping(edits, fixes)
+    protected, constant_edits = _index_and_unsafe_operands(rule_context, constant_values)
+    candidates = [
+        (edit, fix) for edit, fix in zip(edits, fixes, strict=True)
+        if not any(
+            edit.start < end and start < edit.end
+            and not (edit in corrected_edits and edit.start < start and end < edit.end)
+            for start, end in protected
+        )
+    ]
+    candidates.extend(
+        (edit, Fix(
+            "VY052", line_number(source, edit.start), "converted folded operand to the runtime integer type",
+            source[edit.start:edit.end], edit.replacement,
+        ))
+        for edit in constant_edits
+    )
+    selected_edits, selected_fixes = _innermost_non_overlapping(
+        [edit for edit, _fix in candidates], [fix for _edit, fix in candidates],
+    )
     current = apply_edits(source, selected_edits)
     cleanup_edits, cleanup_fixes = _signed_loop_comparison_convert_cleanup(
         current, parse_source_facts(current), code_mask(current)
@@ -820,72 +857,149 @@ def _signed_convert_mixed_integer_casts(
     return [TextEdit(convert_start, convert_end, outer_replacement)], fixes
 
 
+def _unsafe_arithmetic_calls(expr: str) -> Iterator[tuple[str, int, int, str]]:
+    mask = code_mask(expr)
+    for name, operator in _UNSAFE_ARITHMETIC.items():
+        for match, _open, close, args in iter_calls(expr, name, mask):
+            yield operator, match.start(), close, args
+
+
+def _nonwrapping_result(operator: str, left: int, right: int) -> int | None:
+    result = eval_integer_binary(operator, left, right)
+    if result is None:
+        return None
+    for bits in range(8, 257, 8):
+        for name in (f"int{bits}", f"uint{bits}"):
+            if (
+                integer_value_fits_type(left, name)
+                and integer_value_fits_type(right, name)
+                and not integer_value_fits_type(result, name)
+            ):
+                return None
+    return result
+
+
 def _signed_convert_unsafe_literal_casts(
-    source: str,
-    expr: str,
-    convert_start: int,
-    convert_end: int,
-    expr_start: int,
-    target_type: str,
-    line_no: int,
-    vars_for_line: dict[str, str],
-    facts: SourceFacts,
-) -> tuple[list[TextEdit], list[Fix]]:
-    if not _is_signed_integer_type(target_type):
-        return [], []
-    replacements: list[tuple[int, int, str, str]] = []
-    for match in re.finditer(r"\bunsafe_(?:add|mul|sub)\s*\(", expr):
-        absolute_open = expr_start + match.end() - 1
-        if _inside_nested_convert_call(source, absolute_open, expr_start - 1):
+    source: str, expr: str, expr_start: int, convert_start: int, convert_end: int, target_type: str,
+) -> tuple[list[TextEdit], list[Fix], bool]:
+    edits: list[TextEdit] = []
+    fixes: list[Fix] = []
+    line = line_number(source, convert_start)
+    target_type = normalize_type(target_type)
+    for operator, start, close, args in _unsafe_arithmetic_calls(expr):
+        spans = split_top_level_arg_spans(args)
+        if spans is None or len(spans) != 2:
             continue
-        absolute_close = find_matching(source, absolute_open)
-        if absolute_close is None:
-            continue
-        relative_close = absolute_close - expr_start
-        if relative_close > len(expr):
-            continue
-        arg_spans = split_top_level_arg_spans(source[absolute_open + 1 : absolute_close])
-        if arg_spans is None or len(arg_spans) != 2:
-            continue
-        args = [(start, end, arg.strip()) for start, end, arg in arg_spans]
-        for index, (start, end, arg) in enumerate(args):
-            if not _nonnegative_integer_literal(arg):
-                continue
-            other_arg = args[1 - index][2]
-            other_type = infer_expr_type(other_arg, vars_for_line, facts)
-            if _is_unsigned_integer_type(other_type):
-                continue
-            if not _integer_expression_suggests_wide_type(other_arg):
-                continue
-            replacement = f"convert({arg}, {normalize_type(target_type)})"
-            absolute_start = absolute_open + 1 + start
-            absolute_end = absolute_open + 1 + end
-            replacements.append((absolute_start - expr_start, absolute_end - expr_start, arg, replacement))
-    if not replacements:
-        return [], []
-    new_expr = expr
-    for start, end, _arg, replacement in sorted(replacements, reverse=True):
-        new_expr = new_expr[:start] + replacement + new_expr[end:]
-    fixes = [
-        Fix(
-            "VY052",
-            line_no,
-            "converted unsafe arithmetic literal to enclosing signed type",
-            source[convert_start:convert_end],
-            new_expr,
+        first, second = spans
+        left = eval_integer_constant_expr(f"({first[2]}\n)", {})
+        right = eval_integer_constant_expr(f"({second[2]}\n)", {})
+        result = _nonwrapping_result(operator, left, right) if None not in (left, right) else None
+        proven = (
+            start == 0 and close == len(expr) - 1 and result is not None
+            and all(integer_value_fits_type(value, target_type) for value in (left, right, result))
         )
-    ]
-    return [TextEdit(convert_start, convert_end, new_expr)], fixes
+        for literal, other in ((first, second), (second, first)):
+            if not _nonnegative_integer_literal(literal[2]) or not re.search(r"[-+*/%]", other[2]):
+                continue
+            offset = close - len(args)
+            cast = f"convert({literal[2]}, {target_type})"
+            left_offset, right_offset = offset + literal[0], offset + literal[1]
+            if proven:
+                replacement = f"{expr[:left_offset]}{cast}{expr[right_offset:]}"
+                return [TextEdit(convert_start, convert_end, replacement)], [Fix(
+                    "VY052", line, "converted unsafe arithmetic literal to enclosing signed type",
+                    source[convert_start:convert_end], replacement,
+                )], True
+            # The fold analysis can instead replace a folded operand so that
+            # it remains an untyped number. Discard this cast unless corrected.
+            edits.append(TextEdit(expr_start + left_offset, expr_start + right_offset, cast))
+            fixes.append(Fix(
+                "VY052", line, "converted unsafe arithmetic literal", literal[2], cast,
+            ))
+    return edits, fixes, False
 
 
-def _integer_expression_suggests_wide_type(expr: str) -> bool:
-    expr = expr.strip()
-    if expr.startswith("convert("):
+def _signed_conversions(statement: Statement) -> Iterator[ast.expr]:
+    for node in ast.walk(statement.tree):
+        match node:
+            case ast.Call(func=ast.Name(id="convert"), args=[value, ast.Name(id=type_name)]) if (
+                _is_signed_integer_type(type_name)
+            ):
+                yield value
+
+
+def _unsafe_calls(expression: ast.expr) -> Iterator[tuple[ast.Call, str]]:
+    for node in ast.walk(expression):
+        match node:
+            case ast.Call(func=ast.Name(id=name), args=[_, _]) if name in _UNSAFE_ARITHMETIC:
+                yield node, _UNSAFE_ARITHMETIC[name]
+
+
+def _plain_integer_literal(expression: str) -> bool:
+    return _nonnegative_integer_literal(expression.removeprefix("-").strip())
+
+
+def _has_fixed_width(
+    statement: Statement, operands: list[ast.expr], constants: Constants,
+) -> bool:
+    if any(constants.may_change(operand) for operand in operands):
         return False
-    return bool(
-        re.search(r"\*\*|[-+*/%]", expr)
-        or re.fullmatch(r"(?:self\.)?[A-Za-z_][A-Za-z0-9_.]*(?:\[[^\]\n]+\])*", expr)
+    left, right = operands
+    for typed, other in ((left, right), (right, left)):
+        if not (kind := constants.kept_type(typed)):
+            continue
+        if constants.kept_type(other) == kind:
+            return True
+        if (
+            _plain_integer_literal(statement.source_of(other))
+            and (value := constants.value(other)) is not None
+            and integer_value_fits_type(value, kind)
+        ):
+            return True
+    return False
+
+
+def _unsafe_arithmetic_width(rule_context: RuleContext) -> tuple[str, list[Fix], list[Diagnostic]]:
+    source = rule_context.source
+    if "convert" not in source or not any(name in source for name in _UNSAFE_ARITHMETIC):
+        return source, [], []
+    resolved = rule_context.compiler_facts.resolved_compiler_version
+    version = resolved or rule_context.migration.source_floor
+    # These compilers choose the same width for two untyped integer literals.
+    literals_keep_width = (
+        resolved is not None
+        and VyperVersion("0.3.4") <= resolved <= VyperVersion("0.5.0b3")
+        and rule_context.migration.target_version <= VyperVersion("0.5.0b3")
     )
+    constants = Constants.of(
+        rule_context, integer_constant_values(source, rule_context.compiler_facts.ast), version,
+        keep_early_integer_literals=True,
+    )
+    uncertain_lines: set[int] = set()
+    for statement in parsed_statements(rule_context, top_level=False):
+        for expression in _signed_conversions(statement):
+            for call, operator in _unsafe_calls(expression):
+                if literals_keep_width and all(
+                    _plain_integer_literal(statement.source_of(operand))
+                    for operand in call.args
+                ):
+                    continue
+                if not all(
+                    constants.may_be_folded(operand, extra_calls=_UNSAFE_NAMES)
+                    for operand in call.args
+                ) or _has_fixed_width(statement, call.args, constants):
+                    continue
+                left, right = map(constants.value, call.args)
+                if left is None or right is None or _nonwrapping_result(operator, left, right) is None:
+                    uncertain_lines.add(line_number(source, statement.span(call)[0]))
+    return source, [], [
+        Diagnostic(
+            "VYD027", line,
+            "constant unsafe arithmetic can wrap at a different width in the target compiler",
+            "error",
+        )
+        for line in sorted(uncertain_lines)
+    ]
 
 
 def _signed_return_unsigned_unsafe_shift_casts(
@@ -1426,6 +1540,50 @@ def _inside_subscript(source: str, index: int) -> bool:
     return close_index is not None and open_index < index < close_index
 
 
+def _ordinary_index_operands(node: ast.expr, constants: Constants) -> Iterator[ast.expr]:
+    if isinstance(node, ast.BinOp) and isinstance(
+        node.op, ast.Add | ast.Sub | ast.Mult | ast.Div | ast.FloorDiv | ast.Mod | ast.Pow,
+    ) and not constants.may_be_folded(node):
+        yield from _ordinary_index_operands(node.left, constants)
+        yield from _ordinary_index_operands(node.right, constants)
+    else:
+        yield node
+
+
+def _index_and_unsafe_operands(
+    context: RuleContext, values: dict[str, int],
+) -> tuple[list[tuple[int, int]], list[TextEdit]]:
+    protected: list[tuple[int, int]] = []
+    corrections: list[TextEdit] = []
+    facts = context.facts
+    version = context.compiler_facts.resolved_compiler_version or context.migration.source_floor
+    constants = Constants.of(context, values, version)
+    for statement in parsed_statements(context, top_level=False):
+        variables = facts.vars_at_line(line_number(context.source, statement.start))
+        indexes = [
+            node.slice for node in ast.walk(statement.tree)
+            if isinstance(node, ast.Subscript)
+            and not isinstance(node.slice, ast.Name | ast.Attribute | ast.Constant)
+            and (kind := infer_expr_type(
+                statement.source_of(node.value), variables, facts, preserve_shape=True,
+            ))
+            and indexed_key_type(kind) is None and indexed_value_type(kind) is not None
+        ]
+        for index in indexes:
+            protected.append(statement.span(index))
+            if isinstance(index, ast.BinOp):
+                corrections.extend(cast_folded_runtime_operands(
+                    statement, list(_ordinary_index_operands(index, constants)), constants, facts,
+                ))
+        for expression in _signed_conversions(statement):
+            for call, _operator in _unsafe_calls(expression):
+                start, end = statement.span(call)
+                if any(left <= start and end <= right for left, right in protected):
+                    continue
+                corrections.extend(cast_folded_runtime_operands(statement, call.args, constants, facts))
+    return protected, corrections
+
+
 def _subscript_index_expects_unsigned(
     source: str, open_index: int, vars_for_line: dict[str, str]
 ) -> bool:
@@ -1560,5 +1718,10 @@ RULES = (
         "mixed_signed_unsigned_arithmetic",
         runner=_mixed_signed_unsigned_arithmetic,
         changes=(crossing("VY052", (0, 4, 0)),),
+    ),
+    Rule(
+        "unsafe_arithmetic_width",
+        runner=_unsafe_arithmetic_width,
+        changes=(crossing("VYD027", (0, 4, 0)),),
     ),
 )

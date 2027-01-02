@@ -22,6 +22,7 @@ from ..source import (
     lone_cr_as_lf,
 )
 from ..versions import VyperVersion
+from .numeric_shift import integer_expression_type
 from .numeric_types import (
     integer_value_fits_type,
     is_signed_integer_type,
@@ -148,7 +149,12 @@ class Constants:
 
     @classmethod
     def of(
-        cls, rule_context: RuleContext, values: dict[str, int], version: VyperVersion | None
+        cls,
+        rule_context: RuleContext,
+        values: dict[str, int],
+        version: VyperVersion | None,
+        *,
+        keep_early_integer_literals: bool = False,
     ) -> Constants:
         names = frozenset(
             name for name, kind in rule_context.facts.global_vars.items() if "constant" in kind
@@ -174,7 +180,16 @@ class Constants:
                 value = constants.value(node)
             if value is not None and not integer_value_fits_type(value, type_name):
                 value = None
-            declared[name] = DeclaredConstant(type_name, value, value is not None and keeps(node))
+            # Vyper 0.3.2 and 0.3.3 already propagated a scalar integer literal's type.
+            keeps_literal_type = (
+                keep_early_integer_literals
+                and version is not None and version >= VyperVersion("0.3.2")
+                and name in names
+                and isinstance(node, ast.Constant) and type(node.value) is int
+            )
+            declared[name] = DeclaredConstant(
+                type_name, value, value is not None and (keeps(node) or keeps_literal_type)
+            )
             if value is not None:
                 constants.values[name] = value
 
@@ -230,21 +245,28 @@ class Constants:
             return False
         return not all(self._is_valid_in(node, name) for name in types | {"uint256"})
 
-    def may_be_folded(self, node: ast.expr) -> bool:
+    def may_be_folded(
+        self, node: ast.expr, *, extra_calls: frozenset[str] = frozenset()
+    ) -> bool:
         """Return whether the source compiler may have replaced an expression with its value."""
+        def folded(child: ast.expr) -> bool:
+            return self.may_be_folded(child, extra_calls=extra_calls)
+
         match node:
             case ast.Constant():
                 return True
             case ast.Name(id=name):
                 return name in self.declared or name in self.names
             case ast.Attribute(value=value) | ast.UnaryOp(operand=value):
-                return self.may_be_folded(value)
+                return folded(value)
             case ast.BinOp(left=left, right=right):
-                return self.may_be_folded(left) and self.may_be_folded(right)
+                return folded(left) and folded(right)
             case ast.Subscript(value=value, slice=index):
-                return self.may_be_folded(index) and self._may_have_folded_element(value)
-            case ast.Call(func=ast.Name(id=name), args=arguments) if name in _FOLDED_BUILTINS:
-                return name in _TYPE_LIMITS or all(map(self.may_be_folded, arguments))
+                return folded(index) and self._may_have_folded_element(value)
+            case ast.Call(func=ast.Name(id=name), args=arguments) if (
+                name in _FOLDED_BUILTINS or name in extra_calls
+            ):
+                return name in _TYPE_LIMITS or all(map(folded, arguments))
         return False
 
     def _may_have_folded_element(self, node: ast.expr) -> bool:
@@ -317,11 +339,50 @@ class Constants:
         )
 
 
+
+def cast_folded_runtime_operands(
+    statement: Statement,
+    operands: list[ast.expr],
+    constants: Constants,
+    facts: SourceFacts,
+) -> Iterator[TextEdit]:
+    """Reconcile only folded operands with the integer type given by the runtime operands."""
+    numbers, runtime = [], []
+    for operand in operands:
+        if constants.may_be_folded(operand):
+            numbers.append(operand)
+        else:
+            runtime.append(operand)
+    if not numbers or not runtime:
+        return
+    line = line_number(statement.source, statement.start)
+    variables = facts.vars_at_line(line)
+    types = {
+        integer_expression_type(statement.source_of(operand), variables, facts, constants.values)
+        for operand in runtime
+    }
+    if len(types) != 1 or None in types:
+        return
+    target = next(iter(types))
+    for number in numbers:
+        value = constants.value(number)
+        if (
+            constants.kept_type(number) not in {None, target}
+            or constants.may_change(number)
+            or value is None
+            or not integer_value_fits_type(value, target)
+        ):
+            return
+    for number in numbers:
+        if any(constants.type_of(step) not in {None, target} for step in ast.walk(number)):
+            yield from constants.casts(statement, number, target)
+
+
 def _constant_declarations(
     rule_context: RuleContext,
 ) -> Iterator[tuple[str, str | None, Statement]]:
     """Yield the name, the integer type if it has one, and the statement of each constant."""
-    for statement in _statements(rule_context, top_level=True):
+    for statement in parsed_statements(rule_context, top_level=True):
         match statement.tree.body:
             case [ast.AnnAssign(target=ast.Name(id=name), annotation=annotation, value=ast.expr())]:
                 declaration = re.match(
@@ -365,7 +426,7 @@ def correct_folded_operands(
     constants = Constants.of(rule_context, values, version)
     proposed = dict(zip(edits, fixes, strict=True))
     kept = dict(proposed)
-    for parsed in _statements(rule_context, top_level=False):
+    for parsed in parsed_statements(rule_context, top_level=False):
         statement = replace(parsed, tree=_WithElements(constants).visit(parsed.tree))
         types = _Types(constants, statement, rule_context.facts)
         for expression in _expressions(statement.tree):
@@ -639,7 +700,7 @@ def _operands_of_one_type(node: ast.expr) -> list[ast.expr]:
     return [operand for operand in operands if not isinstance(operand, ast.Compare)]
 
 
-def _statements(rule_context: RuleContext, *, top_level: bool) -> Iterator[Statement]:
+def parsed_statements(rule_context: RuleContext, *, top_level: bool) -> Iterator[Statement]:
     """Yield the statements that Python can parse, at the top level or in functions."""
     source, offsets = lone_cr_as_lf(rule_context.source), rule_context.line_offsets
     for tokens in logical_statement_tokens(source):
