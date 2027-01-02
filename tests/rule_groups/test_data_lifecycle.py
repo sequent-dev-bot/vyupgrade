@@ -791,8 +791,19 @@ def second():
 
 
 @pytest.mark.parametrize("aggressive", [False, True])
-def test_shared_named_locks_keep_leading_bom(config, aggressive: bool) -> None:
-    source = '''\ufeff@nonreentrant(
+@pytest.mark.parametrize(
+    ("source_directive", "select"),
+    [
+        ("", frozenset({"VY090", "VYD026"})),
+        ("", frozenset()),
+        ("# @version 0.3.0\n", frozenset()),
+    ],
+    ids=["locks-only", "insert-pragma", "replace-pragma"],
+)
+def test_shared_named_locks_keep_leading_bom(
+    config, aggressive: bool, source_directive: str, select: frozenset[str]
+) -> None:
+    body = '''@nonreentrant(
     "key",  # first guard
 )
 @external
@@ -804,16 +815,18 @@ def first():
 def second():
     pass
 '''
+    source = "\ufeff" + source_directive + body
     selected = config(
-        source_version="0.3.0", aggressive=aggressive, select=frozenset({"VY090", "VYD026"})
+        source_version=None if source_directive else "0.3.0", aggressive=aggressive, select=select
     )
 
     result = apply_rules(source, selected)
 
-    expected = source
+    expected = body
     if aggressive:
-        expected = source.replace(
+        expected = body.replace(
             '@nonreentrant(\n    "key",  # first guard\n)', "# first guard\n@nonreentrant"
         ).replace('@nonreentrant("key")', "@nonreentrant")
-    assert result.source == expected
+    target_directive = "" if select else "#pragma version 0.4.3\n"
+    assert result.source == "\ufeff" + target_directive + expected
     assert "VYD026" in {item.rule for item in result.diagnostics}

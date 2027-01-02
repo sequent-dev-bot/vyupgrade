@@ -65,7 +65,8 @@ def _pragma(rule_context: RuleContext) -> tuple[str, list[Fix], list[Diagnostic]
         first_newline = re.search(r"\r\n|[\r\n]", source)
         newline = first_newline[0] if first_newline else "\n"
         pragma = f"#pragma version {config.target_version}"
-        edits.append(TextEdit(0, 0, pragma + newline))
+        insertion = int(source.startswith("\ufeff"))
+        edits.append(TextEdit(insertion, insertion, pragma + newline))
         fixes.append(Fix("VY001", 1, "added version pragma", "", pragma))
     return apply_edits(source, edits), fixes, []
 
