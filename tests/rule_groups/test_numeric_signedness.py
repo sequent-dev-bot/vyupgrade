@@ -1218,6 +1218,15 @@ def f(amounts: uint256[N_COINS], deposit: bool):
             "total += xs[i + k] + convert(unsafe_add(1000, 2), int128)",
             "total += xs[i + k] + convert(unsafe_add(1000, 2), int128)",
         ),
+        ("assert i == [self.g(), 3][0]", "assert i == [self.g(), 3][0]"),
+        ("assert i == WAD - 1", "assert i == convert(WAD - 1, int128)"),
+        ("total += i * (WAD - S)", "total += i * (convert(WAD, int128) - S)"),
+        ("assert i == WAD - 2 * WAD + N", "assert i == convert(WAD - 2 * WAD + N, int128)"),
+        (
+            "assert i == uint256_addmod(S, 4, 5) - 4 + N",
+            "assert i == uint256_addmod(S, 4, 5) - 4 + N",
+        ),
+        ("assert i == max(WAD, floor(2.5))", "assert i == max(WAD, floor(2.5))"),
         (
             "assert i == 0 or unsafe_mul(-3, 2**2) < 0",
             "assert i == 0 or unsafe_mul(-3, 2**2) < 0",
@@ -1245,7 +1254,12 @@ struct P:
     xs: int128[8]
 N: constant(uint256) = 2
 S: constant(int128) = 3
+WAD: constant(uint256) = as_wei_value(1, "ether")
 s: int128
+
+@internal
+def g() -> int128:
+    return 1
 
 @external
 def f(x: uint256, k: int128) -> int128:

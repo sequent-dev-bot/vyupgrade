@@ -668,6 +668,9 @@ def _casts(
         settled: list[TextEdit] = []
         if types.has_counter:
             settled += _settled(operand, operand_type or target, types)
+            # The target folds what holds no cast, and else computes it within a type.
+            if settled and _may_leave_type(operand, constants):
+                return None
         elif operand_type in {None, target}:
             settled += [
                 edit
@@ -697,10 +700,22 @@ def _settled(node: ast.expr, type_name: str, types: _Types) -> Iterator[TextEdit
     if types.constants.value(node) is not None:
         yield from types.constants.casts(types.statement, node, type_name)
         return
-    if isinstance(node, ast.Call) and node.func.id in _UINT256_CALLS:
-        type_name = "uint256"
+    match node:
+        case ast.Call(func=ast.Name(id=name)) if name in _UINT256_CALLS:
+            type_name = "uint256"
     for step in _steps(node):
         yield from _settled(step, type_name, types)
+
+
+def _may_leave_type(operand: ast.expr, constants: Constants) -> bool:
+    """Return whether a folded operand could compute what doesn't fit the type of its parts."""
+    if isinstance(operand, ast.UnaryOp | ast.BinOp) and isinstance(operand.op, ast.USub | ast.Sub):
+        return True
+    return any(
+        isinstance(node, ast.UnaryOp | ast.BinOp) and constants.value(node) is None
+        for step in _steps(operand)
+        for node in ast.walk(step)
+    )
 
 
 def _steps(node: ast.expr) -> list[ast.expr]:
@@ -724,10 +739,7 @@ def _steps(node: ast.expr) -> list[ast.expr]:
 
 
 def _folded_type(operand: ast.expr, constants: Constants) -> str | None:
-    """Return the type that the calls in a folded operand have in the target.
-
-    There is none if they differ, or if a difference or a shift could leave that type.
-    """
+    """Return the type that what is unknown in a folded operand has in the target, if it is one."""
     types: set[str | None] = set()
     steps = [operand]
     while steps:
@@ -739,11 +751,6 @@ def _folded_type(operand: ast.expr, constants: Constants) -> str | None:
                 types.add(constants.type_of(node))
             case ast.Call(func=ast.Name(id=name)) if name in _FOLDED_CALL_TYPES:
                 types.add(_FOLDED_CALL_TYPES[name])
-            case (
-                ast.BinOp(op=ast.Sub() | ast.LShift() | ast.RShift())
-                | ast.Call(func=ast.Name(id="shift"))
-            ):
-                return None
             case _ if parts := _steps(node):
                 steps += parts
             case _:
