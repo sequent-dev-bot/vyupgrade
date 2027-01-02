@@ -149,8 +149,8 @@ def test_split_interface_keeps_previous_crlf_header_eligibility(tmp_path: Path, 
         ("    def token() -> address: view", "@view\n@external\ndef token() -> address: ...\n"),
         ("    def token() -> address:\n        view", "@view\n@external\ndef token() -> address: ...\n"),
         (
-            "    def token() -> address:  # Header\n\n        # Before mutability\n        view  # View call",
-            "# Before mutability\n# View call\n@view\n@external\ndef token() -> address: ...  # Header\n",
+            "    def token() -> address:  # old mutability: nonpayable\n\n        # Before mutability\n        view  # View call",
+            "# Before mutability\n# View call\n@view\n@external\ndef token() -> address: ...  # old mutability: nonpayable\n",
         ),
     ],
 )

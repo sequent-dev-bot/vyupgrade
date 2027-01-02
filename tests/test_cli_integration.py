@@ -3159,7 +3159,7 @@ def test_real_bom_first_interface_with_separate_mutability(tmp_path: Path, endin
     function = "@external\ndef f(token: Token) -> address:\n    return staticcall token.token()\n"
     contract.write_bytes(
         ("\ufeffinterface Token:  # Called from f\n"
-         "    def token() -> address:\n        view  # Read-only\n" + function)
+         "    def token() -> address:  # old mutability: nonpayable\n        view  # Read-only\n" + function)
         .replace("\n", ending).encode()
     )
     args = [
@@ -3170,6 +3170,8 @@ def test_real_bom_first_interface_with_separate_mutability(tmp_path: Path, endin
     assert main(args) == 0
     written = contract.read_bytes()
     assert written.decode().replace("\r\n", "\n") == "\ufeffimport Token\n" + function
-    assert (tmp_path / "Token.vyi").read_text() == "# Read-only\n@view\n@external\ndef token() -> address: ...\n"
+    assert (tmp_path / "Token.vyi").read_text() == (
+        "# Read-only\n@view\n@external\ndef token() -> address: ...  # old mutability: nonpayable\n"
+    )
     assert main(args) == 0
     assert contract.read_bytes() == written

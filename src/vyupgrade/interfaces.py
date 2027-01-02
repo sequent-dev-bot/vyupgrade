@@ -180,15 +180,18 @@ def _interface_body_to_vyi(body: str) -> str:
             index += 1
             continue
 
-        header_lines = [line]
+        header = line
+        tail = _interface_def_tail(header)
         index += 1
-        while index < len(lines) and not _interface_def_header_complete("".join(header_lines)):
-            header_lines.append(lines[index])
+        while tail is None and index < len(lines):
+            header += lines[index]
             index += 1
-        header = "".join(header_lines)
-        inline_mutability = _interface_def_mutability(header)
-        mutability = inline_mutability
-        if inline_mutability is None:
+            tail = _interface_def_tail(header)
+        if tail is None:
+            output.append(header)
+            continue
+        mutability = tail["mutability"]
+        if mutability is None:
             body_index = index
             while body_index < len(lines):
                 stripped = lines[body_index].strip()
@@ -202,7 +205,7 @@ def _interface_body_to_vyi(body: str) -> str:
                         index = body_index + 1
                     break
                 body_index += 1
-        stub = _interface_def_stub(header, inline_mutability)
+        stub = header[:tail.start()] + ": ..." + tail["suffix"]
         output.extend(_interface_stub_lines(stub, mutability))
     return "".join(output).strip() + "\n"
 
@@ -218,30 +221,21 @@ def _dedent_interface_body(body: str) -> str:
     return "".join(line[min(width, indent):] for line, indent in zip(lines, indents, strict=True))
 
 
-def _interface_def_header_complete(header: str) -> bool:
-    stripped = header.strip()
-    if not stripped:
-        return False
+_INTERFACE_DEF_TAIL = re.compile(
+    r":(?:[ \t]*(?P<mutability>view|pure|payable|nonpayable))?"
+    r"(?P<suffix>[ \t]*(?:#.*)?)$"
+)
+
+
+def _interface_def_tail(header: str) -> re.Match[str] | None:
     open_index = header.find("(")
     close_index = find_matching(header, open_index) if open_index != -1 else None
-    return close_index is not None and bool(
-        re.search(r":[ \t]*(?:view|pure|payable|nonpayable)?[ \t]*(?:#.*)?$", stripped)
-    )
-
-
-def _interface_def_mutability(header: str) -> str | None:
-    match = re.search(r":[ \t]*(view|pure|payable|nonpayable)[ \t]*(?:#.*)?$", header.strip())
-    return match.group(1) if match else None
-
-
-def _interface_def_stub(header: str, mutability: str | None) -> str:
-    if mutability is not None:
-        return re.sub(
-            rf":[ \t]*{re.escape(mutability)}([ \t]*(?:#.*)?)$",
-            r": ...\1",
-            header.rstrip("\r\n"),
-        )
-    return re.sub(r":([ \t]*(?:#.*)?)$", r": ...\1", header.rstrip("\r\n"))
+    if close_index is None:
+        return None
+    match = _INTERFACE_DEF_TAIL.search(header.rstrip("\r\n"), close_index + 1)
+    if match is None or not span_is_code(code_mask(header), match.start(), match.start() + 1):
+        return None
+    return match
 
 
 def _interface_stub_lines(stub: str, mutability: str | None) -> list[str]:
