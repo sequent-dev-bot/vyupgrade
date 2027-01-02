@@ -6,6 +6,7 @@ import ast
 import re
 import tokenize
 from collections.abc import Iterator, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 
@@ -70,6 +71,17 @@ _FOLDED_BUILTINS = frozenset(
         "uint2str",
     }
 )
+# The types the target gives those whose value may not be known.
+_FOLDED_CALL_TYPES = {
+    "as_wei_value": "uint256",
+    "ceil": "int256",
+    "floor": "int256",
+    "len": "uint256",
+    "pow_mod256": "uint256",
+    "uint256_addmod": "uint256",
+    "uint256_mulmod": "uint256",
+}
+_UNSAFE_OPERATORS = {"unsafe_add": ast.Add, "unsafe_mul": ast.Mult, "unsafe_sub": ast.Sub}
 _ARITHMETIC = (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod, ast.Pow)
 # Deeper than source compilers accept, with no risk to Python's recursion limit.
 _MAX_DEPTH = 150
@@ -295,9 +307,20 @@ class Constants:
 
     def is_valid_as(self, expression: str, type_name: str) -> bool:
         """Return whether the target computes a constant expression in this type alone."""
-        node = ast.parse(f"({expression}\n)", mode="eval").body
+        node = parse_expression(expression)
+        if node is None:
+            return False
         types = {name for step in ast.walk(node) if (name := self.type_of(step))}
         return types <= {type_name} and self._is_valid_in(node, type_name)
+
+    def is_same_in_any_type(self, node: ast.expr) -> bool:
+        """Return whether an operation on numbers gives one result, whatever type they have."""
+        steps = [node.left, *node.comparators] if isinstance(node, ast.Compare) else [node]
+        return all(
+            self._is_valid_in(_Checked().visit(deepcopy(step)), type_name)
+            for step in steps
+            for type_name in ("int8", "uint8")
+        )
 
     def _is_valid_in(self, node: ast.expr, type_name: str) -> bool:
         """Return whether the target can evaluate every step in one type."""
@@ -343,6 +366,25 @@ def _constant_declarations(
 
 def _inverts(tree: ast.AST) -> bool:
     return any(isinstance(node, ast.Invert) for node in ast.walk(tree))
+
+
+def parse_expression(expression: str) -> ast.expr | None:
+    """Read an expression as Python, unless Python can't parse it."""
+    try:
+        return ast.parse(f"({expression}\n)", mode="eval").body
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+
+
+class _Checked(ast.NodeTransformer):
+    """Read unsafe arithmetic as checked arithmetic, which has the same result if it fits."""
+
+    def visit_Call(self, node: ast.Call) -> ast.expr:
+        self.generic_visit(node)
+        match node:
+            case ast.Call(func=ast.Name(id=name), args=[left, right]) if name in _UNSAFE_OPERATORS:
+                return ast.BinOp(left, _UNSAFE_OPERATORS[name](), right)
+        return node
 
 
 class _WithElements(ast.NodeTransformer):
@@ -424,6 +466,8 @@ class _Types:
 
     def of_variable(self, node: ast.expr) -> str | None:
         """Return the type of an operand that isn't folded, if it is known."""
+        if counter_type := self.counters.type_at(*self.statement.span(node)):
+            return counter_type
         name = ast.unparse(node).partition("[")[0]
         is_element = isinstance(node, ast.Subscript) and self.constants.keeps_types
         if "constant" in self.facts.global_vars.get(name, "") and not is_element:
@@ -557,7 +601,12 @@ def _casts(
         cast_types = {_cast_type(edit) for edit in replaced} - {None}
         group_types = cast_types if len(cast_types) == 1 else set()
     # Before 0.3.4, numbers alone got a 256-bit type, which the target doesn't give them.
-    untyped = not group_types and group.varies and not constants.keeps_types
+    untyped = (
+        not group_types
+        and group.varies
+        and not constants.keeps_types
+        and not (types.has_counter and constants.is_same_in_any_type(group.root))
+    )
     if len(group_types) > 1 or untyped:
         return None
     target = next(iter(group_types), None)
@@ -565,7 +614,11 @@ def _casts(
     if (
         not constants.keeps_types
         and target not in {None, "int256", "uint256"}
-        and any(_computes_numbers_alone(node, constants) for node in ast.walk(group.root))
+        and any(
+            _computes_numbers_alone(node, constants)
+            and not (types.has_counter and constants.is_same_in_any_type(node))
+            for node in ast.walk(group.root)
+        )
     ):
         return None
     if (
@@ -581,15 +634,16 @@ def _casts(
     casts = [edit for operand in numbers for edit in constants.casts(statement, operand, target)]
     for operand in unknown:
         start, end = statement.span(operand)
-        declared = constants.type_of(operand) if isinstance(operand, ast.Name) else None
-        if declared is None:
-            casts += [
-                edit
-                for edit in replaced
-                if start <= edit.start and edit.end <= end and _cast_type(edit) == target
-            ]
-        elif declared != target:
+        known = types.has_counter or isinstance(operand, ast.Name)
+        operand_type = _folded_type(operand, constants) if known else None
+        if operand_type not in {None, target}:
             casts.append(TextEdit(start, end, f"convert({statement.source_of(operand)}, {target})"))
+            continue
+        casts += [
+            edit
+            for edit in replaced
+            if start <= edit.start and edit.end <= end and _cast_type(edit) == target
+        ]
     result = {}
     for edit in casts:
         cast = written.get((edit.start, edit.end), edit)
@@ -603,10 +657,35 @@ def _casts(
     return result
 
 
+def _folded_type(node: ast.expr, constants: Constants) -> str | None:
+    """Return the type of a folded operand in the target, if every step of it stays in that type."""
+    types: set[str | None] = set()
+    steps = [node]
+    while steps:
+        match steps.pop():
+            case ast.Constant():
+                pass
+            case ast.Name() as constant:
+                types.add(constants.type_of(constant))
+            case ast.Call(func=ast.Name(id=name)) if name in _FOLDED_CALL_TYPES:
+                types.add(_FOLDED_CALL_TYPES[name])
+            case ast.BinOp(left=left, op=ast.Add() | ast.Mult(), right=right):
+                steps += [left, right]
+            case ast.Call(func=ast.Name(id="max" | "min"), args=arguments):
+                steps += arguments
+            case ast.Subscript(value=ast.List(elts=elements)):
+                steps += elements
+            case _:
+                return None
+    return types.pop() if len(types) == 1 else None
+
+
 def _computes_numbers_alone(node: ast.AST, constants: Constants) -> bool:
     """Return whether the source compiled an operation that has no operand but numbers."""
     match node:
-        case ast.BinOp() | ast.Call(func=ast.Name(id="unsafe_add" | "unsafe_sub" | "unsafe_mul")):
+        case ast.Call(func=ast.Name(id=name)) if name not in _UNSAFE_OPERATORS:
+            return False
+        case ast.BinOp() | ast.Call(func=ast.Name()):
             group = next(_groups(node, constants))
             return group.varies and all(map(constants.may_be_folded, group.operands))
     return False

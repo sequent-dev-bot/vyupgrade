@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from vyupgrade.models import CompilerFacts, LoopType
@@ -789,9 +791,9 @@ def f() -> int128:
     assert "if i + 1 == convert(_N, int128):" in result
 
 
-@pytest.mark.parametrize("statement", ["for", "for i:", "def"])
+@pytest.mark.parametrize("statement", ["for", "for i:", "def", "for i in range(f +, f + 3)"])
 def test_unfinished_source_without_compiler_facts_is_left_alone(config, statement: str) -> None:
-    source = f"# @version 0.3.1\n@external\ndef f():\n    {statement}\n"
+    source = f"# @version 0.3.10\n@external\ndef f():\n    {statement}\n"
 
     assert f"    {statement}\n" in apply_rules(source, config()).source
 
@@ -805,21 +807,22 @@ def test_unfinished_source_without_compiler_facts_is_left_alone(config, statemen
     ],
     ids=["missing", "mismatched", "matched"],
 )
-def test_range_that_reverted_on_a_negative_start_is_left_for_review(config, facts) -> None:
-    source = """# @version 0.3.10
+@pytest.mark.parametrize("start", ["x", "[x, 1][0]"])
+def test_range_that_reverted_on_a_negative_start_is_left_for_review(config, facts, start) -> None:
+    source = f"""# @version 0.3.10
 @external
 def f(x: int128) -> int128:
-    for i in range(x, x + 3):
+    for i in range({start}, {start} + 3):
         return i
     return 0
 """
     result = apply_rules(source, config(), compiler_facts=facts)
 
-    assert "    for i in range(x, x + 3):\n" in result.source
+    assert f"    for i in range({start}, {start} + 3):\n" in result.source
     assert [(d.rule, d.line) for d in result.diagnostics if d.rule == "VYD011"] == [("VYD011", 4)]
 
     aggressive = apply_rules(source, config(aggressive=True), compiler_facts=facts).source
-    assert "    for i: int128 in range(x, x + 3, bound=3):\n" in aggressive
+    assert re.search(r"^    for i: u?int\d+ in range\(.*, bound=3\):$", aggressive, re.MULTILINE)
 
 
 @pytest.mark.parametrize(

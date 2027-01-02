@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import tokenize
+import unicodedata
 from dataclasses import dataclass
-from itertools import pairwise
 
 from ..models import LoopType
 from ..rule_registry import RuleContext
@@ -28,6 +28,10 @@ class Loop:
         return self.header[1]
 
     @property
+    def counter_name(self) -> str:
+        return _words([self.counter])[0]
+
+    @property
     def is_annotated(self) -> bool:
         return self.header[2].string == ":"
 
@@ -38,7 +42,7 @@ def source_loops(rule_context: RuleContext) -> list[Loop]:
     function = ""
     found = []
     for index, tokens in enumerate(statements):
-        words = [token.string for token in tokens]
+        words = _words(tokens)
         if words[0] == "def":
             function = words[1] if len(words) > 1 else ""
         elif words[0] == "for" and "in" in words[2:]:
@@ -67,7 +71,7 @@ def source_loops(rule_context: RuleContext) -> list[Loop]:
                 tuple(
                     token_span(rule_context, argument[0], argument[-1])
                     for argument in _range_arguments(header)
-                    if argument and [token.string for token in argument[:2]] != ["bound", "="]
+                    if argument and _words(argument[:2]) != ["bound", "="]
                 ),
                 loop,
             )
@@ -82,6 +86,11 @@ def token_span(
     return offsets[first.start[0] - 1] + first.start[1], offsets[last.end[0] - 1] + last.end[1]
 
 
+def _words(tokens: list[tokenize.TokenInfo]) -> list[str]:
+    # The compiler reports names as Python's parser normalizes them.
+    return [unicodedata.normalize("NFKC", token.string) for token in tokens]
+
+
 def _header_length(tokens: list[tokenize.TokenInfo]) -> int:
     # A counter's annotation has a colon of its own, before `in`.
     words = [token.string for token in tokens]
@@ -94,7 +103,7 @@ def _header_length(tokens: list[tokenize.TokenInfo]) -> int:
 
 
 def _range_arguments(header: list[tokenize.TokenInfo]) -> list[list[tokenize.TokenInfo]]:
-    words = [token.string for token in header]
+    words = _words(header)
     iterable = words.index("in") + 1
     if words[iterable : iterable + 2] != ["range", "("]:
         return []
@@ -127,7 +136,7 @@ class TypedCounters:
 
     def __init__(self, rule_context: RuleContext) -> None:
         self.annotations: list[tuple[int, int]] = []
-        self._counters: list[tuple[int, int]] = []
+        self._counters: dict[tuple[int, int], str] = {}
         self._statements: list[tuple[int, int]] = []
         loops = typed_range_loops(rule_context)
         if not loops:
@@ -136,19 +145,22 @@ class TypedCounters:
             token_span(rule_context, loop.header[2], loop.header[3]) for loop in loops
         ]
         for tokens in logical_statement_tokens(rule_context.source):
-            counters = [
-                (start, end)
-                for previous, token in pairwise([tokens[0], *tokens])
+            words = _words(tokens)
+            counters = {
+                (start, end): loop.header[3].string
+                for token, name, previous in zip(tokens, words, ["", *words], strict=False)
                 for start, end in [token_span(rule_context, token, token)]
-                if previous.string != "."
-                and any(
-                    loop.counter.string == token.string and loop.body_start <= start < loop.body_end
-                    for loop in loops
-                )
-            ]
+                for loop in loops
+                if previous != "."
+                and loop.counter_name == name
+                and loop.body_start <= start < loop.body_end
+            }
             if counters:
-                self._counters += counters
+                self._counters |= counters
                 self._statements.append(token_span(rule_context, tokens[0], tokens[-1]))
+
+    def type_at(self, start: int, end: int) -> str | None:
+        return self._counters.get((start, end))
 
     def in_span(self, start: int, end: int) -> bool:
         return any(start <= left and right <= end for left, right in self._counters)

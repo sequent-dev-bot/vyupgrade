@@ -29,7 +29,7 @@ from ..source import (
 )
 from ..versions import VyperVersion, known_versions_satisfying
 from .compiler_loops import Loop, source_loops, token_span, typed_range_loops
-from .folded_constants import Constants
+from .folded_constants import Constants, parse_expression
 from .numeric_types import (
     is_signed_integer_type as _is_signed_integer_type,
     is_unsigned_integer_type as _is_unsigned_integer_type,
@@ -73,14 +73,21 @@ def _loops_losing_a_start_check(rule_context: RuleContext) -> list[Loop]:
         rule_context, integer_constant_values(source, rule_context.compiler_facts.ast)
     )
 
-    def start_of(loop: Loop) -> ast.expr:
-        start, end = loop.arguments[0]
-        return ast.parse(f"({source[start:end]}\n)", mode="eval").body
+    def start_of(loop: Loop) -> ast.expr | None:
+        return parse_expression(source[slice(*loop.arguments[0])])
+
+    def folded_start(loop: Loop) -> int | None:
+        if loop.evidence is not None:
+            return loop.evidence.bounds[0]
+        start = start_of(loop)
+        return None if start is None else constants.value(start)
 
     def is_unsigned(loop: Loop) -> bool:
         return loop.evidence is not None and _is_unsigned_integer_type(loop.evidence.type or "")
 
-    def is_never_negative(node: ast.expr, loop: Loop) -> bool:
+    def is_never_negative(node: ast.expr | None, loop: Loop) -> bool:
+        if node is None:
+            return False
         value = constants.value(node)
         if value is not None:
             return value >= 0
@@ -90,7 +97,7 @@ def _loops_losing_a_start_check(rule_context: RuleContext) -> list[Loop]:
             case ast.Name(id=name):
                 for outer in loops:
                     if (
-                        outer.counter.string == name
+                        outer.counter_name == name
                         and outer.body_start <= loop.start < outer.body_end
                         and outer.arguments
                     ):
@@ -109,8 +116,8 @@ def _loops_losing_a_start_check(rule_context: RuleContext) -> list[Loop]:
         loop
         for loop in candidates
         if not is_unsigned(loop)
-        and not constants.may_be_folded(start := start_of(loop))
-        and not is_never_negative(start, loop)
+        and folded_start(loop) is None
+        and not is_never_negative(start_of(loop), loop)
     ]
 
 

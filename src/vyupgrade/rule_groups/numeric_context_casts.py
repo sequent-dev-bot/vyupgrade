@@ -349,8 +349,8 @@ def _unsafe_subscript_index_arguments(
     mask = rule_context.code_mask
     counters = TypedCounters(rule_context)
     for _match, open_index, close, raw_args in iter_calls(source, "unsafe_sub", mask):
-        # The source compiler gave both arguments the counter's type, which an index can have.
-        if counters.in_span(open_index, close):
+        # Beside a counter, operands have its type, which an index can have.
+        if counters.in_statement(open_index, close):
             continue
         line_no = line_number(source, open_index)
         vars_for_line = facts.vars_at_line(line_no)

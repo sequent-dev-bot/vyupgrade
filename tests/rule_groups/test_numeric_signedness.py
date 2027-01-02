@@ -1187,6 +1187,25 @@ def f(amounts: uint256[N_COINS], deposit: bool):
             "if i == 0: total = 1\n        else: total += i * convert(N, int128)",
         ),
         ("assert i + 1 == N, unparsed text", "assert i + 1 == N, unparsed text"),
+        ("total += p.xs[i + unsafe_sub(k, self.s)]", "total += p.xs[i + unsafe_sub(k, self.s)]"),
+        (
+            "total += xs[i + k] + convert(unsafe_add(1, 2), int128)",
+            "total += xs[i + k] + convert(unsafe_add(1, 2), int128)",
+        ),
+        ("assert i == floor(2.5)", "assert i == convert(floor(2.5), int128)"),
+        (
+            "assert i == max(len(method_id('f()')), 3) + 1",
+            "assert i == convert(max(len(method_id('f()')), 3) + 1, int128)",
+        ),
+        (
+            "assert i == [len(method_id('f()')), N][0] + N",
+            "assert i == convert([len(method_id('f()')), N][0] + N, int128)",
+        ),
+        (
+            "assert i == floor(2.5) or unsafe_sub(1, 2) > 3",
+            "assert i == floor(2.5) or unsafe_sub(1, 2) > 3",
+        ),
+        ("assert \uff49 + 1 == N", "assert \uff49 + 1 == convert(N, int128)"),
     ],
 )
 def test_compiler_typed_counter_is_never_cast(config, statement: str, expected: str) -> None:
@@ -1237,6 +1256,11 @@ def f(x: uint256, k: int128) -> int128:
         ),
         (
             "uint256",
+            "for i in range(4):\n        big: uint256 = i + uint256_addmod(M, 4, 5)",
+            "for i: uint256 in range(4):\n        big: uint256 = i + uint256_addmod(convert(M, uint256), 4, 5)",
+        ),
+        (
+            "uint256",
             "for i in range(4):\n        if i >= 1: small += 1",
             "for i: uint256 in range(4):\n        if i >= 1: small += 1",
         ),
@@ -1245,6 +1269,7 @@ def f(x: uint256, k: int128) -> int128:
 def test_compiler_typed_loop_spellings(config, counter_type: str, loop: str, expected: str) -> None:
     source = f"""# @version 0.3.1
 N: constant (int128) = 2
+M: constant(int128) = 3
 
 @external
 def f():
