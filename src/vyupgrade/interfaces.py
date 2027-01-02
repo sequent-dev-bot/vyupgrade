@@ -191,6 +191,7 @@ def _interface_body_to_vyi(body: str) -> str:
             output.append(header)
             continue
         mutability = tail["mutability"]
+        mutability_comment = ""
         if mutability is None:
             body_index = index
             while body_index < len(lines):
@@ -201,11 +202,11 @@ def _interface_body_to_vyi(body: str) -> str:
                         mutability = match[1]
                         output.extend(lines[index:body_index])
                         if comment := match[2]:
-                            output.append(comment + "\n")
+                            mutability_comment = "  " + comment
                         index = body_index + 1
                     break
                 body_index += 1
-        stub = header[:tail.start()] + ": ..." + tail["suffix"]
+        stub = header[:tail.start()] + ": ..." + tail["suffix"] + mutability_comment
         output.extend(_interface_stub_lines(stub, mutability))
     return "".join(output).strip() + "\n"
 
