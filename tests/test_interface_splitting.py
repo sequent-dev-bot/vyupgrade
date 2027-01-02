@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from vyupgrade.interfaces import split_interfaces_to_vyi
+from vyupgrade.versions import infer_pragma
 
 
 @pytest.mark.parametrize("bom", ["", "\ufeff"])
@@ -164,3 +165,28 @@ def test_split_interface_renders_method_bodies(tmp_path: Path, ending: str, body
     assert result.source == "\ufeffimport Token\n"
     (generated,) = result.generated
     assert generated.source.replace("\r\n", "\n").replace("\r", "\n") == stub
+
+
+@pytest.mark.parametrize(
+    ("comment", "version"),
+    [
+        ("\n#pragma\tversion 0.4.3", "0.4.3"),
+        ("\n    #pragma\tversion 0.4.3", "0.4.3"),
+        ("  #pragma\tversion 0.4.3", None),
+        ("\n#pragma\tversion ", None),
+    ],
+)
+def test_split_interface_preserves_version_inference(tmp_path: Path, comment: str, version: str | None) -> None:
+    source = (
+        "interface Token:\n    def first(): view" + comment + "\n    def second(): view\n"
+    )
+
+    result = split_interfaces_to_vyi(source, tmp_path / "Main.vy")
+
+    assert infer_pragma(source) == infer_pragma(result.source) == version
+    if version:
+        assert result.source == source
+        assert result.generated == ()
+    else:
+        assert result.source == "import Token\n"
+        assert len(result.generated) == 1

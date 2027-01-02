@@ -19,6 +19,7 @@ from .source import (
     source_lines,
     span_is_code,
 )
+from .versions import infer_pragma
 
 
 @dataclass(frozen=True)
@@ -72,6 +73,8 @@ def split_interfaces_to_vyi(source: str, path: Path) -> InterfaceSplitResult:
 
 
 def _has_module_pragma(source: str) -> bool:
+    if infer_pragma(source) is not None:
+        return True
     try:
         return any(
             token.type == tokenize.COMMENT
