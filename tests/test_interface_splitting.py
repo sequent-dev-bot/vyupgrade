@@ -88,3 +88,12 @@ def test_split_interface_keeps_unsafe_block_and_splits_sibling(tmp_path: Path) -
     (generated,) = result.generated
     assert generated.path == tmp_path / "Token.vyi"
     assert generated.source == "@view\n@external\ndef token() -> address: ...  #pragma\tversion 0.4.3\n"
+
+
+def test_split_interface_terminates_final_comment_before_import(tmp_path: Path) -> None:
+    source = "interface Token:\n    def token() -> address: view\n# EOF"
+
+    result = split_interfaces_to_vyi(source, tmp_path / "Main.vy")
+
+    assert result.source == "# EOF\nimport Token\n"
+    assert len(result.generated) == 1

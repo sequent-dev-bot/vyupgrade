@@ -17,6 +17,7 @@ from .source import (
     line_number,
     line_offsets as line_offsets,
     line_starts_in_code,
+    source_lines,
     span_is_code,
 )
 from .versions import MigrationContext, VyperVersion
@@ -135,9 +136,11 @@ def implemented_interface_names(source: str) -> set[str]:
 
 
 def insert_import(source: str, line: str) -> str:
-    lines = io.StringIO(source, newline="").readlines()
+    lines = source_lines(source)
     insert_at = _import_prelude_end(source, lines)
     insert_at = _import_statements_end(lines, insert_at)
+    if insert_at and not lines[insert_at - 1].endswith(("\n", "\r")):
+        lines[insert_at - 1] += "\n"
     lines.insert(insert_at, line)
     return "".join(lines)
 
