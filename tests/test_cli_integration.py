@@ -3325,3 +3325,81 @@ def test_split_interface_import_follows_complete_from_import(tmp_path: Path) -> 
     ]) == 0
     assert contract.read_bytes() == b"#pragma version 0.5.0b1\n" + existing_import + b"import Stay\n"
     assert (tmp_path / "Stay.vyi").read_bytes() == b"@view\n@external\ndef ping(): ...\n"
+
+
+@pytest.mark.parametrize("mixed_lock", [False, True], ids=["single-version", "mixed-versions"])
+def test_real_modern_project_source_keeps_locked_setuptools(tmp_path: Path, mixed_lock: bool) -> None:
+    dependencies = (
+        [
+            "vyper==0.2.16; python_version < '3.10'",
+            "vyper==0.4.3; python_version >= '3.10'",
+            "setuptools<82; python_version < '3.10'",
+            "setuptools==82.0.0; python_version >= '3.10'",
+        ]
+        if mixed_lock else ["vyper==0.4.3", "setuptools==82.0.0"]
+    )
+    requires_python = ">=3.8,<3.14" if mixed_lock else ">=3.11,<3.14"
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\n"
+        'name = "contracts"\nversion = "0.1.0"\n'
+        f'requires-python = "{requires_python}"\n'
+        f"dependencies = {json.dumps(dependencies)}\n"
+    )
+    subprocess.run([find_uv_bin(), "lock", "--project", str(tmp_path), "--python", "3.11"], check=True)
+    contract = tmp_path / "Entry.vy"
+    source = "# @version ^0.2\nvalue: public(uint256)\n"
+    contract.write_text(source)
+    config = Config(paths=(contract,), source_python="3.11")
+
+    (migration,) = prepare_migrations(
+        (bounded_migration_request(contract, source, config),), config
+    ).files
+
+    result = migration.source_compile
+    assert result.status == "passed", result.stderr
+    assert result.compiler_authority == "project-lock"
+    assert result.resolved_compiler == "0.4.3"
+    assert result.command is not None and "setuptools<82" not in result.command
+    assert result.dependency_context is not None
+    packages = {package.name: package.version for package in result.dependency_context.resolved_packages}
+    assert packages["setuptools"] == "82.0.0"
+
+
+@pytest.mark.parametrize(
+    "imports",
+    ["import helper as Helper  # Helpers for Pool, Token\n", "from . import (\n    helper as Helper,\n)\n"],
+    ids=["comma-in-comment", "multiline"],
+)
+def test_real_legacy_pragma_split_interfaces_preserves_imports(tmp_path: Path, imports: str) -> None:
+    contract = tmp_path / "Main.vy"
+    (tmp_path / "helper.json").write_text("[]\n")
+    contract.write_text(
+        "# @version 0.2\n" + imports + "\ninterface Token:\n    def token() -> address: view\n\n"
+        "@external\ndef inspect_token(token: address) -> address:\n    return Token(token).token()\n"
+    )
+    args = [str(contract), "--write", "--split-interfaces", "--target-version", "0.4.3"]
+
+    assert main(args) == 0
+    written = contract.read_text()
+    assert written.startswith("#pragma version 0.4.3\n" + imports + "import Token\n")
+    assert "interface Token:" not in written
+    stub = tmp_path / "Token.vyi"
+    assert stub.read_text() == "@view\n@external\ndef token() -> address: ...\n"
+    assert main(args) == 0
+    assert contract.read_text() == written
+
+
+def test_real_legacy_pragma_cr_source_can_migrate_with_split_interfaces(tmp_path: Path) -> None:
+    contract = tmp_path / "Main.vy"
+    contract.write_bytes(
+        b"# @version 0.2\rinterface Token:\r    def token() -> address: view\r\r"
+        b"@external\rdef inspect_token(token: address) -> address:\r    return Token(token).token()\r"
+    )
+    args = [str(contract), "--write", "--split-interfaces", "--target-version", "0.4.3"]
+
+    assert main(args) == 0
+    assert contract.read_text() == (
+        "#pragma version 0.4.3\ninterface Token:\n    def token() -> address: view\n\n"
+        "@external\ndef inspect_token(token: address) -> address:\n    return staticcall Token(token).token()\n"
+    )
+    assert not (tmp_path / "Token.vyi").exists()

@@ -2,10 +2,13 @@ from __future__ import annotations
 
 from importlib.metadata import version
 
+import pytest
+
 from vyupgrade import __version__
 from vyupgrade.versions import (
     LEGACY_PRERELEASE_VERSIONS,
     MigrationContext,
+    SourcePragma,
     VyperVersion,
     compiler_versions_for_source_validation,
     compiler_version_for_spec,
@@ -94,6 +97,57 @@ def test_source_validation_compiler_uses_newest_target_bounded_version() -> None
         "0.5.0b1",
     )
     assert compiler_versions_for_source_validation("0.4.3", "0.5.0b2") == ("0.4.3",)
+
+
+@pytest.mark.parametrize(
+    ("pragma", "compilers"),
+    [
+        ("^0.2", ("0.2.16", "0.2.1", "0.5.0b2", "0.3.10")),
+        ("0.2", ("0.2.16", "0.2.1")),
+        ("~0.2", ("0.2.16", "0.2.1")),
+        ("0.2.x", ("0.2.16", "0.2.1")),
+        ("^0.3", ("0.3.10", "0.3.0", "0.5.0b2", "0.4.0")),
+        ("^ 0.3", ("0.3.10", "0.3.0", "0.5.0b2", "0.4.0")),
+        ("0.2.1 - 0.2.16", ("0.2.16", "0.2.1")),
+        ("0.3", ("0.3.9", "0.3.0")),
+        ("^0.4", ("0.5.0b2", "0.4.0")),
+        ("0.4", ("0.4.0",)),
+        ("^0.2.0", ("0.2.16", "0.2.1")),
+        ("0.2.16", ("0.2.16",)),
+        ("==0.2.16", ("0.2.16",)),
+        (">=0.2.0,<0.3.0", ("0.2.16", "0.2.1")),
+        (">=0.2.0", ("0.5.0b2", "0.2.1")),
+        (">=0.2.0 <0.4.0", ("0.3.9", "0.2.1")),
+    ],
+)
+def test_source_validation_uses_each_release_pragma_rules(
+    pragma: str, compilers: tuple[str, ...]
+) -> None:
+    assert compiler_versions_for_source_validation(pragma, "0.5.0b2") == compilers
+
+
+def test_malformed_npm_range_uses_source_pragma_fallback() -> None:
+    pragma = SourcePragma.parse("0.2.16 - audited")
+    assert not pragma.readable
+    assert pragma.versions == (VyperVersion("0.2.16"),)
+
+
+def test_legacy_pragmas_resolve_floor_and_exactness() -> None:
+    context = MigrationContext.from_specs("0.2", "0.4.3")
+    assert context.source_floor == VyperVersion("0.2.1")
+    assert context.source_can_migrate_to_target()
+    assert not context.source_pragma.is_exact
+    assert SourcePragma.parse("0.4").is_exact
+    assert SourcePragma.parse("==0.2.16").is_exact
+    assert SourcePragma.parse("~0.6").readable
+    assert MigrationContext.from_specs("~0.6", "0.4.3").source_spec_unsupported()
+
+
+def test_source_pragma_reading_does_not_change_target_resolution() -> None:
+    assert not known_versions_satisfying("0.2")
+    assert compiler_version_for_spec("0.2") is None
+    assert compiler_version_for_spec("^0.3") == "0.3.0"
+    assert compiler_versions_for_source_validation("^0.2", "0.3.9") == ("0.2.16", "0.2.1")
 
 
 def test_prerelease_targets_never_satisfy_bounded_stable_pragmas() -> None:

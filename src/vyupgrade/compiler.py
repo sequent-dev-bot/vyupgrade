@@ -22,6 +22,7 @@ from types import MappingProxyType
 from typing import cast
 from uuid import uuid4
 
+from packaging.markers import InvalidMarker, Marker, UndefinedComparison, UndefinedEnvironmentName
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
@@ -52,10 +53,10 @@ from .source import code_mask
 from .storage_layout import compare_storage_layouts, parse_storage_layout
 from .versions import (
     MigrationContext,
+    SourcePragma,
     VyperVersion,
     compiler_version_for_spec,
     infer_pragma,
-    known_versions_satisfying,
     legacy_prerelease_version,
     parse_version,
 )
@@ -420,8 +421,8 @@ def compile_source_file(path: Path, config: Config, source_version: str | None) 
     if path.suffix != ".vy":
         return CompileResult("skipped")
     with _source_compile_path(path, config) as (staged, compile_config, paths):
-        command, suppress_warnings = _prepare_command(
-            config.source_vyper, source_version or infer_pragma(staged.read_text()), config.source_python
+        command, suppress_warnings = _prepare_source_command(
+            staged, config, source_version
         )
         result = _run_compile_with_formats(
             command, staged, compile_config, SOURCE_FORMATS, (), suppress_warnings,
@@ -1230,8 +1231,8 @@ def compile_source_ast(path: Path, config: Config, source_version: str | None) -
     if path.suffix != ".vy":
         return CompileResult("skipped")
     with _source_compile_path(path, config) as (staged, compile_config, paths):
-        command, suppress_warnings = _prepare_command(
-            config.source_vyper, source_version or infer_pragma(staged.read_text()), config.source_python
+        command, suppress_warnings = _prepare_source_command(
+            staged, config, source_version
         )
         result: CompileResult | None = None
         formats = ("annotated_ast", "ast")
@@ -1741,6 +1742,16 @@ def _abi_input_types(entry: dict[str, object]) -> str:
     )
 
 
+def _prepare_source_command(
+    path: Path, config: Config, source_version: str | None
+) -> tuple[list[str], bool]:
+    spec = source_version or infer_pragma(path.read_text())
+    selected = SourcePragma.parse(spec).compiler_version
+    return _prepare_command(
+        config.source_vyper, str(selected) if selected is not None else None, config.source_python
+    )
+
+
 def _prepare_command(
     explicit: str | None, version: str | None, python: str | None
 ) -> tuple[list[str], bool]:
@@ -2110,7 +2121,7 @@ def _command_vyper_version(command: list[str]) -> str | None:
 def _compiler_coherence(source_spec: str | None) -> str:
     if source_spec is None:
         return ""
-    versions = [str(version) for version in known_versions_satisfying(source_spec)]
+    versions = [str(version) for version in SourcePragma.parse(source_spec).versions]
     return json.dumps(
         {"declaration": source_spec, "versions": versions},
         sort_keys=True,
@@ -2654,7 +2665,7 @@ def _compiler_authority(
         return "fixed-target"
     if source_spec is None:
         return "default"
-    return "source-exact" if parse_version(source_spec) is not None else "source-range"
+    return "source-exact" if SourcePragma.parse(source_spec).is_exact else "source-range"
 
 
 def _compiler_declarations(
@@ -2878,6 +2889,7 @@ def _declared_project_environment(
                 frozen=True,
                 marker_environment=marker_environment,
                 python_pin=python_pin,
+                modern_lock=project_compiler and _lock_selects_modern_vyper(context.lockfile, marker_environment),
             ),
             context,
         )
@@ -2917,6 +2929,42 @@ def _lock_matches_manifest(root: Path, *, timeout: float) -> bool:
     return process.returncode == 0
 
 
+def _lock_selects_modern_vyper(
+    lockfile: ContentIdentity | None, marker_environment: Mapping[str, str]
+) -> bool:
+    text = _recorded_text(lockfile)
+    if text is None:
+        return False
+    active: set[VyperVersion] = set()
+    try:
+        match tomllib.loads(text):
+            case {"package": list(packages)}:
+                pass
+            case _:
+                return False
+        for package in packages:
+            match package:
+                case {"name": str(name)} if _normalized_dependency_name(name) != "vyper":
+                    continue
+                case {"name": str(), "version": str(version)}:
+                    pass
+                case _:
+                    return False
+            match package:
+                case {"resolution-markers": list(markers)} if all(isinstance(marker, str) for marker in markers):
+                    if any(re.search(r"\b(?:extra|extras|dependency_groups)\b", marker) for marker in markers):
+                        return False
+                    conditions = tuple(map(Marker, markers))
+                    if conditions and not any(marker.evaluate(marker_environment) for marker in conditions):
+                        continue
+                case {"resolution-markers": _}:
+                    return False
+            active.add(Version(Version(version).public))
+    except (tomllib.TOMLDecodeError, InvalidMarker, InvalidVersion, UndefinedComparison, UndefinedEnvironmentName):
+        return False
+    return len(active) == 1 and min(active) >= Version("0.3.1")
+
+
 def _project_environment_command(
     command: list[str],
     root: Path,
@@ -2926,6 +2974,7 @@ def _project_environment_command(
     frozen: bool,
     marker_environment: Mapping[str, str],
     python_pin: str | None,
+    modern_lock: bool = False,
 ) -> list[str]:
     environment = [
         _uv_bin(),
@@ -2945,6 +2994,7 @@ def _project_environment_command(
         command[2:command_index],
         remove_vyper=project_compiler and project_declares_vyper,
         remove_python=_use_project_interpreter(command, pyproject, python_pin=python_pin),
+        remove_legacy_setuptools=modern_lock,
     )
     return [*environment, *options, *command[command_index:]]
 
@@ -3229,7 +3279,7 @@ def _mirror_project_entries(source: Path, target: Path) -> None:
 
 
 def _project_uv_options(
-    options: Sequence[str], *, remove_vyper: bool, remove_python: bool
+    options: Sequence[str], *, remove_vyper: bool, remove_python: bool, remove_legacy_setuptools: bool
 ) -> list[str]:
     kept: list[str] = []
     index = 0
@@ -3245,7 +3295,10 @@ def _project_uv_options(
             remove_vyper
             and option == "--with"
             and index + 1 < len(options)
-            and options[index + 1].startswith("vyper==")
+            and (
+                options[index + 1].startswith("vyper==")
+                or (remove_legacy_setuptools and options[index + 1] == PKG_RESOURCES_REQUIREMENT)
+            )
         ):
             index += 2
             continue

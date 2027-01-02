@@ -930,7 +930,7 @@ def _possible_per_function_lock_versions(context: RuleContext) -> tuple[VyperVer
 
     candidates = [known_versions_satisfying(spec) for spec in facts.project_compiler_specs]
     if source_spec:
-        candidates.append(known_versions_satisfying(source_spec))
+        candidates.append(context.migration.source_pragma.versions)
     return tuple(
         version for version in _PER_FUNCTION_LOCK_VERSIONS
         if version == compiler or all(version in admitted for admitted in candidates)

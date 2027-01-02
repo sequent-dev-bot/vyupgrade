@@ -13,6 +13,13 @@
 - Leave an expression for the target compiler to refuse when the width of a folded
   call in it isn't known, as in `n + as_wei_value(7, "wei")` with a `uint8` `n`
   and a constant beside it (`VY052`). The variable was widened before.
+- Choose source compilers using legacy npm and modern PEP 440 version rules.
+  Try the named minor line first for `^0.2` and `^0.3`. Use a successful
+  compile without storage layout when no compiler in its group passes with
+  complete artifacts.
+- Leave inline interfaces in place when splitting would lose a compiler
+  directive or produce an incomplete stub. Ignore commas in import comments
+  when determining whether the interface needs a generated import.
 
 ## 0.11.0 - 2026-11-18
 
