@@ -43,6 +43,38 @@ def _tree_sha256(root: Path) -> str:
     return digest.hexdigest()
 
 
+@pytest.mark.parametrize(
+    ("flags", "closure_flag"),
+    (
+        (("--ignore", "VYD027", "--write"), None),
+        (("--select", "VY001"), "--closure-output"),
+        (("--select", "VY001"), "--closure-archive"),
+    ),
+)
+def test_unsafe_width_blocks_output_even_when_diagnostic_is_hidden(
+    tmp_path: Path, flags: tuple[str, ...], closure_flag: str | None,
+) -> None:
+    contract = tmp_path / "Math.vy"
+    source = (
+        "# @version 0.3.9\n@external\n@pure\n"
+        "def f() -> int256: return convert(unsafe_add(127, len(method_id(\"foo()\"))), int256)\n"
+    )
+    contract.write_text(source)
+    report = tmp_path / "report.json"
+    output = tmp_path / ("out.vyz" if closure_flag == "--closure-archive" else "out")
+    arguments = [str(contract), "--report-json", str(report), *flags]
+    if closure_flag:
+        arguments.extend(("--include-dependencies", closure_flag, str(output)))
+
+    assert main(arguments) == 5
+
+    data = json.loads(report.read_text())
+    assert data["validation_decision"]["status"] == "blocked"
+    assert all(diagnostic["rule"] != "VYD027" for diagnostic in data["files"][0]["diagnostics"])
+    assert contract.read_text() == source
+    assert not output.exists()
+
+
 def test_real_legacy_source_error_uses_original_project_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -70,6 +70,11 @@ available, and ABI, method identifiers, and storage layout compare equal. This
 write decision is independent of diagnostic selection and rule version gating.
 Standalone `.vyi` inputs are target-compiled through a generated import harness.
 
+When migrating to Vyper 0.4 or newer, `VYD027` blocks writes and closure exports
+if legacy unsafe arithmetic uses operands whose value or inferred width could
+change. This includes some computed constant operands that migrated correctly
+before. Review the operands and specify their types before retrying.
+
 Compiler subprocesses run through the bundled `uv`. Files in a project use the
 nearest declared environment via `uv run --isolated --project`: the project's
 main dependencies plus each extra or dependency group that declares its Vyper

@@ -54,6 +54,30 @@ def _calldata(signature: str, args: tuple[int, ...]) -> str:
     )
 
 
+def test_unsafe_width_mismatch_inside_index_blocks_migration(tmp_path: Path) -> None:
+    source = """# @version 0.3.10
+O: constant(int128) = 1
+xs: uint256[256]
+
+@external
+@view
+def f() -> uint256:
+    return self.xs[unsafe_mul((O + O), 127)]
+"""
+    path = tmp_path / "entry.vy"
+    path.write_text(source)
+    config = Config(paths=(path,), target_version="0.4.3")
+    batch = engine.prepare_migrations([engine.bounded_migration_request(path, source, config)], config)
+
+    assert engine.validate_migrations(batch, config).status == "blocked"
+    assert batch.reports[0].source_compile == batch.reports[0].target_compile == "passed"
+    original = _deploy(path, source, "0.3.10")
+    with pytest.raises(TransactionFailed):
+        _call(original, "f()")
+    candidate = _deploy(path, batch.files[0].rewrite.source, "0.4.3")
+    assert _call(candidate, "f()") == 0
+
+
 def test_unitless_number_preserves_grouping_and_multiline_comments(tmp_path):
     source = """# @version 0.1.0b17
 @public

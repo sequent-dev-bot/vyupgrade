@@ -13,7 +13,7 @@ from vyupgrade.cli import _write_diff, main
 from vyupgrade.compiler import CompileResult
 from vyupgrade.engine import _add_validation_diagnostics, _evm_default_diagnostic
 from vyupgrade.models import Config, Diagnostic, FileReport
-from vyupgrade.validation import decide_file_validation
+from vyupgrade.validation import decide_file_validation, decide_run_validation
 
 
 VALIDATION_ARTIFACTS = {"abi": [], "method_identifiers": {}, "layout": {}}
@@ -1022,6 +1022,30 @@ def test_layout_waiver_requires_layout_omission_and_preserves_other_comparisons(
 
     assert decision.status == "blocked"
     assert [issue.code for issue in decision.blockers] == expected_blockers
+
+
+@pytest.mark.parametrize("as_dependency", [False, True])
+def test_unsafe_width_validation_survives_skipped_compilation(
+    tmp_path: Path, as_dependency: bool,
+) -> None:
+    contract = tmp_path / "math.vy"
+    consumer = tmp_path / "consumer.vy"
+    report = FileReport(
+        path=contract, unsafe_arithmetic_width=True,
+        validation_mode="consumer-roots" if as_dependency else "direct",
+        consumer_roots=(consumer,) if as_dependency else (),
+    )
+    reports = [report]
+    if as_dependency:
+        reports.append(FileReport(
+            path=consumer, source_compile="passed", target_compile="passed",
+            abi_equal=True, method_ids_equal=True, storage_layout_equal=True,
+        ))
+
+    decision = decide_run_validation(reports, Config(paths=(contract,)))
+
+    assert decision.status == report.validation_decision.status == "blocked"
+    assert not decision.write_allowed
 
 
 def test_optional_source_ast_unavailability_is_degraded_but_safe(

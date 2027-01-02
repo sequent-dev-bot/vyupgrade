@@ -1,6 +1,74 @@
 from __future__ import annotations
 
+import pytest
+
+from vyupgrade.models import CompilerFacts
 from vyupgrade.rules import apply_rules
+from vyupgrade.versions import VyperVersion
+
+
+@pytest.mark.parametrize(
+    ("source", "select", "ignore", "visible"),
+    [
+        ("def f() -> int256: return convert(unsafe_add(1 + 1, 1), int256)", (), (), True),
+        ("def f() -> bool: return \uff55nsafe_add(127, len(method_id(\"foo()\"))) > 0", ("VY001",), (), False),
+        ("def f(c: bool) -> int256:\n    return convert(unsafe_div(0 if c else -128, -1), int256)", (), ("VYD027",), False),
+    ],
+)
+def test_unsafe_arithmetic_width_is_checked_independently_of_display(
+    config, source: str, select: tuple[str, ...], ignore: tuple[str, ...], visible: bool,
+) -> None:
+    contract = f"# @version 0.3.9\n@external\n@pure\n{source}\n"
+    result = apply_rules(contract, config(select=frozenset(select), ignore=frozenset(ignore)))
+
+    assert result.unsafe_arithmetic_width
+    assert any(diagnostic.rule == "VYD027" for diagnostic in result.diagnostics) is visible
+
+
+@pytest.mark.parametrize(
+    ("declaration", "expression", "compiler", "expected"),
+    [
+        ("", "min_value(uint16), 1", None, True),
+        ("X: constant(uint256) = ~5 % 3\n", "X, 127", "0.3.6", True),
+        ("", "len(data), 127", "0.3.10", False),
+        ("", "127, 4", "0.3.9", False),
+        ("A: constant(uint256[2]) = [1, 2]\n", "A[0], A[1]", "0.3.10", False),
+    ],
+)
+def test_unsafe_width_keeps_only_successful_compiler_evidence(
+    config, declaration: str, expression: str, compiler: str | None, expected: bool,
+) -> None:
+    version = compiler or "0.3.6"
+    source = (
+        f"# @version {version}\n{declaration}@external\n@pure\n"
+        f"def f(data: Bytes[32]) -> int256:\n    return convert(unsafe_add({expression}), int256)\n"
+    )
+    facts = CompilerFacts(
+        resolved_compiler_version=VyperVersion(compiler or "0.4.3"),
+        compiler_version=VyperVersion(compiler) if compiler else None,
+    )
+
+    result = apply_rules(source, config(), compiler_facts=facts)
+
+    assert result.unsafe_arithmetic_width is expected
+
+
+def test_unsafe_width_checks_number_only_calls_inside_indexes(config) -> None:
+    source = """# @version 0.3.10
+O: constant(int128) = 1
+xs: uint256[256]
+
+@external
+@view
+def f() -> uint256:
+    return self.xs[unsafe_mul((O + O), 127)]
+"""
+    facts = CompilerFacts(compiler_version=VyperVersion("0.3.10"))
+
+    result = apply_rules(source, config(), compiler_facts=facts)
+
+    assert result.unsafe_arithmetic_width
+    assert any(diagnostic.rule == "VYD027" for diagnostic in result.diagnostics)
 
 
 def test_mixed_signedness_rewrite_ignores_docstrings(config) -> None:
@@ -962,7 +1030,7 @@ def f(pool: address, amount: uint256) -> uint256:
     ) in result.source
 
 
-def test_unsafe_mul_literal_casts_to_enclosing_signed_convert(config) -> None:
+def test_computed_unsafe_mul_operand_requires_width_review(config) -> None:
     source = """# @version 0.3.10
 @external
 def f() -> int256:
@@ -971,7 +1039,8 @@ def f() -> int256:
 
     result = apply_rules(source, config())
 
-    assert "return unsafe_mul(10**32, convert(3, int256))" in result.source
+    assert result.unsafe_arithmetic_width
+    assert "return convert(unsafe_mul(10**32, 3), int256)" in result.source
 
 
 def test_signed_outer_convert_preserves_unsigned_internal_call_arg(config) -> None:

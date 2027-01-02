@@ -20,6 +20,11 @@ class RuleChange:
     introduced: VyperVersion
     activation: Activation = "crossing"
 
+    def applies(self, context: MigrationContext) -> bool:
+        if self.activation in {"target_floor", "target_update"}:
+            return context.target_at_least(self.introduced)
+        return context.crosses(self.introduced)
+
 
 CodeChange = tuple[str, RuleChange]
 RuleRunner = Callable[["RuleContext"], tuple[str, list[Fix], list[Diagnostic]]]
@@ -36,11 +41,7 @@ def is_enabled(
     if rule in config.ignore:
         return False
     change = changes.get(rule)
-    if change is None:
-        return True
-    if change.activation in {"target_floor", "target_update"}:
-        return context.target_at_least(change.introduced)
-    return context.crosses(change.introduced)
+    return change is None or change.applies(context)
 
 
 @dataclass(frozen=True)
@@ -84,6 +85,7 @@ class Rule:
     name: str
     runner: RuleRunner | None = None
     changes: tuple[CodeChange, ...] = ()
+    validates_writes: bool = False
 
     def bind(self) -> RuleRunner | None:
         runner = self.runner
@@ -100,6 +102,8 @@ class Rule:
     def is_enabled(self, context: RuleContext) -> bool:
         if not self.changes:
             return True
+        if self.validates_writes:
+            return any(change.applies(context.migration) for _code, change in self.changes)
         return any(context.is_enabled(code) for code, _change in self.changes)
 
 

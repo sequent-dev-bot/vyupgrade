@@ -204,6 +204,7 @@ def prepare_migrations(
         )
         file_config = replace(config, source_version=source_version, source_ast=None)
         source_compiled = source_compile.status in {"passed", "degraded"}
+        resolved_compiler = parse_version(source_compile.resolved_compiler)
         dependency_context = source_compile.dependency_context
         lock_versions = (
             locked_vyper_versions(dependency_context.lockfile)
@@ -214,7 +215,8 @@ def prepare_migrations(
         )
         facts = CompilerFacts.from_artifacts(
             source_compile.artifacts if source_compiled else None,
-            resolved_compiler_version=parse_version(source_compile.resolved_compiler),
+            resolved_compiler_version=resolved_compiler,
+            compiler_version=resolved_compiler if source_compiled else None,
             compiler_authority=source_compile.compiler_authority if source_compiled else None,
             project_compiler_specs=project_compiler_specs(source_compile) if source_compiled else (),
             locked_compiler_versions=lock_versions,
@@ -252,6 +254,7 @@ def prepare_migrations(
             # Keeping these lists independent preserves rule-only consumers such
             # as the corpus result's `diagnostics` field.
             diagnostics=list(rewrite.diagnostics),
+            unsafe_arithmetic_width=rewrite.unsafe_arithmetic_width,
             source_version=source_version,
             source_compiler=None if contextual_validation else source_compiler,
             source_compile="skipped" if contextual_validation else source_compile.status,

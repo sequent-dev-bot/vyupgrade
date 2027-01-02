@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Block writes and closure exports for legacy unsafe arithmetic with uncertain
+  operand values or widths (`VYD027`). Diagnostic selection only changes display.
 - Cast a constant to the type of the variable beside it, never the variable
   (`VY052`). `1 <= (n * WIDE)` with a `uint8` `n` became
   `1 <= (convert(n, uint256) * WIDE)`, which dropped an overflow revert. It is now

@@ -96,8 +96,12 @@ def apply_rules(
         diagnostics.extend(rule_diagnostics)
 
     fixes = [fix for fix in fixes if rule_context.is_enabled(fix.rule)]
-    diagnostics = [diag for diag in diagnostics if rule_context.is_enabled(diag.rule)]
-    return RewriteResult(bom + current, fixes, diagnostics)
+    return RewriteResult(
+        bom + current,
+        fixes,
+        [diag for diag in diagnostics if rule_context.is_enabled(diag.rule)],
+        unsafe_arithmetic_width=any(diag.rule == "VYD027" for diag in diagnostics),
+    )
 
 
 def _runnable_rules() -> Iterator[RuleRunner]:

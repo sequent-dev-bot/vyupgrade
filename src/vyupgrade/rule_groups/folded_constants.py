@@ -8,10 +8,11 @@ import tokenize
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from functools import cached_property
+from unicodedata import normalize
 
 from ..analysis import SourceFacts, infer_expr_type, normalize_type
-from ..constant_evaluation import folded_value
-from ..models import Fix
+from ..constant_evaluation import folded_value, integer_constant_values
+from ..models import Diagnostic, Fix
 from ..rule_registry import RuleContext
 from ..source import (
     TextEdit,
@@ -28,6 +29,7 @@ from .numeric_types import (
 )
 
 _TYPE_LIMITS = frozenset({"max_value", "min_value"})
+_UNSAFE_ARITHMETIC = frozenset({"unsafe_add", "unsafe_sub", "unsafe_mul", "unsafe_div"})
 # Their arguments and result have one type.
 _SAME_TYPE_BUILTINS = frozenset(
     {
@@ -148,7 +150,8 @@ class Constants:
 
     @classmethod
     def of(
-        cls, rule_context: RuleContext, values: dict[str, int], version: VyperVersion | None
+        cls, rule_context: RuleContext, values: dict[str, int], version: VyperVersion | None,
+        *, keep_early_integer_literals: bool = False,
     ) -> Constants:
         names = frozenset(
             name for name, kind in rule_context.facts.global_vars.items() if "constant" in kind
@@ -159,7 +162,7 @@ class Constants:
         def keeps(node: ast.expr) -> bool:
             match node:
                 case ast.Name(id=name):
-                    return name in declared and declared[name].keeps_type
+                    return constants.keeps_types and name in declared and declared[name].keeps_type
                 case ast.Call(func=ast.Name(id=name)):
                     return name in _TYPE_LIMITS and constants.limits_keep_type
             return constants.keeps_types
@@ -174,7 +177,15 @@ class Constants:
                 value = constants.value(node)
             if value is not None and not integer_value_fits_type(value, type_name):
                 value = None
-            declared[name] = DeclaredConstant(type_name, value, value is not None and keeps(node))
+            keeps_literal_type = (
+                keep_early_integer_literals
+                and version is not None and version >= VyperVersion("0.3.2")
+                and name in names
+                and isinstance(node, ast.Constant) and type(node.value) is int
+            )
+            declared[name] = DeclaredConstant(
+                type_name, value, value is not None and (keeps(node) or keeps_literal_type)
+            )
             if value is not None:
                 constants.values[name] = value
 
@@ -352,19 +363,106 @@ class _WithElements(ast.NodeTransformer):
         return node
 
 
+def unsafe_width_diagnostics(rule_context: RuleContext) -> list[Diagnostic]:
+    lines = _unsafe_width_lines(rule_context, original=False)
+    if (original := rule_context.original_source) is not None and original != rule_context.source:
+        lines.update(_unsafe_width_lines(rule_context.with_source(original), original=True))
+    return [
+        Diagnostic(
+            "VYD027", line,
+            "unsafe arithmetic can wrap at a different width in the target compiler",
+            "error",
+        )
+        for line in sorted(lines)
+    ]
+
+
+def _unsafe_width_lines(rule_context: RuleContext, *, original: bool) -> set[int]:
+    if "unsafe_" not in normalize("NFKC", rule_context.source):
+        return set()
+    compiled = rule_context.compiler_facts.compiler_version
+    allow_literal_pair = (
+        compiled is not None and VyperVersion("0.3.4") <= compiled
+        and rule_context.migration.target_version <= VyperVersion("0.5.0b3")
+    )
+    constants = Constants.of(
+        rule_context, integer_constant_values(rule_context.source, rule_context.compiler_facts.ast),
+        compiled or rule_context.migration.source_floor,
+        keep_early_integer_literals=True,
+    )
+    lines: set[int] = set()
+    for statement in _statements(rule_context, top_level=False):
+        tree = _WithElements(constants).visit(statement.tree)
+        index_calls = {
+            node for subscript in ast.walk(tree) if isinstance(subscript, ast.Subscript)
+            for node in ast.walk(subscript.slice) if isinstance(node, ast.Call)
+        } if original else set()
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            if node.func.id not in _UNSAFE_ARITHMETIC or len(node.args) != 2:
+                continue
+            # Index casts can hide a number-only group. Other groups may use the
+            # folded-operand rewrite, but an operand whose value changes is still unsafe.
+            if original and node not in index_calls:
+                if any(map(constants.may_change, node.args)):
+                    lines.add(line_number(statement.source, statement.span(node)[0]))
+                continue
+            if _unstable_operands(node, statement, constants, allow_literal_pair=allow_literal_pair):
+                lines.add(line_number(statement.source, statement.span(node)[0]))
+    return lines
+
+
+def _unstable_operands(
+    call: ast.Call, statement: Statement, constants: Constants, *, allow_literal_pair: bool,
+) -> bool:
+    if any(map(constants.may_change, call.args)):
+        return True
+    group = next(_groups(call, constants))
+    if not all(map(constants.may_be_folded, group.operands)):
+        return False
+
+    def plain_literal(operand: ast.expr) -> bool:
+        return re.fullmatch(r"-?\s*[0-9][0-9_]*", statement.source_of(operand)) is not None
+
+    if allow_literal_pair and all(map(plain_literal, call.args)):
+        return False
+    left, right = call.args
+    for typed, other in ((left, right), (right, left)):
+        if not (kind := constants.kept_type(typed)):
+            continue
+        if constants.kept_type(other) == kind:
+            return False
+        if (
+            plain_literal(other)
+            and (value := constants.value(other)) is not None
+            and integer_value_fits_type(value, kind)
+        ):
+            return False
+    return True
+
+
+@dataclass
+class FoldedEdits:
+    edits: list[TextEdit]
+    fixes: list[Fix]
+    confirmed: set[TextEdit]
+
+
 def correct_folded_operands(
     rule_context: RuleContext, values: dict[str, int], edits: list[TextEdit], fixes: list[Fix]
-) -> tuple[list[TextEdit], list[Fix]]:
+) -> FoldedEdits:
     """Cast the constants in each group of operands as the source compiler typed their number.
 
     It gave the number the type of the variables beside it, so those are never cast.
     """
-    version = rule_context.compiler_facts.resolved_compiler_version or rule_context.migration.source_floor
+    version = rule_context.compiler_facts.compiler_version or rule_context.migration.source_floor
     if version is not None and version >= VyperVersion("0.4.0"):
-        return edits, fixes
+        return FoldedEdits(edits, fixes, set())
     constants = Constants.of(rule_context, values, version)
     proposed = dict(zip(edits, fixes, strict=True))
     kept = dict(proposed)
+    confirmed: set[TextEdit] = set()
     for parsed in _statements(rule_context, top_level=False):
         statement = replace(parsed, tree=_WithElements(constants).visit(parsed.tree))
         types = _Types(constants, statement, rule_context.facts)
@@ -384,7 +482,8 @@ def correct_folded_operands(
                     kept.pop(edit, None)
                 for group_casts in casts:
                     kept.update(group_casts or {})
-    return list(kept), list(kept.values())
+                    confirmed.update(group_casts or {})
+    return FoldedEdits(list(kept), list(kept.values()), confirmed.intersection(kept))
 
 
 @dataclass(frozen=True)
@@ -643,7 +742,9 @@ def _statements(rule_context: RuleContext, *, top_level: bool) -> Iterator[State
     """Yield the statements that Python can parse, at the top level or in functions."""
     source, offsets = lone_cr_as_lf(rule_context.source), rule_context.line_offsets
     for tokens in logical_statement_tokens(source):
-        if top_level != (tokens[0].start[1] == 0):
+        first = tokens[0]
+        inline_function = first.string == "def" and tokens[-1].string != ":"
+        if top_level != (first.start[1] == 0 and not inline_function):
             continue
         if any(t.type == tokenize.NUMBER and len(t.string) > _MAX_DIGITS for t in tokens):
             continue

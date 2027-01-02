@@ -671,3 +671,6 @@ modern Python interpreter.
   target.
 - `VYD018`: source version matches no compiler supported by this `vyupgrade`
   release.
+- `VYD027`: a legacy `unsafe_add`, `unsafe_sub`, `unsafe_mul`, or `unsafe_div`
+  may wrap at a different width after migration. Review the operand types and
+  choose an explicit width before writing or exporting the migrated source.
