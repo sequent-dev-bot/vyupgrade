@@ -87,6 +87,7 @@ shift, and numeric conversion rules use the same lookup. A rule can consult
 | Source compiler | Evidence | Use |
 | --- | --- | --- |
 | Managed Vyper 0.3.10 | Folded, type-checked call sites joined to the original syntax tree by node ID, span and method | Call mode, discarded return type, and the distinction between native array members and external methods |
+| Managed Vyper below 0.4.0 | The type of each loop counter and the value of each constant `range` argument, matched to the current loops by function, counter and order | Counter annotations, the bounds written for them, and casts of the operands beside a counter |
 | Managed Vyper 0.4.3 | Annotated syntax trees for the compiled roots and imported modules, matched to the captured files by overlay path and source digest | Exceeded interface return bounds and call sites in the captured closure |
 | Vyper 0.5.0a3 and 0.5.0b1 | Public annotated syntax tree, including imported Vyper declarations | Ordered field names for a positional custom error when targeting 0.5.0b2 or later |
 | Other source versions, explicit 0.3.10 executables, or missing optional evidence | Current-source bindings and existing migration rules | Local rewrites and diagnostics for unresolved cases |

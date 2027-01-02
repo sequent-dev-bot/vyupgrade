@@ -1,5 +1,6 @@
 """Execute the actual source and migrated bytecode in independent local EVMs."""
 import itertools
+import json
 from pathlib import Path
 
 import pytest
@@ -8,6 +9,7 @@ from eth_tester.exceptions import TransactionFailed
 from eth_utils import keccak
 
 from vyupgrade import compiler, engine
+from vyupgrade.cli import main
 from vyupgrade.models import Config
 from vyupgrade.rules import apply_rules
 
@@ -639,3 +641,314 @@ def ping():
     migrated = _deploy(path, result.source, "0.5.0b2")
     assert _call(original, "probe()") == 0
     assert _call(migrated, "probe()") == 0
+
+
+def test_loop_counters_keep_the_source_compiler_types(tmp_path):
+    deployments = _migration_pair(
+        tmp_path,
+        """# @version 0.2.16
+N: constant(int128) = 4
+
+@external
+def scaled(x: int128) -> int128:
+    for i in range(1, N):
+        if convert(i, int128) == x:
+            return convert(i * 8, int128)
+    return 0
+
+@external
+def checked_unsigned() -> int128:
+    for i in range(N):
+        return convert(i - 8, int128)
+    return 0
+
+@external
+def wide_signed() -> int256:
+    x: int256 = 0
+    for i in range(N):
+        x = i - 8
+        return x
+    return 0
+
+@external
+def two_types() -> int128:
+    total: int128 = 0
+    for i in range(N):
+        total += convert(i * 10, int128)
+    for i in range(N):
+        total += i - 2
+    return total
+
+@external
+def divided_bound() -> int128:
+    total: int128 = 0
+    for i in range(N / 2):
+        total += convert(i + 5, int128)
+    return total
+
+@external
+def last_index() -> uint256:
+    for i in range(N):
+        if i + 1 == N:
+            return i
+    return 0
+""",
+    )
+    for signature, arguments, expected in [
+        ("scaled(int128)", (3,), 24),
+        ("scaled(int128)", (4,), 0),
+        ("checked_unsigned()", (), "revert"),
+        ("wide_signed()", (), 2**256 - 8),
+        ("two_types()", (), 58),
+        ("divided_bound()", (), 11),
+        ("last_index()", (), 3),
+    ]:
+        assert [_outcome(d, signature, *arguments) for d in deployments] == [expected] * 2
+
+
+def test_narrow_loop_counter_keeps_the_source_compiler_type(tmp_path):
+    deployments = _migration_pair(
+        tmp_path,
+        """# @version 0.3.1
+N: constant(int128) = 4
+
+@external
+def f(x: uint8) -> uint8:
+    total: uint8 = x
+    for i in range(N):
+        total += i
+    return total
+""",
+    )
+    assert [_outcome(d, "f(uint8)", 249) for d in deployments] == [255] * 2
+    assert [_outcome(d, "f(uint8)", 250) for d in deployments] == ["revert"] * 2
+
+
+def test_folded_range_bounds_take_the_counter_type(tmp_path):
+    deployments = _migration_pair(
+        tmp_path,
+        """# @version 0.3.10
+N: constant(uint256) = 2
+
+@external
+def signed_length() -> int128:
+    total: int128 = 0
+    for i in range(len(b"abcd")):
+        total += i
+    return total
+
+@external
+def narrow_shift() -> uint8:
+    total: uint8 = 0
+    for i in range(shift(1, N)):
+        total += i
+    return total
+
+@external
+def unsigned_abs() -> uint256:
+    total: uint256 = 0
+    for i in range(1, abs(-4)):
+        total += i
+    return total
+
+@external
+def constant_start() -> uint256:
+    total: uint256 = 0
+    for i in range(N / 2, N / 2 + 3):
+        total += i
+    return total
+
+@external
+def negative_step() -> uint256:
+    total: uint256 = 0
+    for i in range(N - 5 + 7):
+        total += i
+    return total
+""",
+    )
+    for signature in (
+        "signed_length()",
+        "narrow_shift()",
+        "unsigned_abs()",
+        "constant_start()",
+        "negative_step()",
+    ):
+        assert [_outcome(d, signature) for d in deployments] == [6] * 2
+
+
+def test_loop_operands_keep_the_counter_type(tmp_path):
+    deployments = _migration_pair(
+        tmp_path,
+        """# @version 0.3.1
+N: constant(uint256) = 2
+M: constant(uint256) = 4
+K: constant(int128) = 7
+
+@external
+def M() -> uint256:
+    return M
+
+@external
+def folded_builtin() -> int128:
+    for i in range(M):
+        if i == max(N, 3):
+            return i
+    return 9
+
+@external
+def converted_counter() -> int128:
+    for i in range(-2, 3):
+        if convert(i, uint256) == K - 6:
+            return i
+    return 9
+
+@external
+def one_line_loop() -> int128:
+    xs: int128[5] = [5, 6, 7, 8, 9]
+    total: int128 = 0
+    for i in range(-2, 3): total += i + xs[i + 2]
+    return total
+
+@external
+def signed_sum() -> int128:
+    for i in range(-2, 3):
+        if i + 1 == N:
+            return i
+    return 9
+
+@external
+def negative_constant() -> int128:
+    for i in range(-2, 3):
+        if i == N - 3:
+            return i
+    return 9
+
+@external
+def negative_start_index() -> int128:
+    xs: int128[5] = [5, 6, 7, 8, 9]
+    total: int128 = 0
+    for i in range(-2, 3):
+        total = total * 10 + xs[i + 2]
+    return total
+
+@external
+def narrow_overflow() -> uint8:
+    for i in range(3):
+        x: uint8 = i
+        if i + 255 != 255:
+            return x
+    return 9
+""",
+    )
+    for signature, expected in [
+        ("folded_builtin()", 3),
+        ("converted_counter()", "revert"),
+        ("one_line_loop()", 35),
+        ("signed_sum()", 1),
+        ("negative_constant()", 2**256 - 1),
+        ("negative_start_index()", 56789),
+        ("narrow_overflow()", "revert"),
+    ]:
+        assert [_outcome(d, signature) for d in deployments] == [expected] * 2
+
+
+def test_array_indexes_keep_the_counter_type(tmp_path):
+    deployments = _migration_pair(
+        tmp_path,
+        """# @version 0.3.10
+N: constant(int128) = 3
+
+@external
+def minus_constant(xs: int128[8]) -> int128:
+    total: int128 = 0
+    for i in range(5):
+        total = total * 10 + xs[i - N + 3]
+    return total
+
+@external
+def from_constant(xs: int128[8]) -> int128:
+    total: int128 = 0
+    for i in range(5):
+        total = total * 10 + xs[N - i + 4]
+    return total
+
+@external
+def below_zero(xs: int128[8]) -> int128:
+    total: int128 = 0
+    for i in range(N):
+        total = total * 10 + xs[i - 1 + 1]
+    return total
+""",
+    )
+    for signature, expected in [
+        ("minus_constant(int128[8])", 12345),
+        ("from_constant(int128[8])", 87654),
+        ("below_zero(int128[8])", 123),
+    ]:
+        assert [_outcome(d, signature, *range(1, 9)) for d in deployments] == [expected] * 2
+
+
+def test_narrow_storage_beside_a_counter_keeps_its_overflow_revert(tmp_path):
+    deployments = _migration_pair(
+        tmp_path,
+        """# @version 0.3.1
+N: constant(int128) = 4
+Q: constant(uint8) = max(1, 2)
+s: uint8
+
+@external
+def f(start: uint8) -> uint8:
+    self.s = start
+    for i in range(N):
+        if i < 3: self.s -= Q
+    return self.s
+""",
+    )
+    assert [_outcome(d, "f(uint8)", 7) for d in deployments] == [1] * 2
+    assert [_outcome(d, "f(uint8)", 5) for d in deployments] == ["revert"] * 2
+
+
+def _negative_start_source(version: str, counter: str = "int128") -> str:
+    return f"""# @version {version}
+N: constant(int128) = 4
+
+@external
+def direct(x: {counter}) -> uint256:
+    total: uint256 = 0
+    for j in range(x, x + 3):
+        total += 1
+    return total
+
+@external
+def nested() -> int128:
+    total: int128 = 0
+    for i in range(N):
+        for j in range(i, i + 3):
+            total += j
+    return total
+"""
+
+
+@pytest.mark.parametrize(
+    ("version", "counter", "outcome"), [("0.3.7", "int128", 3), ("0.3.10", "uint256", "revert")]
+)
+def test_runtime_range_starts_keep_their_outcome(tmp_path, version, counter, outcome):
+    deployments = _migration_pair(tmp_path, _negative_start_source(version, counter))
+    signature = f"direct({counter})"
+    assert [_outcome(d, signature, -2) for d in deployments] == [outcome] * 2
+    assert [_outcome(d, signature, 5) for d in deployments] == [3] * 2
+    assert [_outcome(d, "nested()") for d in deployments] == [30] * 2
+
+
+def test_negative_range_start_that_reverted_blocks_the_write(tmp_path):
+    path = tmp_path / "loop.vy"
+    source = _negative_start_source("0.3.10")
+    path.write_text(source)
+    original = _deploy(path, source, "0.3.10")
+    assert [_outcome(original, "direct(int128)", x) for x in (-2, 5)] == ["revert", 3]
+
+    report = tmp_path / "report.json"
+    assert main([str(path), "--target-version", "0.5.0b3", "--write", "--report-json", str(report)])
+    assert path.read_text() == source
+    [file] = json.loads(report.read_text())["files"]
+    assert [d["line"] for d in file["diagnostics"] if d["rule"] == "VYD011"] == [7]

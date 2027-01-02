@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import re
 import tokenize
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 
@@ -22,6 +22,7 @@ from ..source import (
     lone_cr_as_lf,
 )
 from ..versions import VyperVersion
+from .compiler_loops import TypedCounters
 from .numeric_types import (
     integer_value_fits_type,
     is_signed_integer_type,
@@ -147,9 +148,8 @@ class Constants:
         return self.version is not None and self.version >= VyperVersion("0.3.8")
 
     @classmethod
-    def of(
-        cls, rule_context: RuleContext, values: dict[str, int], version: VyperVersion | None
-    ) -> Constants:
+    def of(cls, rule_context: RuleContext, values: dict[str, int]) -> Constants:
+        version = rule_context.compiler_facts.version or rule_context.migration.source_floor
         names = frozenset(
             name for name, kind in rule_context.facts.global_vars.items() if "constant" in kind
         )
@@ -208,10 +208,13 @@ class Constants:
     def value(self, node: ast.expr) -> int | None:
         return folded_value(node, self.values, signed_invert=not self.limits_keep_type)
 
-    def may_change(self, expression: ast.expr) -> bool:
-        """Return whether the target may read an index or a constant in it as another number."""
+    def may_change(self, expression: ast.expr, *, indexes: bool = True) -> bool:
+        """Return whether the target may read an index or a constant in it as another number.
+
+        An index whose operands are typed as a group gets the source compiler's number.
+        """
         return any(
-            self.may_change_as_index(node.slice)
+            indexes and self.may_change_as_index(node.slice)
             if isinstance(node, ast.Subscript)
             else isinstance(node, ast.Name) and node.id.partition("[")[0] in self.changing
             for node in ast.walk(expression)
@@ -290,6 +293,12 @@ class Constants:
             replacement = f"convert({statement.source_of(step)}, {target})"
             yield TextEdit(*statement.span(step), replacement)
 
+    def is_valid_as(self, expression: str, type_name: str) -> bool:
+        """Return whether the target computes a constant expression in this type alone."""
+        node = ast.parse(f"({expression}\n)", mode="eval").body
+        types = {name for step in ast.walk(node) if (name := self.type_of(step))}
+        return types <= {type_name} and self._is_valid_in(node, type_name)
+
     def _is_valid_in(self, node: ast.expr, type_name: str) -> bool:
         """Return whether the target can evaluate every step in one type."""
         match node:
@@ -353,31 +362,39 @@ class _WithElements(ast.NodeTransformer):
 
 
 def correct_folded_operands(
-    rule_context: RuleContext, values: dict[str, int], edits: list[TextEdit], fixes: list[Fix]
+    rule_context: RuleContext,
+    values: dict[str, int],
+    edits: list[TextEdit],
+    fixes: list[Fix],
+    counters: TypedCounters,
 ) -> tuple[list[TextEdit], list[Fix]]:
     """Cast the constants in each group of operands as the source compiler typed their number.
 
     It gave the number the type of the variables beside it, so those are never cast.
     """
-    version = rule_context.compiler_facts.version or rule_context.migration.source_floor
-    if version is not None and version >= VyperVersion("0.4.0"):
+    constants = Constants.of(rule_context, values)
+    if constants.version is not None and constants.version >= VyperVersion("0.4.0"):
         return edits, fixes
-    constants = Constants.of(rule_context, values, version)
     proposed = dict(zip(edits, fixes, strict=True))
     kept = dict(proposed)
-    for parsed in _statements(rule_context, top_level=False):
+    for parsed in _statements(
+        rule_context, top_level=False, annotations=counters.annotations
+    ):
         statement = replace(parsed, tree=_WithElements(constants).visit(parsed.tree))
-        types = _Types(constants, statement, rule_context.facts)
+        types = _Types(constants, statement, rule_context.facts, counters)
         for expression in _expressions(statement.tree):
             decisions = [
                 (replaced, [_casts(group, types, replaced) for group in groups])
                 for groups, replaced in _decisions(expression, types, proposed)
             ]
             # A correct cast could make the target accept what isn't settled beside it.
-            if any(None in casts or (any(casts) and not replaced) for replaced, casts in decisions):
+            if any(
+                None in casts or (any(casts) and not replaced and not types.has_counter)
+                for replaced, casts in decisions
+            ):
                 continue
             # So could one beside an index that the target reads as another number.
-            if decisions and constants.may_change(expression):
+            if decisions and constants.may_change(expression, indexes=not types.has_counter):
                 continue
             for replaced, casts in decisions:
                 for edit in replaced:
@@ -394,10 +411,16 @@ class _Types:
     constants: Constants
     statement: Statement
     facts: SourceFacts
+    counters: TypedCounters
 
     @cached_property
     def line(self) -> int:
         return line_number(self.statement.source, self.statement.start)
+
+    @cached_property
+    def has_counter(self) -> bool:
+        start = self.statement.start
+        return self.counters.in_span(start, start + len(self.statement.text))
 
     def of_variable(self, node: ast.expr) -> str | None:
         """Return the type of an operand that isn't folded, if it is known."""
@@ -444,11 +467,11 @@ def _decisions(
     near = [
         edit for edit in proposed if start <= edit.start and edit.end <= start + len(statement.text)
     ]
-    if not near:
+    if not near and not types.has_counter:
         return
     undecided = [
         (group, {edit for edit in near if _concerns(edit, group, types)})
-        for group in _groups(expression, constants)
+        for group in _groups(expression, constants, indexes=types.has_counter)
     ]
     while undecided:
         group, edits = undecided.pop()
@@ -457,7 +480,9 @@ def _decisions(
             undecided = [pair for pair in undecided if pair not in shared]
             groups += [other for other, _ in shared]
             edits = edits.union(*(others for _, others in shared))
-        if not any(_holds_declared_constant(group, constants) for group in groups):
+        if not types.has_counter and not any(
+            _holds_declared_constant(group, constants) for group in groups
+        ):
             edits = set()
         yield groups, {edit: proposed[edit] for edit in proposed if edit in edits}
 
@@ -477,7 +502,14 @@ def _concerns(edit: TextEdit, group: OperandGroup, types: _Types) -> bool:
     start, end = statement.span(group.root)
     return (edit.start <= start and end <= edit.end) or any(
         (edit.start, edit.end) == (left, right)
-        or (left <= edit.start and edit.end <= right and types.constants.may_be_folded(operand))
+        or (
+            left <= edit.start
+            and edit.end <= right
+            and (
+                types.constants.may_be_folded(operand)
+                or (types.has_counter and isinstance(operand, ast.Attribute))
+            )
+        )
         for operand in group.operands
         for left, right in [statement.span(operand)]
     )
@@ -580,8 +612,13 @@ def _computes_numbers_alone(node: ast.AST, constants: Constants) -> bool:
     return False
 
 
-def _groups(expression: ast.expr, constants: Constants) -> Iterator[OperandGroup]:
-    """Yield the groups of an expression, without those in an index, which has rules of its own."""
+def _groups(
+    expression: ast.expr, constants: Constants, *, indexes: bool = False
+) -> Iterator[OperandGroup]:
+    """Yield the groups of an expression.
+
+    An index has rules of its own, unless the source compiler typed a counter in the statement.
+    """
     roots: list[ast.AST] = [expression]
     while roots:
         root = roots.pop()
@@ -603,7 +640,7 @@ def _groups(expression: ast.expr, constants: Constants) -> Iterator[OperandGroup
                 roots.extend(
                     child
                     for name, value in ast.iter_fields(node)
-                    if not (isinstance(node, ast.Subscript) and name == "slice")
+                    if indexes or not (isinstance(node, ast.Subscript) and name == "slice")
                     for child in (value if isinstance(value, list) else [value])
                     if isinstance(child, ast.expr | ast.keyword)
                     and child not in shared
@@ -639,8 +676,16 @@ def _operands_of_one_type(node: ast.expr) -> list[ast.expr]:
     return [operand for operand in operands if not isinstance(operand, ast.Compare)]
 
 
-def _statements(rule_context: RuleContext, *, top_level: bool) -> Iterator[Statement]:
-    """Yield the statements that Python can parse, at the top level or in functions."""
+def _statements(
+    rule_context: RuleContext,
+    *,
+    top_level: bool,
+    annotations: Sequence[tuple[int, int]] = (),
+) -> Iterator[Statement]:
+    """Yield the statements that Python can parse, at the top level or in functions.
+
+    It reads the annotations of counters as blanks, which Python has no syntax for.
+    """
     source, offsets = lone_cr_as_lf(rule_context.source), rule_context.line_offsets
     for tokens in logical_statement_tokens(source):
         if top_level != (tokens[0].start[1] == 0):
@@ -655,6 +700,9 @@ def _statements(rule_context: RuleContext, *, top_level: bool) -> Iterator[State
             if word:
                 position = offsets[token.start[0] - 1] + token.start[1] - start
                 python[position : position + len(word)] = word
+        for left, right in annotations:
+            if start <= left and right <= start + len(python):
+                python[left - start : right - start] = " " * (right - left)
         text = "".join(python) + ("\n    pass" if tokens[-1].string == ":" else "")
         try:
             tree = ast.parse(text)

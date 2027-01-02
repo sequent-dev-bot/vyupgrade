@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import re
 from dataclasses import dataclass
 
@@ -26,6 +27,9 @@ from ..source import (
     split_top_level_args,
     span_is_code,
 )
+from ..versions import VyperVersion, known_versions_satisfying
+from .compiler_loops import Loop, source_loops, token_span, typed_range_loops
+from .folded_constants import Constants
 from .numeric_types import (
     is_signed_integer_type as _is_signed_integer_type,
     is_unsigned_integer_type as _is_unsigned_integer_type,
@@ -36,6 +40,138 @@ from .numeric_types import (
 class _FlagMemberList:
     type_name: str
     replacement: str
+
+
+def _unchecked_range_starts(
+    rule_context: RuleContext,
+) -> tuple[str, list[Fix], list[Diagnostic]]:
+    return (
+        rule_context.source,
+        [],
+        [
+            Diagnostic(
+                "VYD011",
+                loop.counter.start[0],
+                "range(start, stop) reverts on a negative start in Vyper 0.3.8 to 0.3.10, but not"
+                " in the target; add the check, the counter's type and bound=... manually",
+            )
+            for loop in _loops_losing_a_start_check(rule_context)
+        ],
+    )
+
+
+def _loops_losing_a_start_check(rule_context: RuleContext) -> list[Loop]:
+    """Return the loops that revert on a negative start, which the target would run."""
+    if rule_context.config.aggressive or not _may_check_range_starts(rule_context):
+        return []
+    loops = source_loops(rule_context)
+    candidates = [loop for loop in loops if len(loop.arguments) == 2 and not loop.is_annotated]
+    if not candidates:
+        return []
+    source = rule_context.source
+    constants = Constants.of(
+        rule_context, integer_constant_values(source, rule_context.compiler_facts.ast)
+    )
+
+    def start_of(loop: Loop) -> ast.expr:
+        start, end = loop.arguments[0]
+        return ast.parse(f"({source[start:end]}\n)", mode="eval").body
+
+    def is_unsigned(loop: Loop) -> bool:
+        return loop.evidence is not None and _is_unsigned_integer_type(loop.evidence.type or "")
+
+    def is_never_negative(node: ast.expr, loop: Loop) -> bool:
+        value = constants.value(node)
+        if value is not None:
+            return value >= 0
+        match node:
+            case ast.BinOp(left=left, op=ast.Add() | ast.Mult(), right=right):
+                return is_never_negative(left, loop) and is_never_negative(right, loop)
+            case ast.Name(id=name):
+                for outer in loops:
+                    if (
+                        outer.counter.string == name
+                        and outer.body_start <= loop.start < outer.body_end
+                        and outer.arguments
+                    ):
+                        return (
+                            len(outer.arguments) == 1
+                            or is_unsigned(outer)
+                            or is_never_negative(start_of(outer), outer)
+                        )
+            case ast.BinOp() | ast.UnaryOp():
+                return False
+        line_vars = rule_context.facts.vars_at_line(loop.counter.start[0])
+        inferred = infer_expr_type(ast.unparse(node), line_vars, rule_context.facts)
+        return _is_unsigned_integer_type(normalize_type(inferred or ""))
+
+    return [
+        loop
+        for loop in candidates
+        if not is_unsigned(loop)
+        and not constants.may_be_folded(start := start_of(loop))
+        and not is_never_negative(start, loop)
+    ]
+
+
+def _may_check_range_starts(rule_context: RuleContext) -> bool:
+    version = rule_context.compiler_facts.version
+    spec = rule_context.migration.source_spec
+    versions = (version,) if version else known_versions_satisfying(spec)
+    return not (version or spec) or any(
+        VyperVersion("0.3.8") <= version <= VyperVersion("0.3.10") for version in versions
+    )
+
+
+def _compiler_typed_range_loops(
+    rule_context: RuleContext,
+) -> tuple[str, list[Fix], list[Diagnostic]]:
+    source = rule_context.source
+    unchecked = _loops_losing_a_start_check(rule_context)
+    loops = [
+        (loop, loop.evidence.type, loop.evidence.bounds)
+        for loop in source_loops(rule_context)
+        if loop.evidence is not None
+        and loop.evidence.type is not None
+        and loop.arguments
+        and not loop.is_annotated
+        and loop not in unchecked
+    ]
+    if not loops:
+        return source, [], []
+
+    constants = Constants.of(
+        rule_context, integer_constant_values(source, rule_context.compiler_facts.ast)
+    )
+    fixes: list[Fix] = []
+    edits: list[TextEdit] = []
+    for loop, counter_type, bounds in loops:
+        _, counter_end = token_span(rule_context, loop.counter, loop.counter)
+        header_edits = [TextEdit(counter_end, counter_end, f": {counter_type}")]
+        for (start, end), value in zip(loop.arguments, bounds, strict=True):
+            # Old compilers fold a constant bound to a number without a type, so
+            # the target may not accept its text as the counter's type.
+            if value is not None and not constants.is_valid_as(source[start:end], counter_type):
+                header_edits.append(TextEdit(start, end, str(value)))
+        edits.extend(header_edits)
+        before = source[loop.start : loop.body_start]
+        after = apply_edits(
+            before,
+            [
+                TextEdit(edit.start - loop.start, edit.end - loop.start, edit.replacement)
+                for edit in header_edits
+            ],
+        )
+        fixes.append(
+            Fix(
+                "VY070",
+                loop.counter.start[0],
+                f"added {counter_type} loop variable type",
+                before,
+                after,
+            )
+        )
+    return apply_edits(source, edits), fixes, []
 
 
 def _typed_range_loops(rule_context: RuleContext) -> tuple[str, list[Fix], list[Diagnostic]]:
@@ -49,9 +185,12 @@ def _typed_range_loops(rule_context: RuleContext) -> tuple[str, list[Fix], list[
         r"^([ \t]*)for[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+in[ \t]+(.+?):", re.MULTILINE
     )
     inferred_loop_types: dict[int, str] = {}
+    unchecked = {loop.start for loop in _loops_losing_a_start_check(rule_context)}
 
     for match in pattern.finditer(source):
         if not _line_match_starts_outside_string(source, mask, match.start()):
+            continue
+        if match.end(1) in unchecked:
             continue
         iterable = match.group(3).strip()
         if ":" in source[match.start() : match.end()].split(" in ", 1)[0]:
@@ -585,6 +724,17 @@ def _range_bound(
     diagnostics: list[Diagnostic] = []
     edits: list[TextEdit] = []
     mask = rule_context.code_mask
+    settled = [
+        (loop.start, loop.body_start)
+        for loop in [
+            *_loops_losing_a_start_check(rule_context),
+            *(
+                loop
+                for loop in typed_range_loops(rule_context)
+                if loop.evidence is not None and None not in loop.evidence.bounds
+            ),
+        ]
+    ]
     for match in re.finditer(r"\brange\s*\(", source):
         if not span_is_code(mask, match.start(), match.end()):
             continue
@@ -609,7 +759,7 @@ def _range_bound(
                     )
                 )
             continue
-        if len(args) != 2:
+        if len(args) != 2 or any(start < match.start() < end for start, end in settled):
             continue
         if _literal_integer(args[0]) and _literal_integer(args[1]):
             continue
@@ -776,6 +926,16 @@ def _negative_range_loop_operand_type(
 
 
 RULES = (
+    Rule(
+        "unchecked_range_starts",
+        runner=_unchecked_range_starts,
+        changes=(crossing("VYD011", (0, 4, 0)),),
+    ),
+    Rule(
+        "compiler_typed_range_loops",
+        runner=_compiler_typed_range_loops,
+        changes=(crossing("VY070", (0, 4, 0)),),
+    ),
     Rule(
         "signed_negative_range_bounds",
         runner=_signed_negative_range_bounds,

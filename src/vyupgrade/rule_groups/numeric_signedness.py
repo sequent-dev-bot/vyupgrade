@@ -29,6 +29,7 @@ from ..source import (
     split_top_level_args,
     span_is_code,
 )
+from .compiler_loops import TypedCounters
 from .folded_constants import correct_folded_operands
 from .numeric_casts import inside_convert_call
 from .numeric_types import (
@@ -416,9 +417,6 @@ def _mixed_signed_unsigned_arithmetic(
     )
     edits.extend(narrow_comparison_edits)
     fixes.extend(narrow_comparison_fixes)
-    earlier_edits = set(edits)
-    edits, fixes = correct_folded_operands(rule_context, constant_values, edits, fixes)
-    corrected_edits = set(edits) - earlier_edits
     index_edits, index_fixes = _unsigned_subscript_signed_convert_casts(source, facts, mask)
     for bracket in re.finditer(r"\[", source):
         if not span_is_code(mask, bracket.start(), bracket.end()):
@@ -460,18 +458,36 @@ def _mixed_signed_unsigned_arithmetic(
                         replacement,
                     )
                 )
+    counters = TypedCounters(rule_context)
+    for edit, fix in zip(index_edits, index_fixes, strict=True):
+        if counters.in_statement(edit.start, edit.end):
+            edits.append(edit)
+            fixes.append(fix)
+    earlier_edits = set(edits)
+    edits, fixes = correct_folded_operands(rule_context, constant_values, edits, fixes, counters)
+    corrected_edits = set(edits) - earlier_edits
     for edit, fix in zip(index_edits, index_fixes, strict=True):
         # The innermost edit wins, but the index of a corrected operand is settled.
-        if not any(
+        if not counters.in_statement(edit.start, edit.end) and not any(
             corrected.start <= edit.start and edit.end <= corrected.end
             for corrected in corrected_edits
         ):
             edits.append(edit)
             fixes.append(fix)
-    selected_edits, selected_fixes = _innermost_non_overlapping(edits, fixes)
+    kept = [
+        pair
+        for pair in zip(edits, fixes, strict=True)
+        if not counters.in_span(pair[0].start, pair[0].end)
+    ]
+    selected_edits, selected_fixes = _innermost_non_overlapping(
+        [edit for edit, _fix in kept], [fix for _edit, fix in kept]
+    )
     current = apply_edits(source, selected_edits)
     cleanup_edits, cleanup_fixes = _signed_loop_comparison_convert_cleanup(
-        current, parse_source_facts(current), code_mask(current)
+        current,
+        parse_source_facts(current),
+        code_mask(current),
+        TypedCounters(rule_context.with_source(current)),
     )
     current = apply_edits(current, cleanup_edits)
     return_edits, return_fixes = _signed_return_unsigned_unsafe_shift_casts(
@@ -567,7 +583,7 @@ def _max_value_bitwise_casts(
 
 
 def _signed_loop_comparison_convert_cleanup(
-    source: str, facts: SourceFacts, mask: list[bool]
+    source: str, facts: SourceFacts, mask: list[bool], counters: TypedCounters
 ) -> tuple[list[TextEdit], list[Fix]]:
     edits: list[TextEdit] = []
     fixes: list[Fix] = []
@@ -588,6 +604,9 @@ def _signed_loop_comparison_convert_cleanup(
             or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
             or not span_is_code(mask, match.start(), close + 1)
         ):
+            continue
+        # No cast of a compiler-typed counter is ours, so the source wrote this one.
+        if counters.in_span(match.start(), close):
             continue
         line_no = line_number(source, match.start())
         if name not in facts.loop_vars_at_line(line_no):

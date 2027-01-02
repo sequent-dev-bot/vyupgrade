@@ -26,6 +26,7 @@ from ..source import (
 )
 from .external_call_helpers import external_call_matches
 from .legacy_call_helpers import iter_calls
+from .compiler_loops import TypedCounters
 from .numeric_casts import (
     cast_integer_arg_to_exact_expected,
     cast_integer_arg_to_expected,
@@ -346,7 +347,11 @@ def _unsafe_subscript_index_arguments(
     fixes: list[Fix] = []
     edits: list[TextEdit] = []
     mask = rule_context.code_mask
-    for _match, open_index, _close, raw_args in iter_calls(source, "unsafe_sub", mask):
+    counters = TypedCounters(rule_context)
+    for _match, open_index, close, raw_args in iter_calls(source, "unsafe_sub", mask):
+        # The source compiler gave both arguments the counter's type, which an index can have.
+        if counters.in_span(open_index, close):
+            continue
         line_no = line_number(source, open_index)
         vars_for_line = facts.vars_at_line(line_no)
         target_type = _unsigned_subscript_index_type(source, open_index, vars_for_line, facts)

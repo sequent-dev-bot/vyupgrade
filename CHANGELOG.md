@@ -13,6 +13,16 @@
 - Leave an expression for the target compiler to refuse when the width of a folded
   call in it isn't known, as in `n + as_wei_value(7, "wei")` with a `uint8` `n`
   and a constant beside it (`VY052`). The variable was widened before.
+- Take the type of a `range` loop's counter from source compilers below `0.4.0`
+  instead of guessing it (`VY070`). `for i in range(N)` with an `int128` constant
+  `N` and `convert(i * 8, int128)` in its body became an `int128` loop, which the
+  target refuses. It is now `for i: uint256 in range(4)`. A bound made of constants
+  becomes its number when it isn't valid in the counter's type. Operands beside such
+  a counter get its type, and the counter is never cast (`VY052`). Loops that the
+  source compiler gives no types for are still guessed.
+- Report `range(x, x + 3)` from Vyper `0.3.8` to `0.3.10` when `x` can be negative,
+  and leave the loop for review (`VYD011`). Those compilers revert on a negative
+  start, which the rewritten loop did not. `--aggressive` still rewrites it.
 
 ## 0.11.0 - 2026-11-18
 

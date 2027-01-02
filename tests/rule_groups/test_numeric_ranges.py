@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import pytest
+
+from vyupgrade.models import CompilerFacts, LoopType
 from vyupgrade.rules import apply_rules
 
 
@@ -716,3 +719,144 @@ def f(stop: uint256):
 
     assert "range(stop, bound=" not in result.source
     assert any(diag.rule == "VYD014" for diag in result.diagnostics)
+
+
+def test_compiler_loop_types_are_used_only_when_every_loop_matches(config) -> None:
+    source = """# @version 0.3.1
+N: constant(int128) = 4
+
+@external
+def f(values: uint256[2]):
+    for value in values:
+        pass
+    for i in range(N):
+        pass
+"""
+    loops = (LoopType("f", "value", "uint256", ()), LoopType("f", "i", "uint256", (4,)))
+
+    matched = apply_rules(source, config(), compiler_facts=CompilerFacts(loop_types=loops)).source
+    assert "for value: uint256 in values:" in matched
+    assert "for i: uint256 in range(4):" in matched
+
+    unmatched = apply_rules(
+        source, config(), compiler_facts=CompilerFacts(loop_types=loops[1:])
+    ).source
+    assert "for i: int128 in range(N):" in unmatched
+
+
+def test_compiler_typed_loop_keeps_bounds_of_the_counter_type(config) -> None:
+    source = """# @version 0.3.10
+N: constant (uint8) = 4
+
+@external
+def f():
+    for i in range(N):
+        pass
+    for i in range(0, max_value(uint8)):
+        pass
+"""
+    loops = (LoopType("f", "i", "uint8", (4,)), LoopType("f", "i", "uint8", (0, 255)))
+    facts = CompilerFacts(loop_types=loops)
+
+    result = apply_rules(source, config(), compiler_facts=facts).source
+
+    assert "for i: uint8 in range(N):" in result
+    assert "for i: uint8 in range(0, max_value(uint8)):" in result
+
+
+def test_compiler_typed_loop_uses_constants_renamed_for_their_getters(config) -> None:
+    source = """# @version 0.3.1
+N: constant(uint256) = 4
+
+@external
+def N() -> uint256:
+    return N
+
+@external
+def f() -> int128:
+    for i in range(N):
+        if i + 1 == N:
+            return i
+    return 0
+"""
+    facts = CompilerFacts(
+        loop_types=(LoopType("f", "i", "int128", (4,)),),
+    )
+
+    result = apply_rules(source, config(), compiler_facts=facts).source
+
+    assert "for i: int128 in range(4):" in result
+    assert "if i + 1 == convert(_N, int128):" in result
+
+
+@pytest.mark.parametrize("statement", ["for", "for i:", "def"])
+def test_unfinished_source_without_compiler_facts_is_left_alone(config, statement: str) -> None:
+    source = f"# @version 0.3.1\n@external\ndef f():\n    {statement}\n"
+
+    assert f"    {statement}\n" in apply_rules(source, config()).source
+
+
+@pytest.mark.parametrize(
+    "facts",
+    [
+        CompilerFacts(),
+        CompilerFacts(loop_types=(LoopType("f", "other", "int128", (None, None)),)),
+        CompilerFacts(loop_types=(LoopType("f", "i", "int128", (None, None)),)),
+    ],
+    ids=["missing", "mismatched", "matched"],
+)
+def test_range_that_reverted_on_a_negative_start_is_left_for_review(config, facts) -> None:
+    source = """# @version 0.3.10
+@external
+def f(x: int128) -> int128:
+    for i in range(x, x + 3):
+        return i
+    return 0
+"""
+    result = apply_rules(source, config(), compiler_facts=facts)
+
+    assert "    for i in range(x, x + 3):\n" in result.source
+    assert [(d.rule, d.line) for d in result.diagnostics if d.rule == "VYD011"] == [("VYD011", 4)]
+
+    aggressive = apply_rules(source, config(aggressive=True), compiler_facts=facts).source
+    assert "    for i: int128 in range(x, x + 3, bound=3):\n" in aggressive
+
+
+@pytest.mark.parametrize(
+    ("version", "loop"),
+    [
+        ("0.3.7", "for j in range(x, x + 3)"),
+        ("0.3.10", "for j in range(u, u + 3)"),
+        ("0.3.10", "for j in range(-2, 3)"),
+        ("0.3.10", "for j in range(N, N + 3)"),
+        ("0.3.10", "for i in range(4):\n        for j in range(i * 2 + 1, i * 2 + 1 + 3)"),
+        ("0.3.10", "for i in range(u, u + 2):\n        for j in range(i, i + 3)"),
+    ],
+)
+def test_range_whose_start_cannot_lose_a_revert_is_rewritten(config, version, loop) -> None:
+    source = f"""# @version {version}
+N: constant(int128) = -4
+
+@external
+def f(x: int128, u: uint256):
+    {loop}:
+            pass
+"""
+    result = apply_rules(source, config())
+
+    assert "for j: " in result.source
+    assert not any("negative start" in d.message for d in result.diagnostics)
+
+
+def test_range_under_a_loop_that_starts_below_zero_is_left_for_review(config) -> None:
+    source = """# @version 0.3.10
+@external
+def f():
+    for i in range(-2, 3):
+        for j in range(i, i + 3):
+            pass
+"""
+    result = apply_rules(source, config())
+
+    assert "        for j in range(i, i + 3):\n" in result.source
+    assert [d.line for d in result.diagnostics if "negative start" in d.message] == [5]

@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from .compiler_runner import LOOP_TYPES_FORMAT
 from .versions import VyperVersion, parse_version
 
 if TYPE_CHECKING:
@@ -414,6 +415,16 @@ class Config:
 
 
 @dataclass(frozen=True)
+class LoopType:
+    """The counter type and folded range bounds the source compiler gave one loop."""
+
+    function: str
+    counter: str
+    type: str | None
+    bounds: tuple[int | None, ...]
+
+
+@dataclass(frozen=True)
 class CompilerFacts:
     """Optional rewrite evidence from one source compilation."""
 
@@ -421,6 +432,7 @@ class CompilerFacts:
     annotated_ast: dict[str, Any] | None = None
     external_calls: dict[str, Any] | None = None
     version: VyperVersion | None = None
+    loop_types: tuple[LoopType, ...] = ()
 
     @classmethod
     def from_artifacts(
@@ -435,6 +447,10 @@ class CompilerFacts:
             output("annotated_ast"),
             output("external_calls_v1"),
             parse_version(compiler),
+            tuple(
+                LoopType(loop["function"], loop["counter"], loop["type"], tuple(loop["bounds"]))
+                for loop in (output(LOOP_TYPES_FORMAT) or {"loops": []})["loops"]
+            ),
         )
 
 

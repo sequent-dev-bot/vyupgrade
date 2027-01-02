@@ -252,7 +252,8 @@ modern Python interpreter.
   has an unsigned integer annotation, and adds a literal `bound=` when the
   original constant expression makes the iteration count provable.
 - Struct literals require keyword arguments: `VY060`.
-- Loop variables require type annotations: `VY070`.
+- Loop variables require type annotations: `VY070`. The type of a `range` counter
+  comes from the source compiler when it reports one.
 - `enum` replaced by `flag`: `VY030` diagnoses by default and rewrites only
   with `--aggressive`.
 - Builtin constants removed: `VY012` rewrites `MAX_UINT256`, integer min/max
@@ -288,8 +289,10 @@ modern Python interpreter.
   ranges. In aggressive mode, `VY071` also collapses leading `if`/`break`
   sentinel loops into bounded single-argument ranges when the removed block is
   behavior-preserving. `VYD011` flags two-argument ranges where the bound is not
-  inferable. `VYD017` flags sentinel loops that can be collapsed only under
-  `--aggressive`.
+  inferable, and those from `0.3.8` to `0.3.10` whose start can be negative. These
+  compilers revert on a negative start and the target does not, so the loop is left
+  unchanged without `--aggressive`. `VYD017` flags sentinel loops that can be
+  collapsed only under `--aggressive`.
 - Builtin ERC interface import path changed: `VY020` rewrites known imports and
   interface type names. Legacy built-in interfaces used in `implements` are
   preserved as local interfaces when modern `ethereum.ercs` definitions are
