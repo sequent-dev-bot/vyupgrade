@@ -74,7 +74,9 @@ When migrating to Vyper 0.4 or newer, `VYD027` blocks writes and closure exports
 if legacy unsafe arithmetic has an operand whose value could change, or works on
 numbers alone and could get another width. This includes some calls on numbers
 alone that migrated correctly before. Review the operands and specify their types
-before retrying.
+before retrying. If the version line admits releases that read the operands
+differently, such as `min_value(uint16)` under `^0.3.7`, narrowing it to the
+release that built the contract can also resolve the refusal.
 
 Compiler subprocesses run through the bundled `uv`. Files in a project use the
 nearest declared environment via `uv run --isolated --project`: the project's

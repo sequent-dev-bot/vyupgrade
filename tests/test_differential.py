@@ -31,13 +31,13 @@ def _deploy(path: Path, source: str, version: str) -> tuple[EthereumTester, str,
     return vm, sender, receipt["contract_address"]
 
 
-def _migration_pair(tmp_path: Path, source: str):
+def _migration_pair(tmp_path: Path, source: str, *, status: str = "passed"):
     path = tmp_path / "entry.vy"
     path.write_text(source, encoding="utf-8")
     config = Config(paths=(path,), target_version="0.4.3")
     batch = engine.prepare_migrations([engine.bounded_migration_request(path, source, config)], config)
     decision = engine.validate_migrations(batch, config)
-    assert decision.status == "passed", batch.reports
+    assert decision.status == status, batch.reports
     target = batch.files[0].rewrite.source
     return _deploy(path, source, batch.files[0].source_compiler), _deploy(path, target, "0.4.3")
 
@@ -214,15 +214,17 @@ def wrapped_if_positive(x: int256) -> int256:
         assert [_outcome(d, signature, *arguments) for d in deployments] == [expected] * 2
 
 
-def test_constant_operands_follow_the_compiler_that_a_range_resolves_to(tmp_path):
-    # 0.3.7 folds LOWEST to a bare 0, 0.3.10 keeps its type.
-    deployments = _migration_pair(tmp_path, """# @version ^0.3.7
+@pytest.mark.parametrize(("pragma", "status"), [("^0.3.7", "blocked"), ("0.3.10", "passed")])
+def test_constant_operands_follow_the_compiler_that_a_range_resolves_to(tmp_path, pragma, status):
+    # 0.3.7 folds LOWEST to a bare 0, 0.3.10 keeps its type. So its width in an unsafe call is
+    # only certain when the version line leaves 0.3.7 out.
+    deployments = _migration_pair(tmp_path, f"""# @version {pragma}
 LOWEST: constant(uint16) = min_value(uint16)
 
 @external
 def f(x: int256) -> int256:
     return convert((unsafe_add(LOWEST, 100) if x > 0 else 0) + 100, int256)
-""")
+""", status=status)
     assert [_call(deployment, "f(int256)", 1) for deployment in deployments] == [200, 200]
 
 

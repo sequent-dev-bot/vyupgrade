@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import re
 import tokenize
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from functools import cached_property
@@ -287,6 +288,13 @@ class Constants:
         )
         return self.type_of(node) if keeps else None
 
+    def folded_call(self, call: ast.Call) -> str | None:
+        """Return the call on the plain numbers of its operands, unless one may have kept a type."""
+        values = [None if self.type_of(operand) else self.value(operand) for operand in call.args]
+        if None in values:
+            return None
+        return ast.unparse(ast.Call(call.func, list(map(ast.Constant, values)), []))
+
     def casts(self, statement: Statement, node: ast.expr, target: str | None) -> Iterator[TextEdit]:
         """Yield the edits that give an operand of known value its number in the target type."""
         if isinstance(node, ast.Constant):
@@ -373,13 +381,17 @@ def unsafe_width_diagnostics(rule_context: RuleContext) -> list[Diagnostic]:
     if source_floor is None and compiled is not None and compiled >= VyperVersion("0.4.0"):
         return []
     lines, calls = _unsafe_widths(rule_context)
+    lines.update(call.line for call in calls if not call.settled)
     if (original := rule_context.original_source) is not None and original != rule_context.source:
         original_lines, original_calls = _unsafe_widths(rule_context.with_source(original))
         lines |= original_lines
-        # Such a call gets its width from its text, so a cast in it can change the width.
-        for text, call_lines in original_calls.items():
-            if len(call_lines) > len(calls.get(text, [])):
-                lines.update(call_lines)
+        rewritten = Counter(call.text for call in calls)
+        for call in original_calls:
+            # Its text decides its width, so only the numbers it was folded to may replace it.
+            kept = call.text if rewritten[call.text] else call.folded
+            if not rewritten[kept] or (kept == call.text and not call.settled):
+                lines.add(call.line)
+            rewritten[kept] -= 1
     return [
         Diagnostic(
             "VYD027", line,
@@ -390,10 +402,22 @@ def unsafe_width_diagnostics(rule_context: RuleContext) -> list[Diagnostic]:
     ]
 
 
-def _unsafe_widths(rule_context: RuleContext) -> tuple[set[int], dict[str, list[int]]]:
-    """Return the lines of calls whose width may change, and those of each call on numbers alone."""
+@dataclass(frozen=True)
+class NumberCall:
+    """An unsafe call on numbers alone."""
+
+    line: int
+    text: str
+    # The call on the plain numbers that every source compiler made of it, if they all did.
+    folded: str | None
+    # Whether both compilers give it the same width.
+    settled: bool
+
+
+def _unsafe_widths(rule_context: RuleContext) -> tuple[set[int], list[NumberCall]]:
+    """Return the lines of calls with an operand that may change, and the calls on numbers alone."""
     lines: set[int] = set()
-    calls: dict[str, list[int]] = {}
+    calls: list[NumberCall] = []
     if "unsafe_" not in normalize("NFKC", rule_context.source):
         return lines, calls
     compiled = rule_context.compiler_facts.compiler_version
@@ -425,14 +449,13 @@ def _unsafe_widths(rule_context: RuleContext) -> tuple[set[int], dict[str, list[
                     line = line_number(statement.source, statement.span(node)[0])
                 case _:
                     continue
-            settled = True
+            if any(map(may_change, node.args)):
+                lines.add(line)
             if all(map(constants.may_be_folded, next(_groups(node, constants)).operands)):
-                calls.setdefault(ast.unparse(node), []).append(line)
                 settled = _has_settled_width(
                     node, statement, constants, allow_literal_pair=allow_literal_pair
                 )
-            if not settled or any(map(may_change, node.args)):
-                lines.add(line)
+                calls.append(NumberCall(line, ast.unparse(node), constants.folded_call(node), settled))
     return lines, calls
 
 

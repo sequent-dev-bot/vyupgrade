@@ -127,6 +127,30 @@ def f(u: uint256):
     assert apply_rules(source, config(), compiler_facts=facts).unsafe_arithmetic_width is expected
 
 
+@pytest.mark.parametrize(
+    ("compiler", "operands", "expected"),
+    [
+        ("0.3.10", ["K + 0, 50"], False),
+        ("0.3.3", ["K + 0, 50"], True),
+        ("0.3.10", ["100, 50", "K + 0, 50"], False),
+        # The literal pair gets a cast, and the other call becomes that pair.
+        ("0.3.10", ["K - 200, 50"], False),
+        ("0.3.10", ["-100, 50", "K - 200, 50"], True),
+        ("0.3.10", ["K - 200, 50", "-100, 50"], True),
+    ],
+)
+def test_unsafe_call_rewritten_to_its_folded_numbers_keeps_its_width(
+    config, compiler: str, operands: list[str], expected: bool,
+) -> None:
+    source = (
+        f"# @version {compiler}\nK: constant(uint8) = 100\nn: int256\n\n@external\ndef f():\n"
+        + "".join(f"    self.n = convert(unsafe_sub({pair}), int256)\n" for pair in operands)
+    )
+    facts = CompilerFacts(compiler_version=VyperVersion(compiler))
+
+    assert apply_rules(source, config(), compiler_facts=facts).unsafe_arithmetic_width is expected
+
+
 @pytest.mark.parametrize("loop", ["for i", "for i: uint256", "for i: uint256 in"])
 def test_unsafe_width_check_skips_an_unfinished_loop(config, loop: str) -> None:
     source = f"""# @version 0.3.10
