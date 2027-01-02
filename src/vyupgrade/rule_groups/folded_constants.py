@@ -355,21 +355,55 @@ class _WithElements(ast.NodeTransformer):
 class _OriginalConstants(Constants):
     """Tell numbers from runtime values in the original source."""
 
+    facts: SourceFacts = field(default_factory=SourceFacts)
+
     def may_be_folded(self, node: ast.expr) -> bool:
-        is_runtime = isinstance(node, ast.Attribute) and node.attr in _ADDRESS_MEMBERS
-        return not is_runtime and super().may_be_folded(node)
+        return not self._is_address_member(node) and super().may_be_folded(node)
+
+    def _is_address_member(self, node: ast.expr) -> bool:
+        """Return whether it is read from the chain, and isn't a struct field of the same name."""
+        if not isinstance(node, ast.Attribute) or node.attr not in _ADDRESS_MEMBERS:
+            return False
+        return (
+            not any(node.attr in fields for fields in self.facts.struct_fields.values())
+            or infer_expr_type(ast.unparse(node.value), self.facts.global_vars, self.facts)
+            == "address"
+        )
 
     def made_of_numbers(self, node: ast.expr) -> bool:
-        """Return whether no runtime value takes part in it, other than as a condition or index."""
-        base, is_picked = node, False
+        """Return whether no runtime value takes part in it, other than as a condition or index.
+
+        If a fixed index has no known value, one element without a runtime value is enough.
+        """
+        return any(map(self._is_made_of_numbers, self._picks(node)))
+
+    def _picks(self, node: ast.expr) -> list[ast.expr]:
+        """Return each element that may stand there once the source compiler folded the indexes."""
+        if not isinstance(node, ast.Subscript):
+            return [node]
+        lists = self._picks(node.value)
+        if not self.may_be_folded(node.slice):
+            return [ast.Subscript(value, node.slice) for value in lists]
+        position = self.value(node.slice)
+        picks: list[ast.expr] = []
+        for value in lists:
+            if not isinstance(value, ast.List):
+                picks.append(ast.Subscript(value, node.slice))
+                continue
+            elements = value.elts
+            if position is not None and 0 <= position < len(elements):
+                elements = [elements[position]]
+            for element in elements:
+                picks.extend(self._picks(element))
+        return picks
+
+    def _is_made_of_numbers(self, node: ast.expr) -> bool:
+        base = node
         while isinstance(base, ast.Subscript):
-            is_picked = self.may_be_folded(base.slice)
             base = base.value
         match base:
             case ast.List(elts=parts):
-                # `_WithPicks` left the fixed indexes that it can't evaluate.
-                if is_picked:
-                    return any(map(self.made_of_numbers, parts))
+                pass
             case ast.IfExp(body=left, orelse=right) | ast.BinOp(left=left, right=right):
                 parts = [left, right]
             case ast.UnaryOp(operand=operand):
@@ -389,11 +423,14 @@ class _WithPicks(_WithElements):
     def visit_Subscript(self, node: ast.Subscript) -> ast.expr:
         read = super().visit_Subscript(node)
         match read:
-            case ast.Subscript(value=ast.List(elts=elements), slice=index) if (
-                not self.constants.may_change_as_index(index)
-            ):
+            case ast.Subscript(value=ast.List(elts=elements), slice=index):
                 position = self.constants.value(index)
-                if position is not None and 0 <= position < len(elements):
+                if (
+                    position is not None
+                    and 0 <= position < len(elements)
+                    and not self.constants.may_change(index)
+                    and not self.constants.may_change_as_index(index)
+                ):
                     return elements[position]
         return read
 
@@ -414,7 +451,11 @@ def unsafe_width_diagnostics(rule_context: RuleContext) -> list[Diagnostic]:
         min(filter(None, (compiled, source_floor)), default=None),
     )
     declared = {name for name, _type, _statement in _constant_declarations(original)}
-    constants = replace(constants, names=constants.names | declared | _BUILTIN_NUMBERS)
+    constants = replace(
+        constants,
+        names=constants.names | declared | _BUILTIN_NUMBERS,
+        facts=original.facts,
+    )
 
     def may_change(operand: ast.expr) -> bool:
         return constants.may_change(operand) or any(

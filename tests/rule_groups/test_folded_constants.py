@@ -158,6 +158,10 @@ def test_invalid_constants_are_left_to_the_compiler(config, declaration) -> None
         ("self.n = convert(unsafe_add([[100, 50], [u, 1]][0][u], 50), int256)", True),
         ("self.n = convert(unsafe_add([[100, 50], [u, 1]][[1, 0][1]][0], 50), int256)", True),
         ("self.n = convert(unsafe_add([[100, 50], [u, 1]][len(S) - 4][0], 50), int256)", True),
+        ("self.u = unsafe_add([[u, 100], [u, 50]][len(S) - 4][1], 50)", True),
+        ("self.n = convert(unsafe_add([[u, 1], [100, 50]][len(S) - 3][u], 50), int256)", True),
+        ("self.u = unsafe_add(u, [10, 20][INVERTED])", True),
+        ("self.u = unsafe_add(u, [10, 20][[0, 1][INVERTED]])", True),
         ("self.n = convert(unsafe_add([max(100, 50), max(u, 1)][0], 50), int256)", True),
         ("self.u = unsafe_add([[u, 1], [2, 3]][1][0] + 1, 1)", True),
         ("self.u = unsafe_add(u, ~[[5, 6], [u, 1]][0][0] % 3)", True),
@@ -181,6 +185,8 @@ def test_invalid_constants_are_left_to_the_compiler(config, declaration) -> None
         ("self.u = unsafe_add([[u, 1], [2, 3]][0][0] + 1, 1)", False),
         ("self.u = unsafe_add([[u, 1], [2, 3]][self.u][0], 1)", False),
         ("self.u = unsafe_add([u, 1][[1, 0][1]], 1)", False),
+        ("self.u = unsafe_add([[u, 100], [u, 50]][len(S) - 4][0], 50)", False),
+        ("self.u = unsafe_add([self.xs[INVERTED], u][1], 1)", False),
         ("self.u = unsafe_add(u, self.xs[[u, U][0]])", False),
         ("self.u = unsafe_add(OWNER.balance, 1)", False),
         ("self.u = unsafe_add(~OWNER.balance % 3, 1)", False),
@@ -223,6 +229,27 @@ def f(u: uint256):
 
     assert result.unsafe_arithmetic_width is refused
     assert [diag.line for diag in result.diagnostics if diag.rule == "VYD027"] == [20] * refused
+
+
+@pytest.mark.parametrize(
+    ("operand", "refused"),
+    [("LIMITS.balance", True), ("OWNER.balance", False), ("LIMITS.owner.balance", False)],
+)
+def test_struct_field_named_like_an_address_member_is_a_number(
+    config, operand: str, refused: bool
+) -> None:
+    source = f"""# @version >=0.3.8
+struct Limits:
+    balance: int256
+    owner: address
+OWNER: constant(address) = 0x000000000000000000000000000000000000dEaD
+LIMITS: constant(Limits) = Limits({{balance: 0, owner: 0x000000000000000000000000000000000000dEaD}})
+
+@external
+def f() -> uint256:
+    return unsafe_add({operand}, 1)
+"""
+    assert apply_rules(source, config()).unsafe_arithmetic_width is refused
 
 
 @pytest.mark.parametrize(("compiler", "refused"), [(None, True), ("0.3.10", True), ("0.4.0", False)])

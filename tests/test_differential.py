@@ -178,6 +178,11 @@ def f(x: int256) -> int256:
          "r = convert(unsafe_add(127, len(S)), int256)", -125, 131),
         ("0.3.10", "",
          "r = convert(unsafe_add([[100, 50], [n, 1]][0][0], 50), int256)", -106, 150),
+        ("0.3.7", "I: constant(uint256) = ~5 % 3\n",
+         "r = convert(unsafe_add(n, [10, 20][I]), int256)", 12, 22),
+        ("0.3.10", 'S: constant(String[1]) = "a"\n',
+         "r = convert(unsafe_add([[[n, 1], [100, 50]], [[n, 1], [100, 50]]][len(S)][1][0], 50), int256)",
+         -106, 150),
         # Later rules cast the constants in these two.
         ("0.3.10", "W: constant(uint8) = 255\n",
          "for i in range(n if unsafe_add(W, 1) == 0 else 1, bound=10): r += 1", 2, 1),
