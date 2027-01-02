@@ -755,12 +755,15 @@ def first():
     pass
 
 @external
-@nonreentrant("key")
+@nonreentrant ("key")
 def second():
     pass
 '''
 
     result = apply_rules(source, config(aggressive=aggressive))
 
-    assert ('@nonreentrant("key")' in result.source) is preserved
+    decorators = [line for line in result.source.splitlines() if line.startswith("@nonreentrant")]
+    assert decorators == (
+        ['@nonreentrant("key")', '@nonreentrant ("key")'] if preserved else ["@nonreentrant"] * 2
+    )
     assert ("VYD026" in {item.rule for item in result.diagnostics}) == (pragma != "0.3.10")

@@ -915,7 +915,7 @@ def _nonreentrant(
     rule_context: RuleContext,
 ) -> tuple[str, list[Fix], list[Diagnostic]]:
     source = rule_context.source
-    pattern = re.compile(r"@nonreentrant\(\s*([\"'])(.+?)\1\s*\)")
+    pattern = re.compile(r"@nonreentrant[ \t]*\(\s*([\"'])(.+?)\1\s*\)")
     mask = rule_context.code_mask
     matches = [
         match
